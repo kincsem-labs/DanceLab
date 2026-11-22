@@ -732,7 +732,7 @@ namespace DanceLab.Runtime
         private bool standCaptured;
         private Bounds cachedBounds;
         private Vector3 slotPoint;
-        private bool isShown = true;
+        private bool isShown = false;
         private bool hasSlot;
 
         /// <summary>

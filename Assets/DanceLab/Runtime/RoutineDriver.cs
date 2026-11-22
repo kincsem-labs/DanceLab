@@ -704,6 +704,7 @@ namespace DanceLab.Runtime
             // the mark has to land on the instance itself
             slot.member.SetWorldPose(slot.laneMark, slot.laneYaw);
             slot.visible = true;
+            slot.member.SetVisible(slot.visible);
         }
 
         /// <summary>

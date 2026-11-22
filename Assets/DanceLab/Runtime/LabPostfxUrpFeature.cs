@@ -32,8 +32,11 @@ public sealed class LabPostfxUrpFeature : ScriptableRendererFeature
 
             Graphics.Blit(color.rt, tmpA.rt);
             target.RunChainUrp(tmpA.rt, tmpB.rt);
+            // RunChainUrp always writes its final frame back to src (= tmpA),
+            // so copy tmpA into the camera color target, not tmpB. tmpB is just
+            // a ping-pong scratch target and may hold a stale intermediate.
             var cmd = CommandBufferPool.Get("LabPostfxCopyOut");
-            cmd.Blit(tmpB.rt, color.rt);
+            cmd.Blit(tmpA.rt, color.rt);
             context.ExecuteCommandBuffer(cmd);
             CommandBufferPool.Release(cmd);
         }

@@ -67,9 +67,9 @@ public class LabPostfxFeature : MonoBehaviour
     private RenderTexture bloomHalf, bloomQuarter, bloomDiffuse;
     private Texture2D gradeCurveTex;
 
-    // master postfx on/off, toggled at runtime from the UI. defaults to on
-    // unless DANCE_POSTFX_OFF=1.
-    public static bool Enabled { get; set; } = System.Environment.GetEnvironmentVariable("DANCE_POSTFX_OFF") != "1";
+    // master postfx on/off, toggled at runtime from the UI. defaults to off
+    // since the bloom stage breaks the render chain; set DANCE_POSTFX_ON=1 to enable.
+    public static bool Enabled { get; set; } = false;
     public static bool Off => !Enabled;
 
     // runtime UI toggles (mirror) live on the bootstrap since it owns the driver;
