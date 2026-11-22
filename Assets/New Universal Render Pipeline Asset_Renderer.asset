@@ -17,11 +17,7 @@ MonoBehaviour:
       type: 3}
     hdrDebugViewPS: {fileID: 4800000, guid: 573620ae32aec764abd4d728906d2587, type: 3}
   m_RendererFeatures:
-  - {fileID: 11400000, guid: 7c9d21e4f8a3b654d0c1e2f3a4b5c6d7, type: 2}
-  - {fileID: 11400000, guid: c2951c3c49da42f7b123b9b5d3d71327, type: 2}
   m_RendererFeatureMap:
-  - 11400000
-  - 11400000
   m_UseNativeRenderPass: 0
   postProcessData: {fileID: 11400000, guid: 41439944d30ece34e96484bdb6645b55, type: 2}
   shaders:

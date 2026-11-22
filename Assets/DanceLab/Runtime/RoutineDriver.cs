@@ -275,10 +275,6 @@ namespace DanceLab.Runtime
                     StepTo(routineTime + FixedStep);
                     stepped = true;
                 }
-                if (LabChromaFeature.instance != null)
-                    LabChromaFeature.instance.songTime = (float)routineTime;
-                if (LabPostfxFeature.instance != null)
-                    LabPostfxFeature.instance.songTime = (float)routineTime;
                 if (!stepped)
                 {
                     dirty = true;
@@ -315,10 +311,6 @@ namespace DanceLab.Runtime
             routineTime = t;
             dirty = true;
             ApplyPose();
-            var chroma = LabChromaFeature.instance;
-            if (chroma != null) chroma.songTime = (float)t;
-            var postfx = LabPostfxFeature.instance;
-            if (postfx != null) postfx.songTime = (float)t;
         }
 
         public void Seek(double seconds)

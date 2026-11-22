@@ -19,8 +19,6 @@ namespace DanceLab.Runtime
         private int routineIndex;
         private string[] rigPaths;
         private GUIStyle transportFont;
-        private bool _stageOnPrev;
-        private bool _stageOn;
         private Transform dancer;
         private Transform roomRoot;
         private readonly List<GameCharacter> castMembers = new List<GameCharacter>();
@@ -100,20 +98,6 @@ namespace DanceLab.Runtime
                 driver.Configure(routines[routineIndex], table, dancer, rigPaths);
                 LoadEnsembleClips(cast, table);
                 ApplyStartupOverrides();
-                var stage = StageSelector.Select(driver.routine.id);
-                if (stage == StageSelector.RoomStage)
-                {
-                    DanceRoom.Build(roomRoot, RoomHalfWidth(), RoomDepth(), 6f);
-                }
-                else
-                {
-                    var venue = GameStageVenue.Load(stage, roomRoot);
-                    if (venue == null)
-                    {
-                        DanceRoom.Build(roomRoot, RoomHalfWidth(), RoomDepth(), 6f);
-                    }
-                }
-                Debug.Log($"[dancelab] stage selected: {stage}");
                 AimCameraAtCast();
                 ReportCastLayout();
                 MaybeBeginSongTimeCapture();
@@ -175,11 +159,6 @@ namespace DanceLab.Runtime
 
             ReportRigBounds();
             EnsureCamera(dancer);
-            // the single-character routine path needs the same post chain as the
-            // ensemble path, with the post-fx component added first so the chroma
-            // pass runs last in the camera's render-image chain.
-            SetupPostfx(routines[routineIndex].id);
-            SetupChroma(routines[routineIndex].id);
             MaybeBeginSongTimeCapture();
         }
 
@@ -383,69 +362,8 @@ namespace DanceLab.Runtime
                 Debug.Log($"[dancelab] member {def.charaId} spawned at x={def.fallbackX:F3} " +
                           $"slot={def.slotGroup} clip={def.clip} segs={slot.segments.Count}");
             }
-
-            SetupPostfx(routines[routineIndex].id);
-            SetupChroma(routines[routineIndex].id);
         }
 
-
-        private void SetupPostfx(string routineId)
-        {
-            if (string.IsNullOrEmpty(routineId)) { Debug.Log("[dancelab] postfx: no routine id"); return; }
-            var cam = UnityEngine.Camera.main;
-            if (cam != null && cam.GetComponent<LabPostfxFeature>() == null)
-            {
-                var pf = cam.gameObject.AddComponent<LabPostfxFeature>();
-                pf.bloomShader = UnityEngine.Resources.Load<Shader>("lab_bloom");
-                pf.filmShader = UnityEngine.Resources.Load<Shader>("lab_film");
-                pf.radialShader = UnityEngine.Resources.Load<Shader>("lab_radial");
-                pf.tiltShader = UnityEngine.Resources.Load<Shader>("lab_tiltshift");
-                pf.gradeShader = UnityEngine.Resources.Load<Shader>("lab_grade");
-                pf.lensdShader = UnityEngine.Resources.Load<Shader>("lab_lensd");
-                pf.chromaShader = UnityEngine.Resources.Load<Shader>("lab_chroma");
-                LabPostfxFeature.instance = pf;
-            }
-            var feat = LabPostfxFeature.instance;
-            if (feat == null) { Debug.Log("[dancelab] postfx: no camera/feature"); return; }
-            // the override isolates an authored track on an existing routine for A/B verification
-            var songId = System.Environment.GetEnvironmentVariable("DANCE_POSTFX_SONG");
-            if (string.IsNullOrEmpty(songId)) songId = routineId.Split('_')[0];
-            var ta = Resources.Load<TextAsset>("dance/postfx_" + songId);
-            if (ta == null) { Debug.Log("[dancelab] postfx: textasset null for " + songId); feat.doc = null; return; }
-            feat.doc = JsonUtility.FromJson<LabPostfxFeature.Doc>(ta.text);
-            Debug.Log($"[dancelab] postfx loaded song={songId} bloom={feat.doc?.bloom.Count ?? 0} " +
-                      $"film={feat.doc?.film1.Count ?? 0}/{feat.doc?.film2.Count ?? 0}/{feat.doc?.film3.Count ?? 0} " +
-                      $"tilt={feat.doc?.tilt.Count ?? 0} radial={feat.doc?.radial.Count ?? 0} " +
-                      $"grade={feat.doc?.grade.Count ?? 0} lensd={feat.doc?.lensd.Count ?? 0}");
-        }
-
-
-        private void SetupChroma(string routineId)
-        {
-            if (string.IsNullOrEmpty(routineId)) { Debug.Log("[dancelab] chroma: no routine id"); return; }
-            var ta = Resources.Load<TextAsset>("dance/chroma_" + routineId.Split('_')[0]);
-            if (ta == null) { Debug.Log("[dancelab] chroma: textasset null for " + routineId); return; }
-            var track = JsonUtility.FromJson<LabChromaFeature.ChromaTrack>(ta.text);
-            Debug.Log($"[dancelab] chroma loaded keys={(track?.keys.Count ?? 0)}");
-            // the post-fx chain composites chroma last, so it owns the track when
-            // the chain is present and the standalone component handles the rest.
-            var pf = LabPostfxFeature.instance;
-            if (pf != null)
-            {
-                pf.chromaTrack = track;
-                return;
-            }
-            var cam = UnityEngine.Camera.main;
-            if (cam != null && cam.GetComponent<LabChromaFeature>() == null)
-            {
-                var nf = cam.gameObject.AddComponent<LabChromaFeature>();
-                nf.shader = UnityEngine.Resources.Load<Shader>("lab_chroma");
-                LabChromaFeature.instance = nf;
-            }
-            var feat = LabChromaFeature.instance;
-            if (feat == null) { Debug.Log("[dancelab] chroma: no camera/feature"); return; }
-            feat.track = track;
-        }
 
         /// <summary>
         /// Loads the concert's authored stage placement track, which is what puts each
@@ -1154,16 +1072,6 @@ namespace DanceLab.Runtime
             {
                 driver.paused = !driver.paused;
             }
-            // keep driver.mirror in sync with the UI toggle
-            if (driver != null && driver.mirror != LabPostfxFeature.MirrorOn)
-                driver.mirror = LabPostfxFeature.MirrorOn;
-            // re-select stage when the stage toggle flips: only rebuild the stage,
-            // do not reconfigure the driver (that restarts the song).
-            if (_stageOn != _stageOnPrev)
-            {
-                _stageOnPrev = _stageOn;
-                RebuildStage();
-            }
             var wheel = Input.GetAxis("Mouse ScrollWheel");
             if (Mathf.Abs(wheel) > 0.0001f)
             {
@@ -1182,8 +1090,8 @@ namespace DanceLab.Runtime
         /// </summary>
         private void LateUpdate()
         {
-            // the game's toon shaders read these globals every frame, and the
-            // character mesh disappears without them.
+            // publishes the toon-shader globals the game's materials sample
+            // every frame; without them characters render black silhouettes.
             GlobalShade.Publish(labCamera);
 
             if (driver == null || castMembers == null || castMembers.Count == 0)
@@ -1234,34 +1142,6 @@ namespace DanceLab.Runtime
         {
             var table = CollectClips();
             driver.Configure(routines[routineIndex], table, dancer, rigPaths);
-            RebuildStage();
-        }
-
-        private void RebuildStage()
-        {
-            if (roomRoot == null) return;
-            // clear the old room/venue
-            foreach (Transform child in roomRoot)
-            {
-                GameObject.Destroy(child.gameObject);
-            }
-            var stage = _stageOn
-                ? StageSelector.Select(driver.routine.id)
-                : StageSelector.RoomStage;
-            if (stage == StageSelector.RoomStage)
-            {
-                DanceRoom.Build(roomRoot, RoomHalfWidth(), RoomDepth(), 6f);
-            }
-            else
-            {
-                var venue = GameStageVenue.Load(stage, roomRoot);
-                if (venue == null)
-                {
-                    DanceRoom.Build(roomRoot, RoomHalfWidth(), RoomDepth(), 6f);
-                }
-            }
-            Debug.Log($"[dancelab] stage rebuilt: {stage}");
-            AimCameraAtCast();
         }
 
         private void OnGUI()
@@ -1304,14 +1184,6 @@ namespace DanceLab.Runtime
             GUI.Label(new Rect(box.x + 10, box.y + 44, 90, 24), $"{t:0.00}/{dur:0.00}s");
             var ns = GUI.HorizontalSlider(new Rect(box.x + 105, box.y + 50, w - 120, 16), (float)t, 0f, dur);
             if (Mathf.Abs(ns - (float)t) > 1e-4f && driver != null) driver.Seek(ns);
-
-            // postfx
-            var py = box.y + 76;
-            GUI.Label(new Rect(box.x + 10, py - 2, 44, 16), "postfx:");
-            var e = GUI.Toggle(new Rect(box.x + 48, py, 44, 18), LabPostfxFeature.Enabled, "all");
-            if (e != LabPostfxFeature.Enabled) LabPostfxFeature.Enabled = e;
-            LabPostfxFeature.MirrorOn = GUI.Toggle(new Rect(box.x + 92, py, 54, 18), LabPostfxFeature.MirrorOn, "mirror");
-            _stageOn = GUI.Toggle(new Rect(box.x + 146, py, 56, 18), _stageOn, "stage");
         }
 
         private void TogglePause()
