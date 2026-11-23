@@ -48,6 +48,11 @@ namespace DanceLab.Runtime
 
             if (members.Count == 0)
             {
+                BuildFromInstall(persistentRoot, musicId, maxMembers, resolver, members);
+            }
+
+            if (members.Count == 0)
+            {
                 return null;
             }
 
@@ -218,6 +223,90 @@ namespace DanceLab.Runtime
                         charaId = row.charaId,
                         bodyBundle = bodyBundle,
                         dressId = row.dressId,
+                        color = dress.dressColorMain ?? "",
+                        sequenceIndex = slot,
+                        clip = clip,
+                        slotGroup = SlotGroups[slot],
+                        fallbackX = FallbackX[slot],
+                        fallbackZ = 0f,
+                        segments = new MotionSegment[0]
+                    });
+                }
+            }
+        }
+
+        /// <summary>
+        /// Builds the cast for a concert the game stores no cast for. The player
+        /// picks the performers at run time in the original game, so the install
+        /// only says which characters are allowed to appear. The permitted list is
+        /// used when the concert has one, and otherwise the characters the install
+        /// ships a live-usable outfit for fill the five slots.
+        /// </summary>
+        private static void BuildFromInstall(string persistentRoot, int musicId, int maxMembers, IClipResolver resolver,
+            List<CastMemberDef> members)
+        {
+            using (var master = MasterDb.Open(persistentRoot))
+            {
+                if (master == null)
+                {
+                    return;
+                }
+
+                var permitted = master.Permission(musicId);
+                var candidates = new List<int>();
+                foreach (var row in permitted)
+                {
+                    if (!candidates.Contains(row.charaId))
+                    {
+                        candidates.Add(row.charaId);
+                    }
+                }
+
+                if (candidates.Count == 0)
+                {
+                    // the game lets the player choose anyone for this song, so the
+                    // performers are the characters the install dresses for live
+                    candidates = master.LiveDressOwners();
+                }
+
+                if (candidates.Count == 0)
+                {
+                    Debug.LogWarning($"[dancelab] concert {musicId} has no performers the install can dress");
+                    return;
+                }
+
+                Debug.Log($"[dancelab] concert {musicId} has no stored cast; " +
+                          $"building one from {candidates.Count} install performers");
+
+                for (var slot = 0; slot < SlotGroups.Length && members.Count < maxMembers; slot++)
+                {
+                    var charaId = candidates[slot % candidates.Count];
+                    var dress = master.RaceDress(charaId);
+                    var bodyBundle = resolver.ResolveBodyBundle(charaId, dress);
+                    if (string.IsNullOrEmpty(bodyBundle))
+                    {
+                        bodyBundle = resolver.ResolveBodyBundle(charaId, new LiveDressRow { charaId = charaId });
+                    }
+
+                    if (string.IsNullOrEmpty(bodyBundle))
+                    {
+                        Debug.LogWarning($"[dancelab] concert {musicId} performer {charaId} has no body prefab in the install");
+                        continue;
+                    }
+
+                    var clip = resolver.ResolveClip(musicId, slot);
+                    if (string.IsNullOrEmpty(clip))
+                    {
+                        Debug.LogWarning($"[dancelab] concert {musicId} slot {slot} has no motion clip in the install");
+                        continue;
+                    }
+
+                    members.Add(new CastMemberDef
+                    {
+                        positionId = slot + 1,
+                        charaId = charaId,
+                        bodyBundle = bodyBundle,
+                        dressId = dress.id,
                         color = dress.dressColorMain ?? "",
                         sequenceIndex = slot,
                         clip = clip,

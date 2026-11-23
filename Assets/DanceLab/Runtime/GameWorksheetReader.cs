@@ -19,8 +19,38 @@ namespace DanceLab.Runtime
     }
 
     /// <summary>
+    /// One formation offset key, which is where a slot stands and which way it
+    /// faces at a point in the concert.
+    /// </summary>
+    public struct FormationOffset
+    {
+        public int frame;
+        public Vector3 position;
+        public float rotationY;
+        public float localRotationY;
+        public bool visible;
+    }
+
+    /// <summary>
+    /// Everything the concert's worksheet says: the clip schedule and the
+    /// formation offsets.
+    /// </summary>
+    public class Worksheet
+    {
+        /// <summary>The clip schedule, indexed by the worksheet's slot order.</summary>
+        public List<List<WorksheetSegment>> segments = new List<List<WorksheetSegment>>();
+
+        /// <summary>
+        /// The formation offsets, indexed the same way. The game's own stage
+        /// positions for each slot.
+        /// </summary>
+        public List<List<FormationOffset>> offsets = new List<List<FormationOffset>>();
+    }
+
+    /// <summary>
     /// Reads the installed concert worksheet, which is the game's own schedule of
-    /// which motion clip each performer plays and when.
+    /// which motion clip each performer plays and when, and where each slot
+    /// stands.
     ///
     /// The worksheet lives in the cutt bundle for the concert. It is the game's
     /// own LiveTimelineWorkSheet component, and the stub assembly carries a
@@ -37,7 +67,14 @@ namespace DanceLab.Runtime
         public static List<List<WorksheetSegment>> ReadSegments(
             GameMetaReader.MetaDb meta, string dataRoot, int musicId)
         {
-            var result = new List<List<WorksheetSegment>>();
+            return Read(meta, dataRoot, musicId).segments;
+        }
+
+        /// <summary>Reads the schedule and the formation offsets in one pass.</summary>
+        public static Worksheet Read(
+            GameMetaReader.MetaDb meta, string dataRoot, int musicId)
+        {
+            var result = new Worksheet();
             var sheetName = $"cutt/cutt_son{musicId}/son{musicId}_camera";
             var row = meta.Lookup(sheetName) ?? meta.Lookup(sheetName.ToLowerInvariant());
             if (row == null)
@@ -78,12 +115,67 @@ namespace DanceLab.Runtime
 
             foreach (var slot in slots)
             {
-                result.Add(ReadSlot(slot));
+                result.segments.Add(ReadSlot(slot));
             }
 
-            Debug.Log($"[dancelab] worksheet son{musicId}: {result.Count} slots, " +
-                      $"{CountSegments(result)} segments");
+            ReadFormationOffsets(sheet.formationOffsetSet, result.offsets);
+
+            Debug.Log($"[dancelab] worksheet son{musicId}: {result.segments.Count} slots, " +
+                      $"{CountSegments(result.segments)} segments, " +
+                      $"{CountOffsets(result.offsets)} formation offsets");
             return result;
+        }
+
+        /// <summary>
+        /// Reads the game's own stage positions for each slot. The worksheet
+        /// names them by the slot's place on the stage, and the first five are
+        /// the ones DanceLab renders.
+        /// </summary>
+        private static void ReadFormationOffsets(
+            LiveTimelineFormationOffsetData set, List<List<FormationOffset>> result)
+        {
+            if (set == null)
+            {
+                return;
+            }
+
+            var lists = new List<LiveTimelineKeyFormationOffsetDataList>
+            {
+                set.centerKeys, set.left1Keys, set.right1Keys, set.left2Keys, set.right2Keys
+            };
+
+            foreach (var list in lists)
+            {
+                var offsets = new List<FormationOffset>();
+                if (list?.thisList != null)
+                {
+                    foreach (var key in list.thisList)
+                    {
+                        offsets.Add(new FormationOffset
+                        {
+                            frame = key.frame,
+                            position = new Vector3(key.Position?.x ?? 0f, key.Position?.y ?? 0f, key.Position?.z ?? 0f),
+                            rotationY = key.RotationY,
+                            localRotationY = key.LocalRotationY,
+                            visible = key.visible != 0
+                        });
+                    }
+                }
+
+                result.Add(offsets);
+            }
+        }
+
+        /// <summary>Counts every formation offset across the slots.</summary>
+        private static int CountOffsets(List<List<FormationOffset>> slots)
+        {
+            var count = 0;
+            foreach (var slot in slots)
+            {
+                count += slot.Count;
+            }
+
+            return count;
         }
 
         /// <summary>Reads one performer's list of scheduled clips.</summary>

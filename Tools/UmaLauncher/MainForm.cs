@@ -382,7 +382,11 @@ namespace UmaLauncher
                 int dressId = recommended.GetValueOrDefault(pos + 1, (0, -1)).Item2;
                 if (charaId == 0)
                 {
-                    charaId = allowed.Count > 0 ? allowed[pos % allowed.Count] : 0;
+                    // the game stores no cast for this song, so the first performers
+                    // who own a live outfit fill the slots
+                    var candidates = allowed.Where(id => liveDresses.Any(d => d.CharaId == id)).ToList();
+                    var pool = candidates.Count > 0 ? candidates : allowed;
+                    charaId = pool.Count > 0 ? pool[pos % pool.Count] : 0;
                     dressId = DefaultDress(song, charaId);
                 }
 

@@ -40,6 +40,9 @@ namespace DanceLab.Runtime
 
         private CameraMode cameraMode = CameraMode.Static;
 
+        /// <summary>The point the camera frames, which is the dance room's centre.</summary>
+        private Vector3 cameraFocus = Vector3.zero;
+
         /// <summary>True while a deterministic capture owns the camera framing.</summary>
         public bool cameraOwnedByCapture;
 
@@ -562,6 +565,7 @@ namespace DanceLab.Runtime
             var halfHeight = (maxY - minY) / 2f;
             var depth = maxZ - minZ;
             var focus = new Vector3(focusX, focusY, focusZ);
+            cameraFocus = new Vector3(focusX, 0f, focusZ);
 
             labCamera.fieldOfView = 40f;
             var aspect = labCamera.aspect;
@@ -608,7 +612,10 @@ namespace DanceLab.Runtime
 
         /// <summary>
         /// Keeps the dance room in step with the camera, so the room's size follows
-        /// the window size.
+        /// the window size. The room is centred on the point the camera frames,
+        /// which is the cast's own centre, not on one dancer's live position: a
+        /// dancer who walks across the stage would otherwise drag the room's
+        /// bounds away from what the camera shows.
         /// </summary>
         private void RefreshRoomBounds()
         {
@@ -617,23 +624,7 @@ namespace DanceLab.Runtime
                 return;
             }
 
-            var focus = new Vector3(0f, 0f, 0f);
-            foreach (var member in castMembers)
-            {
-                if (member.Instance == null)
-                {
-                    continue;
-                }
-
-                var smr = member.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
-                if (smr != null)
-                {
-                    focus = smr.bounds.center;
-                    break;
-                }
-            }
-
-            driver.SetRoomCamera(labCamera, focus);
+            driver.SetRoomCamera(labCamera, cameraFocus);
         }
 
         /// <summary>
@@ -750,6 +741,11 @@ namespace DanceLab.Runtime
                 var resolver = new RuntimeCastBuilder.InstallResolver(meta);
                 Debug.Log($"[dancelab] install carries {resolver.BodyNameCount} body prefabs and " +
                           $"{resolver.MotionNameCount} live motion clips");
+
+                // the install's own clip index is the list of concerts that can be
+                // played, so the runtime knows what the game actually ships
+                var concerts = GameCharacter.DiscoverConcerts(persistentRoot);
+                Debug.Log($"[dancelab] install carries {concerts.Count} live concerts with motion");
 
                 var worksheet = GameWorksheetReader.ReadSegments(meta, persistentRoot, musicId);
                 var cast = RuntimeCastBuilder.Build(persistentRoot, musicId, 5, resolver, pendingSelection, worksheet);
@@ -1191,6 +1187,7 @@ namespace DanceLab.Runtime
 
             labCamera.transform.position = focus + new Vector3(0f, 0.2f, -3.2f);
             labCamera.transform.LookAt(focus);
+            cameraFocus = new Vector3(focus.x, 0f, focus.z);
         }
 
         private int lastScreenWidth = -1;

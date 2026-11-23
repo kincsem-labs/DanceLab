@@ -183,6 +183,28 @@ namespace DanceLab.Runtime
             return row;
         }
 
+        /// <summary>
+        /// Lists the characters the install dresses for a live concert, in the
+        /// order the game stores them. A concert with no stored cast lets the
+        /// player choose from these.
+        /// </summary>
+        public List<int> LiveDressOwners()
+        {
+            var owners = new List<int>();
+            var sql = Utf8Z(
+                "SELECT DISTINCT chara_id FROM dress_data " +
+                "WHERE chara_id > 0 AND (use_live = 1 OR use_live_theater = 1) ORDER BY chara_id");
+            Query(sql, statement =>
+            {
+                var charaId = (int)SqliteColumnInt64(statement, 0);
+                if (charaId > 0 && !owners.Contains(charaId))
+                {
+                    owners.Add(charaId);
+                }
+            });
+            return owners;
+        }
+
         private bool Query(byte[] sql, Action<IntPtr> onRow)
         {
             if (handle == IntPtr.Zero)
