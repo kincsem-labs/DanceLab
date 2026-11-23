@@ -171,6 +171,34 @@ namespace DanceLab.Runtime
                 return row;
             }
 
+            /// <summary>
+            /// Lists asset names under one folder prefix, most specific last, so the
+            /// caller can pick the take it wants from what the install actually has.
+            /// </summary>
+            public List<string> NamesUnder(string prefix, int limit)
+            {
+                var names = new List<string>();
+                if (handle == IntPtr.Zero)
+                {
+                    return names;
+                }
+
+                var sql = Utf8Z($"SELECT n FROM a WHERE n LIKE '{prefix}%' ORDER BY n DESC LIMIT {limit}");
+                var rc = SqlitePrepare(handle, sql, sql.Length, out var statement, IntPtr.Zero);
+                if (rc != SqliteOk)
+                {
+                    Debug.LogWarning($"[dancelab] meta name query failed for {prefix}");
+                    return names;
+                }
+
+                while (SqliteStep(statement) == SqliteRow)
+                {
+                    names.Add(MarshalString(SqliteColumnText(statement, 0)));
+                }
+                SqliteFinalize(statement);
+                return names;
+            }
+
             /// <summary>Lists asset names matching a substring, for finding outfit variants.</summary>
             public List<string> NamesContaining(string fragment, int limit)
             {

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -186,26 +187,52 @@ namespace DanceLab.Runtime
         /// </summary>
         public GameMetaReader.AssetRow ResolveBankRow()
         {
-            var candidates = new[]
-            {
-                $"sound/l/{songId}/snd_bgm_live_{songId}_oke_02.awb",
-                $"sound/l/{songId}/snd_bgm_live_{songId}_oke_01.awb",
-            };
-
             using var meta = GameMetaReader.MetaDb.Open(Path.Combine(dataRoot, "meta"));
             if (meta == null)
             {
                 return null;
             }
 
-            foreach (var candidate in candidates)
+            // the concert's own takes in preference order: the instrument-leaning
+            // oke_02, then oke_01, then the preview take, then any other bank the
+            // install carries, so a concert whose oke_02 bundle was never downloaded
+            // still plays something
+            var banks = new List<string>();
+            foreach (var name in meta.NamesUnder($"sound/l/{songId}/", 200))
             {
-                var row = meta.Lookup(candidate);
-                if (row != null)
+                if (name.EndsWith(".awb"))
                 {
+                    banks.Add(name);
+                }
+            }
+
+            foreach (var suffix in new[] { $"_{songId}_oke_02.", $"_{songId}_oke_01.", $"_{songId}_preview_02." })
+            {
+                foreach (var name in banks)
+                {
+                    if (!name.Contains(suffix))
+                    {
+                        continue;
+                    }
+
+                    var row = meta.Lookup(name);
+                    if (row != null && File.Exists(Path.Combine(dataRoot, "dat", row.hash.Substring(0, 2), row.hash)))
+                    {
+                        return row;
+                    }
+                }
+            }
+
+            foreach (var name in banks)
+            {
+                var row = meta.Lookup(name);
+                if (row != null && File.Exists(Path.Combine(dataRoot, "dat", row.hash.Substring(0, 2), row.hash)))
+                {
+                    Debug.Log($"[dancelab] no oke or preview bank on disk for song {songId}; using {name}");
                     return row;
                 }
             }
+
             return null;
         }
 
