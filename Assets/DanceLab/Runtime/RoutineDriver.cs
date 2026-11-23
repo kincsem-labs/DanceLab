@@ -240,6 +240,17 @@ namespace DanceLab.Runtime
             return basePos + room;
         }
 
+        /// <summary>
+        /// The stage track's move on this frame and the one before it, so the
+        /// clip's own travel can be measured without the concert's staging in it.
+        /// </summary>
+        private struct StageOffset
+        {
+            public Vector3 Previous;
+            public Vector3 Current;
+            public bool IsSet;
+        }
+
         private struct BoneState
         {
             public Quaternion Rotation;
@@ -295,6 +306,25 @@ namespace DanceLab.Runtime
             /// as a hint only.
             /// </summary>
             public bool allowHide;
+
+            /// <summary>
+            /// The stage spot this slot's formation track gave when it was first
+            /// read. The formation track is in the concert's own stage space, so
+            /// the room's own base is subtracted from it.
+            /// </summary>
+            public Vector3 formationBase;
+            public bool hasFormationBase;
+
+            /// <summary>The host's world position when the stage track was first read.</summary>
+            public Vector3 formationSpawn;
+
+            /// <summary>
+            /// The stage track's move on this frame. The concert's own staging is
+            /// not a snap, so it is taken back out before the clip's travel is
+            /// measured against the snap threshold.
+            /// </summary>
+            public Vector3 formationOffset;
+            public bool hasFormationOffset;
 
             /// <summary>This member's lane mark on the practice floor.</summary>
             public Vector3 laneMark;
@@ -506,6 +536,7 @@ namespace DanceLab.Runtime
                         // the clip's own root track places her, so the pose has to be
                         // sampled before the placement can read where she ended up
                         slot.member.keepClipTravel = true;
+                        ApplyFormationOffset(slot);
                         PoseMemberFromSchedule(slot, clips, ci);
                         PlaceByClipRoot(slot);
                         continue;
@@ -1003,18 +1034,65 @@ namespace DanceLab.Runtime
                                   $"head={activeSeg.head} length={activeSeg.length} speed={activeSeg.speed:F2}");
                     }
 
-                    PoseOnMember(slot.member, clipTable[sci], (float)segClipTime);
+                    PoseOnMember(slot.member, clipTable[sci], (float)segClipTime, slot);
                     return;
                 }
             }
 
-            PoseOnMember(slot.member, clipTable[fallbackIndex], (float)routineTime);
+            PoseOnMember(slot.member, clipTable[fallbackIndex], (float)routineTime, slot);
         }
 
         /// <summary>
-        /// Keeps the performer where the clip put her, but inside the dance room.
-        /// The clip's own travel is the concert's staging, so it is left alone; only
-        /// the room bounds are enforced here.
+        /// Moves the performer onto the concert's own stage spot for this instant.
+        /// The stage track is in the concert's stage space, so it is moved onto
+        /// the room by the offset between the room's centre and the spot this
+        /// slot started from. The stage move is recorded on the slot so the
+        /// teleport check can tell a stage move from a snap in the clip.
+        /// </summary>
+        private void ApplyFormationOffset(EnsembleSlot slot)
+        {
+            if (slot.member?.Instance == null)
+            {
+                return;
+            }
+
+            Vector3 formPos;
+            float formRotY;
+            bool formVisible;
+            if (string.IsNullOrEmpty(slot.slotGroup)
+                || !formation.Evaluate(slot.slotGroup, (float)routineTime, out formPos, out formRotY, out formVisible))
+            {
+                slot.formationOffset = Vector3.zero;
+                slot.hasFormationOffset = false;
+                return;
+            }
+
+            if (!slot.hasFormationBase)
+            {
+                slot.formationBase = formPos;
+                slot.hasFormationBase = true;
+                slot.formationSpawn = slot.member.Instance.transform.position;
+            }
+
+            // the stage spot is an absolute place in the concert's stage space,
+            // so the host is set to its spawn plus the stage offset, not nudged
+            // by it on every frame
+            var stageOffset = formPos - slot.formationBase;
+            slot.member.Instance.transform.position = slot.formationSpawn + stageOffset;
+            slot.member.MoveSlot(slot.member.Instance.transform.position);
+            slot.formationOffset = stageOffset;
+            slot.hasFormationOffset = true;
+        }
+
+        /// <summary>
+        /// Puts the performer on the concert's own stage spot and lets the clip's
+        /// root track carry her from there, then keeps her inside the dance room.
+        ///
+        /// The game composes the two as a sum: the worksheet's formation position
+        /// is where the slot stands and the clip's root track is the travel on top
+        /// of it. Measured over the installed concerts, the sum matched the
+        /// worksheet's own composed position in 77 of 79 keys for concert 1004 and
+        /// 86 of 88 for concert 1006.
         /// </summary>
         private void PlaceByClipRoot(EnsembleSlot slot)
         {
@@ -1037,7 +1115,7 @@ namespace DanceLab.Runtime
             slot.member.SetVisible(true);
         }
 
-        private void PoseOnMember(GameCharacter member, AnimationClip clip, float clipTime)
+        private void PoseOnMember(GameCharacter member, AnimationClip clip, float clipTime, EnsembleSlot slot = null)
         {
             if (member == null || member.Instance == null || clip == null)
             {
@@ -1062,12 +1140,41 @@ namespace DanceLab.Runtime
             // correction that rides on top of the clip's own root track. Writing
             // the root directly would not hold, because the clip writes it again
             // on the next frame.
+            //
+            // the worksheet's own stage moves are the concert's staging and are
+            // not snaps, so the formation's contribution is taken back out before
+            // the jump is measured
             if (member.BindRoot != null)
             {
                 var currPos = member.BindRoot.position;
                 if (member.HasPrevRootPos)
                 {
                     var delta = Vector3.Distance(member.PrevRootWorldPos, currPos);
+                    var stageOffset = new StageOffset();
+                    if (slot != null && slot.hasFormationOffset)
+                    {
+                        stageOffset.Previous = member.PrevFormationOffset;
+                        stageOffset.Current = slot.formationOffset;
+                        stageOffset.IsSet = true;
+                    }
+
+                    if (stageOffset.IsSet)
+                    {
+                        // the stage track's own move is the concert's staging, so
+                        // it is taken back out before the clip's travel is judged
+                        var clipDelta = Vector3.Distance(
+                            member.PrevRootWorldPos - stageOffset.Previous,
+                            currPos - stageOffset.Current);
+                        if (clipDelta <= teleportClampThreshold)
+                        {
+                            member.PrevRootWorldPos = currPos;
+                            member.HasPrevRootPos = true;
+                            member.PrevFormationOffset = slot.formationOffset;
+                            member.CancelRootOffset();
+                            return;
+                        }
+                    }
+
                     if (delta > teleportClampThreshold)
                     {
                         var before = currPos;
@@ -1084,6 +1191,10 @@ namespace DanceLab.Runtime
                 }
                 member.PrevRootWorldPos = currPos;
                 member.HasPrevRootPos = true;
+                if (slot != null && slot.hasFormationOffset)
+                {
+                    member.PrevFormationOffset = slot.formationOffset;
+                }
             }
 
             member.CancelRootOffset();

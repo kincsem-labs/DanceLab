@@ -19,6 +19,19 @@ namespace DanceLab.Runtime
         /// <summary>The five standing spots DanceLab renders, in slot order.</summary>
         private static readonly string[] SlotGroups = { "center", "left1", "right1", "left2", "right2" };
 
+        /// <summary>
+        /// The worksheet's formation group for every slot a concert can have. A
+        /// concert with more than five performers keeps its extra slots in the
+        /// game's own place order, so the names run on to place06 and past it.
+        /// </summary>
+        private static readonly string[] AllSlotGroups =
+        {
+            "center", "left1", "right1", "left2", "right2",
+            "place06", "place07", "place08", "place09", "place10",
+            "place11", "place12", "place13", "place14", "place15",
+            "place16", "place17", "place18", "place19", "place20"
+        };
+
         private static readonly float[] FallbackX = { 0f, -1.6f, 1.6f, -3f, 3f };
 
         /// <summary>Builds the cast for one concert, or returns null when the install cannot supply it.</summary>
@@ -38,17 +51,17 @@ namespace DanceLab.Runtime
             var members = new List<CastMemberDef>();
             if (selection != null && selection.slots != null)
             {
-                BuildFromSelection(musicId, maxMembers, resolver, selection, members);
+                BuildFromSelection(musicId, maxMembers, resolver, selection, members, worksheet);
             }
 
             if (members.Count == 0)
             {
-                BuildFromMaster(persistentRoot, musicId, maxMembers, resolver, members);
+                BuildFromMaster(persistentRoot, musicId, maxMembers, resolver, members, worksheet);
             }
 
             if (members.Count == 0)
             {
-                BuildFromInstall(persistentRoot, musicId, maxMembers, resolver, members);
+                BuildFromInstall(persistentRoot, musicId, maxMembers, resolver, members, worksheet);
             }
 
             if (members.Count == 0)
@@ -114,9 +127,55 @@ namespace DanceLab.Runtime
             }
         }
 
+        /// <summary>The worksheet's formation group for one slot.</summary>
+        private static string SlotGroupFor(int slot)
+        {
+            if (slot >= 0 && slot < AllSlotGroups.Length)
+            {
+                return AllSlotGroups[slot];
+            }
+
+            return "center";
+        }
+
+        /// <summary>The practice floor's fallback spot for one slot.</summary>
+        private static float FallbackXFor(int slot)
+        {
+            if (slot >= 0 && slot < FallbackX.Length)
+            {
+                return FallbackX[slot];
+            }
+
+            // an extra slot keeps the row's own spacing, pushed out to the side
+            var side = (slot % 2 == 0) ? 1f : -1f;
+            var row = (slot - FallbackX.Length) / 2 + 1;
+            return side * (3f + 1.4f * row);
+        }
+
+        /// <summary>
+        /// The clip the concert's worksheet names for one slot. A worksheet's slot
+        /// may hold several clips over the song, and the first is the one the slot
+        /// opens on.
+        /// </summary>
+        private static string WorksheetMotion(List<List<WorksheetSegment>> worksheet, int slot)
+        {
+            if (worksheet == null || slot < 0 || slot >= worksheet.Count)
+            {
+                return null;
+            }
+
+            var scheduled = worksheet[slot];
+            if (scheduled == null || scheduled.Count == 0)
+            {
+                return null;
+            }
+
+            return scheduled[0].clip;
+        }
+
         /// <summary>Builds the cast from the launcher's per-slot pick.</summary>
         private static void BuildFromSelection(int musicId, int maxMembers, IClipResolver resolver,
-            LauncherSelection selection, List<CastMemberDef> members)
+            LauncherSelection selection, List<CastMemberDef> members, List<List<WorksheetSegment>> worksheet)
         {
             var ordered = new List<LauncherSlot>(selection.slots);
             ordered.Sort((a, b) => a.position.CompareTo(b.position));
@@ -147,7 +206,7 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
-                var clip = resolver.ResolveClip(musicId, slot);
+                var clip = resolver.ResolveClip(musicId, slot, WorksheetMotion(worksheet, slot));
                 if (string.IsNullOrEmpty(clip))
                 {
                     Debug.LogWarning($"[dancelab] music {musicId} performer {pick.chara_id} has no motion clip in the install");
@@ -173,7 +232,7 @@ namespace DanceLab.Runtime
 
         /// <summary>Builds the cast from the game's own formation table.</summary>
         private static void BuildFromMaster(string persistentRoot, int musicId, int maxMembers, IClipResolver resolver,
-            List<CastMemberDef> members)
+            List<CastMemberDef> members, List<List<WorksheetSegment>> worksheet)
         {
             using (var master = MasterDb.Open(persistentRoot))
             {
@@ -210,7 +269,7 @@ namespace DanceLab.Runtime
                         continue;
                     }
 
-                    var clip = resolver.ResolveClip(musicId, slot);
+                    var clip = resolver.ResolveClip(musicId, slot, WorksheetMotion(worksheet, slot));
                     if (string.IsNullOrEmpty(clip))
                     {
                         Debug.LogWarning($"[dancelab] concert {musicId} performer {row.charaId} has no motion clip in the install");
@@ -243,7 +302,7 @@ namespace DanceLab.Runtime
         /// ships a live-usable outfit for fill the five slots.
         /// </summary>
         private static void BuildFromInstall(string persistentRoot, int musicId, int maxMembers, IClipResolver resolver,
-            List<CastMemberDef> members)
+            List<CastMemberDef> members, List<List<WorksheetSegment>> worksheet)
         {
             using (var master = MasterDb.Open(persistentRoot))
             {
@@ -289,10 +348,16 @@ namespace DanceLab.Runtime
                     }
                 }
 
+                // the concert's worksheet says how many slots the concert has, and
+                // a concert may have more than the five the practice room shows
+                var slotCount = worksheet != null && worksheet.Count > 0
+                    ? worksheet.Count
+                    : SlotGroups.Length;
+
                 var next = 0;
-                for (var slot = 0; slot < SlotGroups.Length && members.Count < maxMembers; slot++)
+                for (var slot = 0; slot < slotCount && members.Count < maxMembers; slot++)
                 {
-                    var clip = resolver.ResolveClip(musicId, slot);
+                    var clip = resolver.ResolveClip(musicId, slot, WorksheetMotion(worksheet, slot));
                     if (string.IsNullOrEmpty(clip))
                     {
                         Debug.LogWarning($"[dancelab] concert {musicId} slot {slot} has no motion clip in the install");
@@ -327,8 +392,8 @@ namespace DanceLab.Runtime
                             color = dress.dressColorMain ?? "",
                             sequenceIndex = slot,
                             clip = clip,
-                            slotGroup = SlotGroups[slot],
-                            fallbackX = FallbackX[slot],
+                            slotGroup = SlotGroupFor(slot),
+                            fallbackX = FallbackXFor(slot),
                             fallbackZ = 0f,
                             segments = new MotionSegment[0]
                         };
@@ -352,7 +417,7 @@ namespace DanceLab.Runtime
             string ResolveBodyBundle(int charaId, LiveDressRow dress);
 
             /// <summary>Returns the installed motion clip name for a concert slot, or empty.</summary>
-            string ResolveClip(int musicId, int slot);
+            string ResolveClip(int musicId, int slot, string worksheetMotion);
         }
 
         /// <summary>
@@ -487,15 +552,14 @@ namespace DanceLab.Runtime
                 return null;
             }
 
-            public string ResolveClip(int musicId, int slot)
+            public string ResolveClip(int musicId, int slot, string worksheetMotion)
             {
-                var suffix = SlotSuffix(slot);
-                if (suffix == null)
+                var leaf = LeafForSlot(musicId, slot, worksheetMotion);
+                if (leaf == null)
                 {
                     return null;
                 }
 
-                var leaf = $"anm_liv_son{musicId:0000}_{suffix}";
                 var plain = $"3d/motion/live/body/son{musicId:0000}/{leaf}";
                 if (motionNames.Contains(plain))
                 {
@@ -550,6 +614,67 @@ namespace DanceLab.Runtime
                 }
 
                 return match;
+            }
+
+            /// <summary>
+            /// The clip a slot dances. The concert's own worksheet names the clip
+            /// for every slot, and a concert may use any number of slots, so the
+            /// worksheet is the source. The fixed slot naming is only the fallback
+            /// for a concert whose worksheet is missing.
+            /// </summary>
+            private string LeafForSlot(int musicId, int slot, string worksheetMotion)
+            {
+                if (!string.IsNullOrEmpty(worksheetMotion))
+                {
+                    var leaf = worksheetMotion.Substring(worksheetMotion.LastIndexOf('/') + 1);
+                    if (motionNames.Contains($"3d/motion/live/body/son{musicId:0000}/{leaf}"))
+                    {
+                        return leaf;
+                    }
+
+                    // the worksheet's spelling may differ from the install's by case
+                    // alone, such as its uppercase R against the install's lowercase r
+                    foreach (var name in motionNames)
+                    {
+                        var candidate = name.Substring(name.LastIndexOf('/') + 1);
+                        if (string.Equals(candidate, leaf, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return candidate;
+                        }
+                    }
+
+                    // the worksheet's clip may be a variant the install spells
+                    // differently, so a prefix match answers when one bundle does
+                    string match = null;
+                    foreach (var name in motionNames)
+                    {
+                        var candidate = name.Substring(name.LastIndexOf('/') + 1);
+                        if (!candidate.StartsWith(leaf + "_", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        if (match != null)
+                        {
+                            return null;
+                        }
+
+                        match = candidate;
+                    }
+
+                    if (match != null)
+                    {
+                        return match;
+                    }
+                }
+
+                var suffix = SlotSuffix(slot);
+                if (suffix == null)
+                {
+                    return null;
+                }
+
+                return $"anm_liv_son{musicId:0000}_{suffix}";
             }
 
             private static string SlotSuffix(int slot)

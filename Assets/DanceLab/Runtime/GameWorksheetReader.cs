@@ -139,9 +139,15 @@ namespace DanceLab.Runtime
                 return;
             }
 
+            // the worksheet carries a stage track for every slot a concert can
+            // have, so the first five are the ones DanceLab shows and the rest
+            // are the game's own extra places
             var lists = new List<LiveTimelineKeyFormationOffsetDataList>
             {
-                set.centerKeys, set.left1Keys, set.right1Keys, set.left2Keys, set.right2Keys
+                set.centerKeys, set.left1Keys, set.right1Keys, set.left2Keys, set.right2Keys,
+                set.place06Keys, set.place07Keys, set.place08Keys, set.place09Keys, set.place10Keys,
+                set.place11Keys, set.place12Keys, set.place13Keys, set.place14Keys, set.place15Keys,
+                set.place16Keys, set.place17Keys, set.place18Keys, set.place19Keys, set.place20Keys
             };
 
             foreach (var list in lists)

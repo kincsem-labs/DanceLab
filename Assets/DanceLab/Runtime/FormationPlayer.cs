@@ -86,6 +86,59 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Loads the stage positions the installed concert worksheet carries, so
+        /// the same evaluator serves the shipped data and the game's own track.
+        /// The worksheet names its slots in the game's order, which is the same
+        /// order the routine's slot groups use.
+        /// </summary>
+        public void LoadWorksheetOffsets(List<List<FormationOffset>> slots, float timelineHz)
+        {
+            tracks.Clear();
+            if (slots == null)
+            {
+                return;
+            }
+
+            var groups = new[]
+            {
+                "center", "left1", "right1", "left2", "right2",
+                "place06", "place07", "place08", "place09", "place10",
+                "place11", "place12", "place13", "place14", "place15",
+                "place16", "place17", "place18", "place19", "place20"
+            };
+
+            for (var slot = 0; slot < slots.Count && slot < groups.Length; slot++)
+            {
+                var source = slots[slot];
+                if (source == null || source.Count == 0)
+                {
+                    continue;
+                }
+
+                var keys = new List<FormationKey>(source.Count);
+                foreach (var offset in source)
+                {
+                    keys.Add(new FormationKey
+                    {
+                        frame = offset.frame,
+                        time = offset.frame / timelineHz,
+                        x = offset.position.x,
+                        y = offset.position.y,
+                        z = offset.position.z,
+                        rotY = offset.rotationY,
+                        visible = offset.visible ? 1 : 0,
+                        interp = 0,
+                        easing = 0,
+                        curve = null
+                    });
+                }
+
+                keys.Sort(delegate(FormationKey a, FormationKey b) { return a.time.CompareTo(b.time); });
+                tracks[groups[slot]] = keys;
+            }
+        }
+
+        /// <summary>
         /// Returns the authored placement for one slot at one song time, or false
         /// when that slot has no track.
         /// </summary>

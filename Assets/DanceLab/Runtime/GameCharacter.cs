@@ -59,6 +59,12 @@ namespace DanceLab.Runtime
         /// </summary>
         public Vector3 RootCorrection { get; private set; }
 
+        /// <summary>
+        /// The stage track's move on the frame the root was last measured, so a
+        /// stage move is not mistaken for a snap in the clip's own root track.
+        /// </summary>
+        public Vector3 PrevFormationOffset { get; set; }
+
         /// <summary>Adds a correction to the root, on top of the clip's own track.</summary>
         public void AddRootCorrection(Vector3 delta)
         {

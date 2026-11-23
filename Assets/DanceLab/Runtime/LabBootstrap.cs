@@ -28,6 +28,9 @@ namespace DanceLab.Runtime
         private int runtimeMusicId;
         private bool runtimeRoutineReady;
 
+        /// <summary>The installed concert worksheet's own stage positions, per slot.</summary>
+        private System.Collections.Generic.List<List<FormationOffset>> runtimeWorksheetOffsets;
+
         /// <summary>How the practice room frames the stage.</summary>
         public enum CameraMode
         {
@@ -399,6 +402,15 @@ namespace DanceLab.Runtime
         /// </summary>
         private void LoadFormation(Routine routine)
         {
+            // a concert built from the install carries the game's own stage
+            // positions, which replace the shipped track
+            if (runtimeWorksheetOffsets != null && runtimeWorksheetOffsets.Count > 0)
+            {
+                driver.formation.LoadWorksheetOffsets(runtimeWorksheetOffsets, routine.timelineHz);
+                Debug.Log($"[dancelab] worksheet formation loaded: {runtimeWorksheetOffsets.Count} slots");
+                return;
+            }
+
             if (string.IsNullOrEmpty(routine.formationResource))
             {
                 Debug.Log("[dancelab] routine ships no formation track");
@@ -747,8 +759,8 @@ namespace DanceLab.Runtime
                 var concerts = GameCharacter.DiscoverConcerts(persistentRoot);
                 Debug.Log($"[dancelab] install carries {concerts.Count} live concerts with motion");
 
-                var worksheet = GameWorksheetReader.ReadSegments(meta, persistentRoot, musicId);
-                var cast = RuntimeCastBuilder.Build(persistentRoot, musicId, 5, resolver, pendingSelection, worksheet);
+                var worksheet = GameWorksheetReader.Read(meta, persistentRoot, musicId);
+                var cast = RuntimeCastBuilder.Build(persistentRoot, musicId, 5, resolver, pendingSelection, worksheet.segments);
                 if (cast == null || cast.members.Length == 0)
                 {
                     return false;
@@ -756,6 +768,7 @@ namespace DanceLab.Runtime
 
                 runtimeCast = cast;
                 runtimeMusicId = musicId;
+                runtimeWorksheetOffsets = worksheet.offsets;
 
                 // a runtime routine plays the concert's first motion clip for every
                 // performer, so the whole cast shares one timeline
