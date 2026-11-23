@@ -371,7 +371,9 @@ namespace DanceLab.Runtime
                     return;
                 }
 
-                foreach (var name in meta.NamesContaining("3d/chara/body/", 20000))
+                // the install carries more body assets than a fixed cap allows, and a
+                // cap that cuts the list leaves the higher character ids invisible
+                foreach (var name in meta.NamesContaining("3d/chara/body/", 100000))
                 {
                     bodyNames.Add(name);
                 }
