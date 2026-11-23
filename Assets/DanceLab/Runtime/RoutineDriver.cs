@@ -64,6 +64,14 @@ namespace DanceLab.Runtime
             /// member crosses the room or walks through the others.
             /// </summary>
             FixedLane,
+
+            /// <summary>
+            /// The motion clip's own root track places the performer, so a run-in,
+            /// a walk across the stage and a move around another dancer all happen
+            /// as the concert recorded them. Only a baked teleport is corrected, and
+            /// only back inside the dance room.
+            /// </summary>
+            ClipRoot,
         }
 
         public const double TimelineHz = 60.0;
@@ -107,6 +115,10 @@ namespace DanceLab.Runtime
         [Tooltip("Smoothing applied to every joint in humanized mode, in seconds.")]
         public float jointDamping = 0.045f;
 
+        [Header("Teleport clamp")]
+        [Tooltip("Root delta per keyframe above this is treated as an engine-side teleport snap and clamped to the dance room bounds.")]
+        public float teleportClampThreshold = 0.5f;
+
         private AnimationClip[] clips;
         private GameObject proxyA;
         private GameObject proxyB;
@@ -124,6 +136,79 @@ namespace DanceLab.Runtime
             new Dictionary<string, Vector3>();
 
         private const string RootBone = "Position";
+
+        /// <summary>Dance room bounds, read from the window size at runtime.</summary>
+        private Vector3 danceRoomMin;
+        private Vector3 danceRoomMax;
+        private bool danceRoomBoundsDirty = true;
+
+        /// <summary>
+        /// The camera whose visible world span defines the room. The room is as wide
+        /// as the window shows and half as deep, so a wider window gives a wider
+        /// room and the dancers never leave the frame.
+        /// </summary>
+        public Camera roomCamera;
+
+        /// <summary>The world point the room is measured around.</summary>
+        public Vector3 roomFocus = Vector3.zero;
+
+        /// <summary>
+        /// Points the room at the camera that frames the stage, so the room's size
+        /// follows the window size. Called whenever the camera moves or the window
+        /// changes size.
+        /// </summary>
+        public void SetRoomCamera(Camera cam, Vector3 focus)
+        {
+            roomCamera = cam;
+            roomFocus = focus;
+            danceRoomBoundsDirty = true;
+        }
+
+        private void UpdateDanceRoomBounds()
+        {
+            if (!danceRoomBoundsDirty)
+            {
+                return;
+            }
+
+            var halfWidth = 7.5f;
+            var halfDepth = 3.75f;
+            var cam = roomCamera;
+            if (cam != null)
+            {
+                // the visible world span at the focus depth, which follows the
+                // window size because the frustum follows it
+                var distance = Vector3.Distance(cam.transform.position, roomFocus);
+                if (distance > 0.01f)
+                {
+                    var tanVertical = Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);
+                    var aspect = cam.aspect;
+                    if (aspect <= 0.1f)
+                    {
+                        aspect = 16f / 9f;
+                    }
+
+                    halfWidth = distance * tanVertical * aspect;
+                    halfDepth = halfWidth * 0.5f;
+                }
+            }
+
+            danceRoomMin = new Vector3(roomFocus.x - halfWidth, -Mathf.Infinity, roomFocus.z - halfDepth);
+            danceRoomMax = new Vector3(roomFocus.x + halfWidth, Mathf.Infinity, roomFocus.z + halfDepth);
+            danceRoomBoundsDirty = false;
+
+            Debug.Log($"[dancelab] ROOM halfWidth={halfWidth:F3} halfDepth={halfDepth:F3} " +
+                      $"focus=({roomFocus.x:F3},{roomFocus.z:F3}) window={Screen.width}x{Screen.height}");
+        }
+
+        private Vector3 ClampToDanceRoom(Vector3 pos)
+        {
+            UpdateDanceRoomBounds();
+            return new Vector3(
+                Mathf.Clamp(pos.x, danceRoomMin.x, danceRoomMax.x),
+                pos.y,
+                Mathf.Clamp(pos.z, danceRoomMin.z, danceRoomMax.z));
+        }
 
         private struct BoneState
         {
@@ -233,6 +318,16 @@ namespace DanceLab.Runtime
             routine = rt;
             clips = clipTable;
             paths = rigPaths;
+
+            // reset teleport snap tracking for every ensemble member when a new
+            // routine starts, so the first frame is not flagged as a teleport
+            foreach (var slot in ensemble)
+            {
+                if (slot.member != null)
+                {
+                    slot.member.ResetRootTracking();
+                }
+            }
 
             if (proxyA != null)
             {
@@ -373,6 +468,16 @@ namespace DanceLab.Runtime
                         continue;
                     }
 
+                    if (placementMode == PlacementMode.ClipRoot)
+                    {
+                        // the clip's own root track places her, so the pose has to be
+                        // sampled before the placement can read where she ended up
+                        slot.member.keepClipTravel = true;
+                        PoseMemberFromSchedule(slot, clips, ci);
+                        PlaceByClipRoot(slot);
+                        continue;
+                    }
+
                     if (placementMode == PlacementMode.FixedLane)
                     {
                         PlaceInLane(slot);
@@ -384,21 +489,7 @@ namespace DanceLab.Runtime
 
                     // every member dances her own schedule, because a concert may
                     // switch one performer's clip while the others keep dancing
-                    if (slot.segments.Count > 0)
-                    {
-                        double segClipTime;
-                        var activeSeg = slot.SegmentAt(routineTime, routine.timelineHz, out segClipTime);
-                        var sci = IndexOfClip(activeSeg.clip);
-                        if (sci < 0 || clips[sci] == null)
-                        {
-                            continue;
-                        }
-
-                        PoseOnMember(slot.member, clips[sci], (float)segClipTime);
-                        continue;
-                    }
-
-                    PoseOnMember(slot.member, clips[ci], (float)routineTime);
+                    PoseMemberFromSchedule(slot, clips, ci);
                 }
 
                 if (placementMode == PlacementMode.FixedLane)
@@ -858,6 +949,50 @@ namespace DanceLab.Runtime
             }
         }
 
+        /// <summary>
+        /// Poses one performer from her own segment schedule, because a concert may
+        /// switch one performer's clip while the others keep dancing.
+        /// </summary>
+        private void PoseMemberFromSchedule(EnsembleSlot slot, AnimationClip[] clipTable, int fallbackIndex)
+        {
+            if (slot.segments.Count > 0)
+            {
+                double segClipTime;
+                var activeSeg = slot.SegmentAt(routineTime, routine.timelineHz, out segClipTime);
+                var sci = IndexOfClip(activeSeg.clip);
+                if (sci >= 0 && clipTable[sci] != null)
+                {
+                    PoseOnMember(slot.member, clipTable[sci], (float)segClipTime);
+                    return;
+                }
+            }
+
+            PoseOnMember(slot.member, clipTable[fallbackIndex], (float)routineTime);
+        }
+
+        /// <summary>
+        /// Keeps the performer where the clip put her, but inside the dance room.
+        /// The clip's own travel is the concert's staging, so it is left alone; only
+        /// the room bounds are enforced here.
+        /// </summary>
+        private void PlaceByClipRoot(EnsembleSlot slot)
+        {
+            if (slot.member?.BindRoot == null)
+            {
+                return;
+            }
+
+            var root = slot.member.BindRoot;
+            var clamped = ClampToDanceRoom(root.position);
+            if ((clamped - root.position).sqrMagnitude > 0.000001f)
+            {
+                root.position = clamped;
+            }
+
+            slot.visible = true;
+            slot.member.SetVisible(true);
+        }
+
         private void PoseOnMember(GameCharacter member, AnimationClip clip, float clipTime)
         {
             if (member == null || member.Instance == null || clip == null)
@@ -869,6 +1004,30 @@ namespace DanceLab.Runtime
             // curve by transform path, so every bond the clip animates is written
             // regardless of legacy Animation state bookkeeping
             clip.SampleAnimation(member.Instance, Mathf.Repeat(Mathf.Max(0f, clipTime), clip.length));
+
+            // teleport clamp: engine-side camera-POV / stage-run snaps bake large
+            // root-position jumps into the clip data. Anything above the threshold
+            // is a snap, not dance movement, so clamp it to the dance room bounds
+            // instead of letting characters run off-stage or into camera position.
+            if (member.BindRoot != null)
+            {
+                var currPos = member.BindRoot.position;
+                if (member.HasPrevRootPos)
+                {
+                    var delta = Vector3.Distance(member.PrevRootWorldPos, currPos);
+                    if (delta > teleportClampThreshold)
+                    {
+                        var before = currPos;
+                        currPos = ClampToDanceRoom(currPos);
+                        member.BindRoot.position = currPos;
+                        Debug.Log($"[dancelab] TELEPORT member={member.bodyBundleName} delta={delta:F3} " +
+                                  $"from=({member.PrevRootWorldPos.x:F2},{member.PrevRootWorldPos.z:F2}) " +
+                                  $"to=({before.x:F2},{before.z:F2}) clamped=({currPos.x:F2},{currPos.z:F2})");
+                    }
+                }
+                member.PrevRootWorldPos = currPos;
+                member.HasPrevRootPos = true;
+            }
 
             member.CancelRootOffset();
 

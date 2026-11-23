@@ -46,6 +46,18 @@ namespace DanceLab.Runtime
         private Vector3 rootOffset;
         private bool rootOffsetCaptured;
 
+        /// <summary>Previous frame's root world position, for teleport snap detection.</summary>
+        public Vector3 PrevRootWorldPos { get; set; }
+        /// <summary>Whether a previous root position has been recorded.</summary>
+        public bool HasPrevRootPos { get; set; }
+
+        /// <summary>Resets the teleport snap tracker for this character.</summary>
+        public void ResetRootTracking()
+        {
+            HasPrevRootPos = false;
+            PrevRootWorldPos = Vector3.zero;
+        }
+
         /// <summary>The prefab nodes our decoded rig paths map onto.</summary>
         public Dictionary<string, Transform> RealNodes { get; private set; } =
             new Dictionary<string, Transform>();
@@ -146,6 +158,7 @@ namespace DanceLab.Runtime
 
             IndexBoundNodes(BindRoot);
             ReportSkinStructure();
+            CacheLegBoneRests();
 
             // the game prefab faces +Z natively, the same convention the concert
             // formation track assumes, so no compensating spin is applied here
@@ -532,18 +545,17 @@ namespace DanceLab.Runtime
             foreach (var clipName in clipNames)
             {
                 // the song part is spelled out inside the clip name, e.g. anm_liv_son1004_1st
-                var songPart = "son1001";
-                if (clipName.Contains("/"))
+                // no hardcoded default: if we can't parse it from the name, skip it
+                var songPart = "";
+                var parsed = System.Text.RegularExpressions.Regex.Match(clipName, @"son\d+");
+                if (parsed.Success)
                 {
-                    songPart = clipName.Substring(0, clipName.IndexOf('/'));
+                    songPart = parsed.Value;
                 }
                 else
                 {
-                    var parsed = System.Text.RegularExpressions.Regex.Match(clipName, @"son\d+");
-                    if (parsed.Success)
-                    {
-                        songPart = parsed.Value;
-                    }
+                    Debug.LogWarning($"[dancelab] clip {clipName} has no parseable song part, skipping");
+                    continue;
                 }
 
                 parts.Add(songPart);
@@ -597,12 +609,56 @@ namespace DanceLab.Runtime
                 }
             }
 
-            Debug.Log($"[dancelab] game motion clips loaded: {loaded.Count}");
+            Debug.Log("[dancelab] game motion clips loaded: " + loaded.Count);
             foreach (var kv in loaded)
             {
-                Debug.Log($"[dancelab] GAMECLIP {kv.Key} len={kv.Value.length:F3}s frames={kv.Value.frameRate}");
+                Debug.Log("[dancelab] GAMECLIP " + kv.Key + " len=" + kv.Value.length.ToString("F3") + "s frames=" + kv.Value.frameRate);
             }
             return loaded;
+        }
+
+        /// <summary>Discovers every concert song part (sonXXXX) that ships motion clips in the local install.</summary>
+        public static HashSet<string> DiscoverConcerts(string dataRoot)
+        {
+            var concerts = new HashSet<string>();
+            var metaPath = Path.Combine(dataRoot, "meta");
+            if (!File.Exists(metaPath))
+            {
+                return concerts;
+            }
+
+            using (var meta = GameMetaReader.MetaDb.Open(metaPath))
+            {
+                if (meta == null)
+                {
+                    return concerts;
+                }
+
+                // all live body motion bundles live at 3d/motion/live/body/<songPart>/anm_liv_<songPart>_*
+                var names = meta.NamesContaining("anm_liv_son", 5000);
+                foreach (var name in names)
+                {
+                    // extract song part from path: 3d/motion/live/body/son1004/anm_liv_son1004_1st
+                    var slash = name.LastIndexOf('/');
+                    if (slash < 0 || slash + 1 >= name.Length)
+                    {
+                        continue;
+                    }
+                    var part = name.Substring(0, slash);
+                    var partSlash = part.LastIndexOf('/');
+                    if (partSlash < 0)
+                    {
+                        continue;
+                    }
+                    var songPart = part.Substring(partSlash + 1);
+                    if (songPart.StartsWith("son"))
+                    {
+                        concerts.Add(songPart);
+                    }
+                }
+            }
+
+            return concerts;
         }
 
         /// <summary>Binds one legacy animation clip to the character.</summary>
@@ -736,6 +792,12 @@ namespace DanceLab.Runtime
         private bool hasSlot;
 
         /// <summary>
+        /// True when the motion clip's own root track places this dancer, so her
+        /// travel is the concert's staging and must not be taken back.
+        /// </summary>
+        public bool keepClipTravel;
+
+        /// <summary>
         /// Pins the animated Position node to one spot. Concert clips bake locomotion
         /// into this node, so for practice we freeze it at its opening value; assigning
         /// the absolute anchor every frame cannot accumulate drift.
@@ -743,6 +805,13 @@ namespace DanceLab.Runtime
         public void CancelRootOffset()
         {
             if (BindRoot == null)
+            {
+                return;
+            }
+
+            // when the clip's own root track places this dancer, the root's travel
+            // is the concert's staging and must not be frozen at its opening value
+            if (keepClipTravel)
             {
                 return;
             }
@@ -763,6 +832,13 @@ namespace DanceLab.Runtime
         /// </summary>
         public void HoldGround()
         {
+            // when the clip's own root track places the dancer, its travel is the
+            // concert's staging and must survive, so nothing is taken back here
+            if (keepClipTravel)
+            {
+                return;
+            }
+
             var renderer = Instance.GetComponentInChildren<SkinnedMeshRenderer>();
             if (renderer == null)
             {
@@ -1138,5 +1214,115 @@ namespace DanceLab.Runtime
             }
             return null;
         }
+
+        #region Live FK world positions
+
+        /// <summary>Rest position of a bone relative to its parent, sampled once from the loaded prefab.</summary>
+        private struct BoneRest
+        {
+            public Transform node;
+            public Vector3 localPos;
+        }
+
+        private BoneRest? hipRest;
+        private BoneRest? thighLRest;
+        private BoneRest? kneeLRest;
+        private BoneRest? ankleLRest;
+        private BoneRest? thighRRest;
+        private BoneRest? kneeRRest;
+        private BoneRest? ankleRRest;
+
+        private bool legFkReady;
+
+        /// <summary>Caches leg bone rest positions from the loaded prefab so FK can be computed at runtime.</summary>
+        public void CacheLegBoneRests()
+        {
+            if (BindRoot == null || Instance == null)
+            {
+                legFkReady = false;
+                return;
+            }
+
+            hipRest = FindBoneRest(BindRoot, "Hip");
+            thighLRest = FindBoneRest(BindRoot, "Thigh_L");
+            kneeLRest = FindBoneRest(BindRoot, "Knee_L");
+            ankleLRest = FindBoneRest(BindRoot, "Ankle_L");
+            thighRRest = FindBoneRest(BindRoot, "Thigh_R");
+            kneeRRest = FindBoneRest(BindRoot, "Knee_R");
+            ankleRRest = FindBoneRest(BindRoot, "Ankle_R");
+
+            legFkReady = hipRest.HasValue && thighLRest.HasValue && kneeLRest.HasValue &&
+                         ankleLRest.HasValue && thighRRest.HasValue && kneeRRest.HasValue &&
+                         ankleRRest.HasValue;
+
+            if (!legFkReady)
+            {
+                Debug.LogWarning("[dancelab] leg FK bones not all found on prefab; foot world positions unavailable");
+            }
+        }
+
+        private static BoneRest? FindBoneRest(Transform root, string name)
+        {
+            foreach (var t in root.GetComponentsInChildren<Transform>(true))
+            {
+                if (t.name == name)
+                {
+                    return new BoneRest { node = t, localPos = t.localPosition };
+                }
+            }
+            return null;
+        }
+
+        /// <summary>Left foot world position computed from live leg bone rotations via forward kinematics.</summary>
+        public Vector3 LeftFootWorldPos()
+        {
+            if (!legFkReady || hipRest == null || thighLRest == null || kneeLRest == null || ankleLRest == null || BindRoot == null)
+            {
+                return Vector3.zero;
+            }
+            return FkFoot(BindRoot.position, BindRoot.rotation,
+                          hipRest.Value.node.rotation, thighLRest.Value.node.rotation,
+                          kneeLRest.Value.node.rotation, ankleLRest.Value.node.rotation,
+                          hipRest.Value.localPos, thighLRest.Value.localPos,
+                          kneeLRest.Value.localPos, ankleLRest.Value.localPos);
+        }
+
+        /// <summary>Right foot world position computed from live leg bone rotations via forward kinematics.</summary>
+        public Vector3 RightFootWorldPos()
+        {
+            if (!legFkReady || hipRest == null || thighRRest == null || kneeRRest == null || ankleRRest == null || BindRoot == null)
+            {
+                return Vector3.zero;
+            }
+            return FkFoot(BindRoot.position, BindRoot.rotation,
+                          hipRest.Value.node.rotation, thighRRest.Value.node.rotation,
+                          kneeRRest.Value.node.rotation, ankleRRest.Value.node.rotation,
+                          hipRest.Value.localPos, thighRRest.Value.localPos,
+                          kneeRRest.Value.localPos, ankleRRest.Value.localPos);
+        }
+
+        /// <summary>Hip world position computed from root + hip rest offset rotated by current hip rotation.</summary>
+        public Vector3 HipWorldPos()
+        {
+            if (!legFkReady || hipRest == null || BindRoot == null)
+            {
+                return Vector3.zero;
+            }
+            var hipWorld = BindRoot.position + BindRoot.rotation * hipRest.Value.localPos;
+            return hipWorld;
+        }
+
+        private static Vector3 FkFoot(Vector3 rootPos, Quaternion rootRot,
+                                      Quaternion hipRot, Quaternion thighRot, Quaternion kneeRot, Quaternion ankleRot,
+                                      Vector3 hipLocal, Vector3 thighLocal, Vector3 kneeLocal, Vector3 ankleLocal)
+        {
+            var hipWorld = rootPos + rootRot * hipLocal;
+            var thighWorld = hipWorld + hipRot * thighLocal;
+            var kneeWorld = thighWorld + thighRot * kneeLocal;
+            var ankleWorld = kneeWorld + kneeRot * ankleLocal;
+            return ankleWorld;
+        }
+
+        #endregion
     }
 }

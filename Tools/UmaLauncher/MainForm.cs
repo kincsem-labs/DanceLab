@@ -364,6 +364,9 @@ namespace UmaLauncher
             var allowed = Db.AllowedCharas(song.MusicId);
             var recommended = Db.RecommendedCast(song.MusicId);
             int count = song.LiveMemberNumber;
+            // the renderer only draws the first 5 performers, so the picker
+            // never offers more than 5 slots regardless of what the song says.
+            if (count > 5) count = 5;
             int pivot = count / 2;
 
             List<(int index, int position)> order = [];
@@ -476,11 +479,8 @@ namespace UmaLauncher
             var player = Process.Start(new ProcessStartInfo { FileName = exe, WorkingDirectory = dir, UseShellExecute = false });
             if (player != null)
             {
-                ControlForm control = new(dir, player);
-                // un-owned: an owner-attached tool window drags the launcher
-                // forward whenever it is raised; the control window floats
-                // independently and never pulls the launcher up with it.
-                control.Show();
+                // no concert settings window: the player runs alone,
+                // the launcher does not open a control/concert window any more.
             }
         }
 

@@ -23,6 +23,10 @@ namespace DanceLab.Runtime
         private Transform roomRoot;
         private readonly List<GameCharacter> castMembers = new List<GameCharacter>();
         private LauncherSelection pendingSelection;
+        private InstrumentalPlayer musicPlayer;
+        private CastBlob runtimeCast;
+        private int runtimeMusicId;
+        private bool runtimeRoutineReady;
 
         /// <summary>How the practice room frames the stage.</summary>
         public enum CameraMode
@@ -89,7 +93,7 @@ namespace DanceLab.Runtime
 
             // an ensemble routine brings its own cast, each member on its own body
             // bundle and its own motion clip, so the single character stands aside
-            var cast = LoadCast(routines[routineIndex]);
+            var cast = runtimeCast ?? LoadCast(routines[routineIndex]);
             if (cast != null && cast.members.Length > 0)
             {
                 driver.character = null;
@@ -98,6 +102,7 @@ namespace DanceLab.Runtime
                 driver.Configure(routines[routineIndex], table, dancer, rigPaths);
                 LoadEnsembleClips(cast, table);
                 ApplyStartupOverrides();
+                StartMusic(routines[routineIndex]);
                 AimCameraAtCast();
                 ReportCastLayout();
                 MaybeBeginSongTimeCapture();
@@ -156,10 +161,30 @@ namespace DanceLab.Runtime
             }
 
             ApplyStartupOverrides();
+            StartMusic(routines[routineIndex]);
 
             ReportRigBounds();
             EnsureCamera(dancer);
             MaybeBeginSongTimeCapture();
+        }
+
+        private void StartMusic(Routine routine)
+        {
+            // parse song id from routine id, e.g. "1004_1st" -> 1004
+            var parts = routine.id.Split('_');
+            if (parts.Length == 0 || !int.TryParse(parts[0], out var songId) || songId <= 0)
+            {
+                Debug.LogWarning($"[dancelab] routine id '{routine.id}' has no parseable song id, no music");
+                return;
+            }
+
+            var musicGo = new GameObject("MusicPlayer");
+            musicGo.transform.SetParent(transform, false);
+            musicPlayer = musicGo.AddComponent<InstrumentalPlayer>();
+            musicPlayer.songId = songId;
+            musicPlayer.dataRoot = ResolveDataRoot();
+            musicPlayer.PlayFrom(0f);
+            Debug.Log($"[dancelab] music starting for song {songId}");
         }
 
         // starts the deterministic song-time capture when DANCE_CAP_LEN is set
@@ -561,6 +586,7 @@ namespace DanceLab.Runtime
                 labCamera.transform.position =
                     new Vector3(focusX, 1.6f, focusZ + distance);
                 labCamera.transform.LookAt(new Vector3(focusX, 1.0f, focusZ));
+                RefreshRoomBounds();
                 return;
             }
 
@@ -571,11 +597,43 @@ namespace DanceLab.Runtime
                 labCamera.transform.position =
                     new Vector3(focusX, 1.8f, focusZ + distance + depth * 0.5f);
                 labCamera.transform.LookAt(new Vector3(focusX, 1.0f, focusZ - depth * 0.25f));
+                RefreshRoomBounds();
                 return;
             }
 
             labCamera.transform.position = focus - heading * distance + new Vector3(0f, 0.45f, 0f);
             labCamera.transform.LookAt(focus);
+            RefreshRoomBounds();
+        }
+
+        /// <summary>
+        /// Keeps the dance room in step with the camera, so the room's size follows
+        /// the window size.
+        /// </summary>
+        private void RefreshRoomBounds()
+        {
+            if (driver == null || labCamera == null)
+            {
+                return;
+            }
+
+            var focus = new Vector3(0f, 0f, 0f);
+            foreach (var member in castMembers)
+            {
+                if (member.Instance == null)
+                {
+                    continue;
+                }
+
+                var smr = member.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+                if (smr != null)
+                {
+                    focus = smr.bounds.center;
+                    break;
+                }
+            }
+
+            driver.SetRoomCamera(labCamera, focus);
         }
 
         /// <summary>
@@ -668,6 +726,80 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Builds a routine and its cast straight from the installed game files.
+        /// The master database supplies the performers and their dresses, and the
+        /// meta database supplies the body prefabs and motion clips on this disk.
+        /// </summary>
+        private bool BuildRuntimeRoutine(int musicId)
+        {
+            var persistentRoot = ResolveDataRoot();
+            var metaPath = System.IO.Path.Combine(persistentRoot, "meta");
+            if (!System.IO.File.Exists(metaPath))
+            {
+                Debug.LogWarning("[dancelab] no meta database in the install, runtime routine unavailable");
+                return false;
+            }
+
+            using (var meta = GameMetaReader.MetaDb.Open(metaPath))
+            {
+                if (meta == null)
+                {
+                    return false;
+                }
+
+                var resolver = new RuntimeCastBuilder.InstallResolver(meta);
+                Debug.Log($"[dancelab] install carries {resolver.BodyNameCount} body prefabs and " +
+                          $"{resolver.MotionNameCount} live motion clips");
+
+                var cast = RuntimeCastBuilder.Build(persistentRoot, musicId, 5, resolver, pendingSelection);
+                if (cast == null || cast.members.Length == 0)
+                {
+                    return false;
+                }
+
+                runtimeCast = cast;
+                runtimeMusicId = musicId;
+
+                // a runtime routine plays the concert's first motion clip for every
+                // performer, so the whole cast shares one timeline
+                var routine = new Routine
+                {
+                    id = musicId + "_1st",
+                    timelineHz = 60f,
+                    castResource = "",
+                    formationResource = "",
+                };
+
+                foreach (var member in cast.members)
+                {
+                    routine.segments.Add(new MotionSegment
+                    {
+                        clip = member.clip,
+                        start = 0,
+                        length = 0,
+                        head = 0,
+                        speed = 1f,
+                        loop = false,
+                        useSecondMotion = true
+                    });
+                }
+
+                routines.Add(routine);
+                routineIndex = routines.Count - 1;
+                runtimeRoutineReady = true;
+
+                Debug.Log($"[dancelab] runtime routine for music {musicId} with {cast.members.Length} performers");
+                foreach (var member in cast.members)
+                {
+                    Debug.Log($"[dancelab] runtime member {member.charaId} slot={member.slotGroup} " +
+                              $"dress={member.dressId} clip={member.clip} body={member.bodyBundle}");
+                }
+
+                return true;
+            }
+        }
+
+        /// <summary>
         /// Takes the launcher's pick: selection.json chooses the routine by music
         /// id and supplies the dressed cast; without it the env/default path runs.
         /// </summary>
@@ -688,6 +820,14 @@ namespace DanceLab.Runtime
                     Debug.Log($"[dancelab] launcher selected music {sel.music_id} -> routine {routines[i].id}");
                     return;
                 }
+            }
+
+            // no shipped routine for this concert: build one from the install so
+            // every concert the game ships works without a per-concert file
+            if (BuildRuntimeRoutine(sel.music_id))
+            {
+                Debug.Log($"[dancelab] launcher music {sel.music_id} -> runtime routine from the install");
+                return;
             }
 
             Debug.LogWarning($"[dancelab] launcher music {sel.music_id} has no routine in the bank");
@@ -781,10 +921,20 @@ namespace DanceLab.Runtime
                 {
                     driver.placementMode = RoutineDriver.PlacementMode.FixedLane;
                 }
+                else if (lowered == "clip")
+                {
+                    driver.placementMode = RoutineDriver.PlacementMode.ClipRoot;
+                }
                 else
                 {
                     driver.placementMode = RoutineDriver.PlacementMode.StaticSlot;
                 }
+            }
+            else if (runtimeRoutineReady)
+            {
+                // a concert built straight from the install has no authored stage
+                // track, so the motion clip's own root travel is the staging
+                driver.placementMode = RoutineDriver.PlacementMode.ClipRoot;
             }
 
             // DANCE_CAM selects the framing: static holds a fixed frontal view,
@@ -1040,8 +1190,20 @@ namespace DanceLab.Runtime
             labCamera.transform.LookAt(focus);
         }
 
+        private int lastScreenWidth = -1;
+        private int lastScreenHeight = -1;
+
         private void Update()
         {
+            // the room follows the window, so a resize re-measures it
+            if (Screen.width != lastScreenWidth || Screen.height != lastScreenHeight)
+            {
+                lastScreenWidth = Screen.width;
+                lastScreenHeight = Screen.height;
+                RefreshRoomBounds();
+                Debug.Log($"[dancelab] window {lastScreenWidth}x{lastScreenHeight}");
+            }
+
             if (Input.GetKeyDown(KeyCode.RightArrow) && routines != null)
             {
                 routineIndex = (routineIndex + 1) % routines.Count;

@@ -1,0 +1,327 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace DanceLab.Runtime
+{
+    /// <summary>
+    /// Builds a concert's cast from the installed game files.
+    ///
+    /// The launcher's pick is the primary source, because it names the performer and
+    /// dress for every one of the five slots. The game's master database is the
+    /// fallback for a concert launched without a pick. The meta database supplies
+    /// where each body prefab and motion clip lives on disk. Nothing here is
+    /// shipped with DanceLab, so a concert the game adds later works without a new
+    /// cast file.
+    /// </summary>
+    public static class RuntimeCastBuilder
+    {
+        /// <summary>The five standing spots DanceLab renders, in slot order.</summary>
+        private static readonly string[] SlotGroups = { "center", "left1", "right1", "left2", "right2" };
+
+        private static readonly float[] FallbackX = { 0f, -1.6f, 1.6f, -3f, 3f };
+
+        /// <summary>Builds the cast for one concert, or returns null when the install cannot supply it.</summary>
+        public static CastBlob Build(string persistentRoot, int musicId, int maxMembers, IClipResolver resolver,
+            LauncherSelection selection)
+        {
+            if (resolver == null)
+            {
+                return null;
+            }
+
+            var members = new List<CastMemberDef>();
+            if (selection != null && selection.slots != null)
+            {
+                BuildFromSelection(musicId, maxMembers, resolver, selection, members);
+            }
+
+            if (members.Count == 0)
+            {
+                BuildFromMaster(persistentRoot, musicId, maxMembers, resolver, members);
+            }
+
+            if (members.Count == 0)
+            {
+                return null;
+            }
+
+            return new CastBlob
+            {
+                routine = musicId + "_1st",
+                timelineHz = 60f,
+                segmentFrames = 0,
+                formationResource = "",
+                members = members.ToArray()
+            };
+        }
+
+        /// <summary>Builds the cast from the launcher's per-slot pick.</summary>
+        private static void BuildFromSelection(int musicId, int maxMembers, IClipResolver resolver,
+            LauncherSelection selection, List<CastMemberDef> members)
+        {
+            var ordered = new List<LauncherSlot>(selection.slots);
+            ordered.Sort((a, b) => a.position.CompareTo(b.position));
+
+            foreach (var pick in ordered)
+            {
+                if (members.Count >= maxMembers)
+                {
+                    break;
+                }
+
+                if (pick.chara_id <= 0)
+                {
+                    continue;
+                }
+
+                var slot = pick.position - 1;
+                if (slot < 0 || slot >= SlotGroups.Length)
+                {
+                    continue;
+                }
+
+                var dress = new LiveDressRow { charaId = pick.chara_id, id = pick.dress_id };
+                var bodyBundle = resolver.ResolveBodyBundle(pick.chara_id, dress);
+                if (string.IsNullOrEmpty(bodyBundle))
+                {
+                    Debug.LogWarning($"[dancelab] music {musicId} performer {pick.chara_id} has no body prefab in the install");
+                    continue;
+                }
+
+                var clip = resolver.ResolveClip(musicId, slot);
+                if (string.IsNullOrEmpty(clip))
+                {
+                    Debug.LogWarning($"[dancelab] music {musicId} performer {pick.chara_id} has no motion clip in the install");
+                    continue;
+                }
+
+                members.Add(new CastMemberDef
+                {
+                    positionId = pick.position,
+                    charaId = pick.chara_id,
+                    bodyBundle = bodyBundle,
+                    dressId = pick.dress_id,
+                    color = "",
+                    sequenceIndex = slot,
+                    clip = clip,
+                    slotGroup = SlotGroups[slot],
+                    fallbackX = FallbackX[slot],
+                    fallbackZ = 0f,
+                    segments = new MotionSegment[0]
+                });
+            }
+        }
+
+        /// <summary>Builds the cast from the game's own formation table.</summary>
+        private static void BuildFromMaster(string persistentRoot, int musicId, int maxMembers, IClipResolver resolver,
+            List<CastMemberDef> members)
+        {
+            using (var master = MasterDb.Open(persistentRoot))
+            {
+                if (master == null)
+                {
+                    return;
+                }
+
+                var rows = master.RecommendedFormation(musicId);
+                if (rows.Count == 0)
+                {
+                    Debug.LogWarning($"[dancelab] concert {musicId} has no formation rows in the master database");
+                    return;
+                }
+
+                foreach (var row in rows)
+                {
+                    var slot = row.positionId - 1;
+                    if (slot < 0 || slot >= SlotGroups.Length)
+                    {
+                        continue;
+                    }
+
+                    if (members.Count >= maxMembers)
+                    {
+                        break;
+                    }
+
+                    var dress = master.Dress(row.dressId);
+                    var bodyBundle = resolver.ResolveBodyBundle(row.charaId, dress);
+                    if (string.IsNullOrEmpty(bodyBundle))
+                    {
+                        Debug.LogWarning($"[dancelab] concert {musicId} performer {row.charaId} has no body prefab in the install");
+                        continue;
+                    }
+
+                    var clip = resolver.ResolveClip(musicId, slot);
+                    if (string.IsNullOrEmpty(clip))
+                    {
+                        Debug.LogWarning($"[dancelab] concert {musicId} performer {row.charaId} has no motion clip in the install");
+                        continue;
+                    }
+
+                    members.Add(new CastMemberDef
+                    {
+                        positionId = row.positionId,
+                        charaId = row.charaId,
+                        bodyBundle = bodyBundle,
+                        dressId = row.dressId,
+                        color = dress.dressColorMain ?? "",
+                        sequenceIndex = slot,
+                        clip = clip,
+                        slotGroup = SlotGroups[slot],
+                        fallbackX = FallbackX[slot],
+                        fallbackZ = 0f,
+                        segments = new MotionSegment[0]
+                    });
+                }
+            }
+        }
+
+        /// <summary>Finds the body prefab and motion clip a performer needs in the install.</summary>
+        public interface IClipResolver
+        {
+            /// <summary>Returns the body prefab bundle name for a performer, or empty.</summary>
+            string ResolveBodyBundle(int charaId, LiveDressRow dress);
+
+            /// <summary>Returns the installed motion clip name for a concert slot, or empty.</summary>
+            string ResolveClip(int musicId, int slot);
+        }
+
+        /// <summary>
+        /// Resolves assets by asking the install's meta database what actually exists,
+        /// so the answer is always the shipped spelling on this machine.
+        /// </summary>
+        public sealed class InstallResolver : IClipResolver
+        {
+            private readonly HashSet<string> bodyNames = new HashSet<string>();
+            private readonly HashSet<string> motionNames = new HashSet<string>();
+
+            public InstallResolver(GameMetaReader.MetaDb meta)
+            {
+                if (meta == null)
+                {
+                    return;
+                }
+
+                foreach (var name in meta.NamesContaining("3d/chara/body/", 20000))
+                {
+                    bodyNames.Add(name);
+                }
+
+                foreach (var name in meta.NamesContaining("3d/motion/live/body/", 4000))
+                {
+                    motionNames.Add(name);
+                }
+            }
+
+            /// <summary>The body prefab names the install carries, for diagnostics.</summary>
+            public int BodyNameCount => bodyNames.Count;
+
+            /// <summary>The live motion clip names the install carries, for diagnostics.</summary>
+            public int MotionNameCount => motionNames.Count;
+
+            public string ResolveBodyBundle(int charaId, LiveDressRow dress)
+            {
+                // a dress owned by a character gives that character's plain body pack
+                var dressChara = dress.charaId;
+                if (dressChara > 0 && dressChara != charaId)
+                {
+                    var owned = FindBody(dressChara, 0, dressChara);
+                    if (!string.IsNullOrEmpty(owned))
+                    {
+                        return owned;
+                    }
+                }
+
+                // the performer's own body folder is the first choice
+                var own = FindBody(charaId, 0, charaId);
+                if (!string.IsNullOrEmpty(own))
+                {
+                    return own;
+                }
+
+                // a shared body pack follows the dress's own body type
+                if (dress.bodyType > 0)
+                {
+                    var shared = FindBody(dress.bodyType, 0, 0);
+                    if (!string.IsNullOrEmpty(shared))
+                    {
+                        return shared;
+                    }
+                }
+
+                return null;
+            }
+
+            private string FindBody(int folderKey, int sub, int wideKey)
+            {
+                var plain = $"3d/chara/body/bdy{folderKey:0000}_{sub:00}/pfb_bdy{folderKey:0000}_{sub:00}";
+                if (bodyNames.Contains(plain))
+                {
+                    return plain;
+                }
+
+                var prefix = $"3d/chara/body/bdy{folderKey:0000}_{sub:00}/pfb_bdy{folderKey:0000}_{sub:00}_";
+                foreach (var name in bodyNames)
+                {
+                    if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return name;
+                    }
+                }
+
+                if (wideKey > 0 && wideKey != folderKey)
+                {
+                    var wide = $"3d/chara/body/bdy{wideKey:0000}_00/pfb_bdy{wideKey:0000}_00";
+                    if (bodyNames.Contains(wide))
+                    {
+                        return wide;
+                    }
+                }
+
+                return null;
+            }
+
+            public string ResolveClip(int musicId, int slot)
+            {
+                var suffix = SlotSuffix(slot);
+                if (suffix == null)
+                {
+                    return null;
+                }
+
+                var plain = $"3d/motion/live/body/son{musicId:0000}/anm_liv_son{musicId:0000}_{suffix}";
+                if (motionNames.Contains(plain))
+                {
+                    // the runtime matches clips by their asset name, not by path
+                    return plain.Substring(plain.LastIndexOf('/') + 1);
+                }
+
+                // the install may spell the slot differently, so fall back to a prefix
+                var prefix = plain + "_";
+                foreach (var name in motionNames)
+                {
+                    if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return name.Substring(name.LastIndexOf('/') + 1);
+                    }
+                }
+
+                return null;
+            }
+
+            private static string SlotSuffix(int slot)
+            {
+                switch (slot)
+                {
+                    case 0: return "1st";
+                    case 1: return "2nd";
+                    case 2: return "3rd";
+                    case 3: return "l";
+                    case 4: return "r";
+                    default: return null;
+                }
+            }
+        }
+    }
+}

@@ -94,9 +94,10 @@ namespace DanceLab.Runtime
         /// </summary>
         public bool BeginDecode()
         {
-            if (playingRequested || decodeTask != null)
+            // a decode is already running, so there is nothing left to start
+            if (decodeTask != null)
             {
-                return decodeTask != null;
+                return true;
             }
 
             var row = ResolveBankRow();
