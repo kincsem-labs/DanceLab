@@ -51,11 +51,26 @@ namespace DanceLab.Runtime
         /// <summary>Whether a previous root position has been recorded.</summary>
         public bool HasPrevRootPos { get; set; }
 
+        /// <summary>
+        /// The correction kept on top of the clip's own root track. The clip writes
+        /// the root every frame, so a snap is repaired by adding to this offset
+        /// rather than by overwriting the sampled value, which the clip would undo
+        /// on the next frame.
+        /// </summary>
+        public Vector3 RootCorrection { get; private set; }
+
+        /// <summary>Adds a correction to the root, on top of the clip's own track.</summary>
+        public void AddRootCorrection(Vector3 delta)
+        {
+            RootCorrection += delta;
+        }
+
         /// <summary>Resets the teleport snap tracker for this character.</summary>
         public void ResetRootTracking()
         {
             HasPrevRootPos = false;
             PrevRootWorldPos = Vector3.zero;
+            RootCorrection = Vector3.zero;
         }
 
         /// <summary>The prefab nodes our decoded rig paths map onto.</summary>

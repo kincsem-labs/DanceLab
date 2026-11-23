@@ -751,7 +751,8 @@ namespace DanceLab.Runtime
                 Debug.Log($"[dancelab] install carries {resolver.BodyNameCount} body prefabs and " +
                           $"{resolver.MotionNameCount} live motion clips");
 
-                var cast = RuntimeCastBuilder.Build(persistentRoot, musicId, 5, resolver, pendingSelection);
+                var worksheet = GameWorksheetReader.ReadSegments(meta, persistentRoot, musicId);
+                var cast = RuntimeCastBuilder.Build(persistentRoot, musicId, 5, resolver, pendingSelection, worksheet);
                 if (cast == null || cast.members.Length == 0)
                 {
                     return false;
@@ -812,6 +813,16 @@ namespace DanceLab.Runtime
             }
 
             pendingSelection = sel;
+
+            // the install is the source of truth for every concert, so the game
+            // files build the routine first and the shipped files only step in
+            // when the install cannot supply this concert
+            if (BuildRuntimeRoutine(sel.music_id))
+            {
+                Debug.Log($"[dancelab] launcher music {sel.music_id} -> runtime routine from the install");
+                return;
+            }
+
             for (var i = 0; i < routines.Count; i++)
             {
                 if (routines[i].id.StartsWith(sel.music_id + "_", System.StringComparison.Ordinal))
@@ -820,14 +831,6 @@ namespace DanceLab.Runtime
                     Debug.Log($"[dancelab] launcher selected music {sel.music_id} -> routine {routines[i].id}");
                     return;
                 }
-            }
-
-            // no shipped routine for this concert: build one from the install so
-            // every concert the game ships works without a per-concert file
-            if (BuildRuntimeRoutine(sel.music_id))
-            {
-                Debug.Log($"[dancelab] launcher music {sel.music_id} -> runtime routine from the install");
-                return;
             }
 
             Debug.LogWarning($"[dancelab] launcher music {sel.music_id} has no routine in the bank");

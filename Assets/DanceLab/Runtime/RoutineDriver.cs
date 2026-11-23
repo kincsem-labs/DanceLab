@@ -210,6 +210,36 @@ namespace DanceLab.Runtime
                 Mathf.Clamp(pos.z, danceRoomMin.z, danceRoomMax.z));
         }
 
+        /// <summary>
+        /// Keeps a performer's root inside the room without touching the concert's
+        /// own staging. The clip drives the root as a local offset from the
+        /// performer's base, so the offset is what gets measured against the room
+        /// and the base is what gets moved when the offset has to be cut back.
+        /// </summary>
+        private Vector3 ClampMemberToRoom(GameCharacter member, Vector3 worldPos)
+        {
+            if (member?.BindRoot == null)
+            {
+                return worldPos;
+            }
+
+            var root = member.BindRoot;
+            var basePos = root.parent != null ? root.parent.position : Vector3.zero;
+            UpdateDanceRoomBounds();
+
+            // the room is measured around the performer's own base, so the clip's
+            // staging offset is what has to stay inside it
+            var local = worldPos - basePos;
+            var halfWidth = (danceRoomMax.x - danceRoomMin.x) * 0.5f;
+            var halfDepth = (danceRoomMax.z - danceRoomMin.z) * 0.5f;
+            var room = new Vector3(
+                Mathf.Clamp(local.x, -halfWidth, halfWidth),
+                local.y,
+                Mathf.Clamp(local.z, -halfDepth, halfDepth));
+
+            return basePos + room;
+        }
+
         private struct BoneState
         {
             public Quaternion Rotation;
@@ -255,6 +285,9 @@ namespace DanceLab.Runtime
             /// rather than shared by the whole cast.
             /// </summary>
             public List<MotionSegment> segments = new List<MotionSegment>();
+
+            /// <summary>The clip this member is currently dancing, for change logging.</summary>
+            public string activeClip;
 
             /// <summary>
             /// Whether the concert's own switch may take this member off stage. The
@@ -962,6 +995,14 @@ namespace DanceLab.Runtime
                 var sci = IndexOfClip(activeSeg.clip);
                 if (sci >= 0 && clipTable[sci] != null)
                 {
+                    if (slot.activeClip != activeSeg.clip)
+                    {
+                        slot.activeClip = activeSeg.clip;
+                        Debug.Log($"[dancelab] SEGMENT member={slot.member.bodyBundleName} " +
+                                  $"t={routineTime:F2} clip={activeSeg.clip} start={activeSeg.start} " +
+                                  $"head={activeSeg.head} length={activeSeg.length} speed={activeSeg.speed:F2}");
+                    }
+
                     PoseOnMember(slot.member, clipTable[sci], (float)segClipTime);
                     return;
                 }
@@ -983,9 +1024,12 @@ namespace DanceLab.Runtime
             }
 
             var root = slot.member.BindRoot;
-            var clamped = ClampToDanceRoom(root.position);
+            var clamped = ClampMemberToRoom(slot.member, root.position);
             if ((clamped - root.position).sqrMagnitude > 0.000001f)
             {
+                // the correction rides on top of the clip's own track, so the room
+                // is enforced without discarding the concert's staging
+                slot.member.AddRootCorrection(clamped - root.position);
                 root.position = clamped;
             }
 
@@ -1005,10 +1049,19 @@ namespace DanceLab.Runtime
             // regardless of legacy Animation state bookkeeping
             clip.SampleAnimation(member.Instance, Mathf.Repeat(Mathf.Max(0f, clipTime), clip.length));
 
+            // the clip wrote the root from its own track, so the correction that
+            // repaired an earlier snap is put back on top of it
+            if (member.BindRoot != null && member.RootCorrection != Vector3.zero)
+            {
+                member.BindRoot.position += member.RootCorrection;
+            }
+
             // teleport clamp: engine-side camera-POV / stage-run snaps bake large
             // root-position jumps into the clip data. Anything above the threshold
-            // is a snap, not dance movement, so clamp it to the dance room bounds
-            // instead of letting characters run off-stage or into camera position.
+            // is a snap, not dance movement, so the jump is repaired with a
+            // correction that rides on top of the clip's own root track. Writing
+            // the root directly would not hold, because the clip writes it again
+            // on the next frame.
             if (member.BindRoot != null)
             {
                 var currPos = member.BindRoot.position;
@@ -1018,11 +1071,15 @@ namespace DanceLab.Runtime
                     if (delta > teleportClampThreshold)
                     {
                         var before = currPos;
-                        currPos = ClampToDanceRoom(currPos);
-                        member.BindRoot.position = currPos;
+                        var clamped = ClampMemberToRoom(member, currPos);
+                        var correction = clamped - currPos;
+                        member.AddRootCorrection(correction);
+                        member.BindRoot.position = clamped;
                         Debug.Log($"[dancelab] TELEPORT member={member.bodyBundleName} delta={delta:F3} " +
                                   $"from=({member.PrevRootWorldPos.x:F2},{member.PrevRootWorldPos.z:F2}) " +
-                                  $"to=({before.x:F2},{before.z:F2}) clamped=({currPos.x:F2},{currPos.z:F2})");
+                                  $"to=({before.x:F2},{before.z:F2}) clamped=({clamped.x:F2},{clamped.z:F2}) " +
+                                  $"correction=({correction.x:F2},{correction.z:F2})");
+                        currPos = clamped;
                     }
                 }
                 member.PrevRootWorldPos = currPos;

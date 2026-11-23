@@ -22,8 +22,13 @@ namespace DanceLab.Runtime
         private static readonly float[] FallbackX = { 0f, -1.6f, 1.6f, -3f, 3f };
 
         /// <summary>Builds the cast for one concert, or returns null when the install cannot supply it.</summary>
+        /// <param name="worksheet">
+        /// The concert's own clip schedule, indexed by the worksheet's slot order.
+        /// A member takes the schedule for the slot she stands in, so a concert that
+        /// switches clips mid-song plays the switch the way the game authored it.
+        /// </param>
         public static CastBlob Build(string persistentRoot, int musicId, int maxMembers, IClipResolver resolver,
-            LauncherSelection selection)
+            LauncherSelection selection, List<List<WorksheetSegment>> worksheet = null)
         {
             if (resolver == null)
             {
@@ -46,6 +51,8 @@ namespace DanceLab.Runtime
                 return null;
             }
 
+            ApplyWorksheet(members, worksheet);
+
             return new CastBlob
             {
                 routine = musicId + "_1st",
@@ -54,6 +61,52 @@ namespace DanceLab.Runtime
                 formationResource = "",
                 members = members.ToArray()
             };
+        }
+
+        /// <summary>
+        /// Gives each performer the clip schedule the game authored for her slot.
+        /// The worksheet's frame numbers are at the concert's timeline rate, which
+        /// the routine records as its timeline hertz.
+        /// </summary>
+        private static void ApplyWorksheet(List<CastMemberDef> members,
+            List<List<WorksheetSegment>> worksheet)
+        {
+            if (worksheet == null || worksheet.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var member in members)
+            {
+                var slot = member.sequenceIndex;
+                if (slot < 0 || slot >= worksheet.Count)
+                {
+                    continue;
+                }
+
+                var scheduled = worksheet[slot];
+                if (scheduled == null || scheduled.Count == 0)
+                {
+                    continue;
+                }
+
+                var segments = new List<MotionSegment>();
+                foreach (var segment in scheduled)
+                {
+                    segments.Add(new MotionSegment
+                    {
+                        clip = GameWorksheetReader.ClipAssetName(segment.clip),
+                        start = segment.start,
+                        head = segment.head,
+                        length = segment.length,
+                        speed = segment.speed,
+                        loop = segment.loop,
+                        useSecondMotion = segment.useSecondMotion
+                    });
+                }
+
+                member.segments = segments.ToArray();
+            }
         }
 
         /// <summary>Builds the cast from the launcher's per-slot pick.</summary>
@@ -290,24 +343,61 @@ namespace DanceLab.Runtime
                     return null;
                 }
 
-                var plain = $"3d/motion/live/body/son{musicId:0000}/anm_liv_son{musicId:0000}_{suffix}";
+                var leaf = $"anm_liv_son{musicId:0000}_{suffix}";
+                var plain = $"3d/motion/live/body/son{musicId:0000}/{leaf}";
                 if (motionNames.Contains(plain))
                 {
                     // the runtime matches clips by their asset name, not by path
-                    return plain.Substring(plain.LastIndexOf('/') + 1);
+                    return leaf;
                 }
 
-                // the install may spell the slot differently, so fall back to a prefix
-                var prefix = plain + "_";
+                // the install may spell the slot with a different case, such as the
+                // worksheet's uppercase R against the install's lowercase r, so look
+                // for the same leaf without caring about case
+                string match = null;
                 foreach (var name in motionNames)
                 {
-                    if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    var candidate = name.Substring(name.LastIndexOf('/') + 1);
+                    if (!string.Equals(candidate, leaf, StringComparison.OrdinalIgnoreCase))
                     {
-                        return name.Substring(name.LastIndexOf('/') + 1);
+                        continue;
                     }
+
+                    if (match != null)
+                    {
+                        // two bundles claim the slot, so neither can be trusted
+                        return null;
+                    }
+
+                    match = candidate;
                 }
 
-                return null;
+                if (match != null)
+                {
+                    return match;
+                }
+
+                // the slot may only exist as a variant, so fall back to a prefix
+                // match and accept it only when one bundle answers
+                var prefix = leaf + "_";
+                match = null;
+                foreach (var name in motionNames)
+                {
+                    var candidate = name.Substring(name.LastIndexOf('/') + 1);
+                    if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (match != null)
+                    {
+                        return null;
+                    }
+
+                    match = candidate;
+                }
+
+                return match;
             }
 
             private static string SlotSuffix(int slot)
