@@ -278,22 +278,20 @@ namespace DanceLab.Runtime
                 Debug.Log($"[dancelab] concert {musicId} has no stored cast; " +
                           $"building one from {candidates.Count} install performers");
 
+                // the permitted list can name a character the install ships no body
+                // for, such as a background mob, so the wider live list backs it up
+                var pool = new List<int>(candidates);
+                foreach (var charaId in master.LiveDressOwners())
+                {
+                    if (!pool.Contains(charaId))
+                    {
+                        pool.Add(charaId);
+                    }
+                }
+
+                var next = 0;
                 for (var slot = 0; slot < SlotGroups.Length && members.Count < maxMembers; slot++)
                 {
-                    var charaId = candidates[slot % candidates.Count];
-                    var dress = master.RaceDress(charaId);
-                    var bodyBundle = resolver.ResolveBodyBundle(charaId, dress);
-                    if (string.IsNullOrEmpty(bodyBundle))
-                    {
-                        bodyBundle = resolver.ResolveBodyBundle(charaId, new LiveDressRow { charaId = charaId });
-                    }
-
-                    if (string.IsNullOrEmpty(bodyBundle))
-                    {
-                        Debug.LogWarning($"[dancelab] concert {musicId} performer {charaId} has no body prefab in the install");
-                        continue;
-                    }
-
                     var clip = resolver.ResolveClip(musicId, slot);
                     if (string.IsNullOrEmpty(clip))
                     {
@@ -301,20 +299,48 @@ namespace DanceLab.Runtime
                         continue;
                     }
 
-                    members.Add(new CastMemberDef
+                    // walk the pool until a performer the install can actually show
+                    // is found, so a character without a body does not eat a slot
+                    CastMemberDef member = null;
+                    while (member == null && next < pool.Count)
                     {
-                        positionId = slot + 1,
-                        charaId = charaId,
-                        bodyBundle = bodyBundle,
-                        dressId = dress.id,
-                        color = dress.dressColorMain ?? "",
-                        sequenceIndex = slot,
-                        clip = clip,
-                        slotGroup = SlotGroups[slot],
-                        fallbackX = FallbackX[slot],
-                        fallbackZ = 0f,
-                        segments = new MotionSegment[0]
-                    });
+                        var charaId = pool[next++];
+                        var dress = master.RaceDress(charaId);
+                        var bodyBundle = resolver.ResolveBodyBundle(charaId, dress);
+                        if (string.IsNullOrEmpty(bodyBundle))
+                        {
+                            bodyBundle = resolver.ResolveBodyBundle(charaId, new LiveDressRow { charaId = charaId });
+                        }
+
+                        if (string.IsNullOrEmpty(bodyBundle))
+                        {
+                            Debug.LogWarning($"[dancelab] concert {musicId} performer {charaId} has no body prefab in the install");
+                            continue;
+                        }
+
+                        member = new CastMemberDef
+                        {
+                            positionId = slot + 1,
+                            charaId = charaId,
+                            bodyBundle = bodyBundle,
+                            dressId = dress.id,
+                            color = dress.dressColorMain ?? "",
+                            sequenceIndex = slot,
+                            clip = clip,
+                            slotGroup = SlotGroups[slot],
+                            fallbackX = FallbackX[slot],
+                            fallbackZ = 0f,
+                            segments = new MotionSegment[0]
+                        };
+                    }
+
+                    if (member == null)
+                    {
+                        Debug.LogWarning($"[dancelab] concert {musicId} has no performers the install can show");
+                        break;
+                    }
+
+                    members.Add(member);
                 }
             }
         }
@@ -375,7 +401,18 @@ namespace DanceLab.Runtime
                     }
                 }
 
-                // the performer's own body folder is the first choice
+                // the performer's own body folder is the first choice. A character
+                // can ship only a sub-folder, so the dress's own sub is tried first
+                // and the plain folder second.
+                if (dress.bodyTypeSub > 0)
+                {
+                    var sub = FindBody(charaId, dress.bodyTypeSub, charaId);
+                    if (!string.IsNullOrEmpty(sub))
+                    {
+                        return sub;
+                    }
+                }
+
                 var own = FindBody(charaId, 0, charaId);
                 if (!string.IsNullOrEmpty(own))
                 {
@@ -418,6 +455,30 @@ namespace DanceLab.Runtime
                     if (bodyNames.Contains(wide))
                     {
                         return wide;
+                    }
+                }
+
+                // a character may ship only a sub-folder, so any sub-folder's plain
+                // prefab is the last answer for them
+                var folderPrefix = $"3d/chara/body/bdy{folderKey:0000}_";
+                foreach (var name in bodyNames)
+                {
+                    if (!name.StartsWith(folderPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var slash = name.LastIndexOf('/');
+                    if (slash < 0)
+                    {
+                        continue;
+                    }
+
+                    var leaf = name.Substring(slash + 1);
+                    if (leaf.StartsWith("pfb_bdy", StringComparison.OrdinalIgnoreCase) &&
+                        !leaf.Contains("cloth"))
+                    {
+                        return name;
                     }
                 }
 

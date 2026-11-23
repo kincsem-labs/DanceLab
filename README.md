@@ -6,7 +6,7 @@ Everything loads from your local game install at runtime; no game assets are bun
 
 Each performer's clip schedule comes from the concert's own worksheet in the install, so a performer who changes dance part mid-song does so at the frame the game authored. The dance room follows the window size, and a performer keeps the stage movement the clip gives her unless it carries her out of the room.
 
-A concert the game stores no cast for is still playable. The original game lets the player choose the performers there, so DanceLab fills the five slots from the characters the install dresses for a live concert, and the launcher offers every character for such a song.
+A concert the game stores no cast for is still playable. The original game lets the player choose the performers there, so DanceLab fills the five slots from the characters the install dresses for a live concert, and the launcher offers every character for such a song. A performer is taken only when the install actually carries a body for them, so a character the game lists only as a background extra does not take a slot.
 
 Download the latest zip from the GitHub releases, unzip it, and run `UmaLauncher.exe` next to `DanceLab.exe`.
 
