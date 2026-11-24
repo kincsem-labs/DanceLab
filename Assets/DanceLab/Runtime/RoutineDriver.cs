@@ -1032,6 +1032,9 @@ namespace DanceLab.Runtime
                     if (slot.activeClip != activeSeg.clip)
                     {
                         slot.activeClip = activeSeg.clip;
+                        // a new clip starts a new root track, so the previous clip's
+                        // snap repair must not ride onto it
+                        slot.member.ResetRootTracking();
                         Debug.Log($"[dancelab] SEGMENT member={slot.member.bodyBundleName} " +
                                   $"t={routineTime:F2} clip={activeSeg.clip} start={activeSeg.start} " +
                                   $"head={activeSeg.head} length={activeSeg.length} speed={activeSeg.speed:F2}");
@@ -1114,8 +1117,11 @@ namespace DanceLab.Runtime
             if ((clamped - root.position).sqrMagnitude > 0.000001f)
             {
                 // the correction rides on top of the clip's own track, so the room
-                // is enforced without discarding the concert's staging
-                slot.member.AddRootCorrection(clamped - root.position);
+                // is enforced without discarding the concert's staging. it is set,
+                // not accumulated: the clip rewrites the root every frame, so the
+                // repair for this frame is the whole distance back, not a delta on
+                // top of last frame's repair
+                slot.member.SetRootCorrection(clamped - root.position);
                 root.position = clamped;
             }
 
@@ -1184,7 +1190,7 @@ namespace DanceLab.Runtime
                             var held = ClampMemberToRoom(member, currPos);
                             if ((held - currPos).sqrMagnitude > 0.000001f)
                             {
-                                member.AddRootCorrection(held - currPos);
+                                member.SetRootCorrection(held - currPos);
                                 member.BindRoot.position = held;
                                 currPos = held;
                                 member.PrevRootWorldPos = held;
@@ -1198,7 +1204,7 @@ namespace DanceLab.Runtime
                         var before = currPos;
                         var clamped = ClampMemberToRoom(member, currPos);
                         var correction = clamped - currPos;
-                        member.AddRootCorrection(correction);
+                        member.SetRootCorrection(correction);
                         member.BindRoot.position = clamped;
                         Debug.Log($"[dancelab] TELEPORT member={member.bodyBundleName} delta={delta:F3} " +
                                   $"from=({member.PrevRootWorldPos.x:F2},{member.PrevRootWorldPos.z:F2}) " +
@@ -1220,7 +1226,7 @@ namespace DanceLab.Runtime
                 var roomHeld = ClampMemberToRoom(member, currPos);
                 if ((roomHeld - currPos).sqrMagnitude > 0.000001f)
                 {
-                    member.AddRootCorrection(roomHeld - currPos);
+                    member.SetRootCorrection(roomHeld - currPos);
                     member.BindRoot.position = roomHeld;
                     member.PrevRootWorldPos = roomHeld;
                 }

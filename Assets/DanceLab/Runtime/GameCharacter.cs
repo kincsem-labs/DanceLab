@@ -71,6 +71,17 @@ namespace DanceLab.Runtime
             RootCorrection += delta;
         }
 
+        /// <summary>
+        /// Replaces the root correction with an absolute value. A clamp repair
+        /// must be the full distance back into the room, not an increment on top
+        /// of an older one, or the correction compounds frame over frame and the
+        /// dancer glides out of the room.
+        /// </summary>
+        public void SetRootCorrection(Vector3 value)
+        {
+            RootCorrection = value;
+        }
+
         /// <summary>Resets the teleport snap tracker for this character.</summary>
         public void ResetRootTracking()
         {
