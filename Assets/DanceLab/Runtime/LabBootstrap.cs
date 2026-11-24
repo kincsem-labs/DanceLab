@@ -637,6 +637,72 @@ namespace DanceLab.Runtime
             }
 
             driver.SetRoomCamera(labCamera, cameraFocus);
+            UpdateRoomOverlay();
+        }
+
+        /// <summary>
+        /// Draws a simple wire room so the dance-room bounds are visible in 3D:
+        /// a floor quad plus four low walls, resized whenever the window or the
+        /// camera framing changes the room.
+        /// </summary>
+        private readonly List<GameObject> roomOverlay = new List<GameObject>();
+
+        private void UpdateRoomOverlay()
+        {
+            if (driver == null)
+            {
+                return;
+            }
+
+            driver.GetRoomBounds(out var min, out var max);
+            var w = max.x - min.x;
+            var d = max.z - min.z;
+            if (w <= 0.01f || d <= 0.01f)
+            {
+                return;
+            }
+
+            while (roomOverlay.Count > 0)
+            {
+                var go = roomOverlay[roomOverlay.Count - 1];
+                roomOverlay.RemoveAt(roomOverlay.Count - 1);
+                if (go != null)
+                {
+                    Destroy(go);
+                }
+            }
+
+            var mat = new Material(Shader.Find("Hidden/Internal-Colored"));
+            mat.SetColor("_Color", new Color(0.2f, 0.8f, 1f, 0.35f));
+
+            GameObject Part(PrimitiveType type, Vector3 pos, Vector3 scale)
+            {
+                var go = GameObject.CreatePrimitive(type);
+                go.transform.SetParent(roomRoot, false);
+                go.transform.position = pos;
+                go.transform.localScale = scale;
+                var col = go.GetComponent<Collider>();
+                if (col != null)
+                {
+                    Destroy(col);
+                }
+                var r = go.GetComponent<Renderer>();
+                if (r != null)
+                {
+                    r.sharedMaterial = mat;
+                }
+                roomOverlay.Add(go);
+                return go;
+            }
+
+            var cx = (min.x + max.x) * 0.5f;
+            var cz = (min.z + max.z) * 0.5f;
+            var wallH = 2.2f;
+            Part(PrimitiveType.Cube, new Vector3(cx, 0f, cz), new Vector3(w, 0.05f, d));
+            Part(PrimitiveType.Cube, new Vector3(min.x, wallH * 0.5f, cz), new Vector3(0.05f, wallH, d));
+            Part(PrimitiveType.Cube, new Vector3(max.x, wallH * 0.5f, cz), new Vector3(0.05f, wallH, d));
+            Part(PrimitiveType.Cube, new Vector3(cx, wallH * 0.5f, min.z), new Vector3(w, wallH, 0.05f));
+            Part(PrimitiveType.Cube, new Vector3(cx, wallH * 0.5f, max.z), new Vector3(w, wallH, 0.05f));
         }
 
         /// <summary>
@@ -1302,8 +1368,13 @@ namespace DanceLab.Runtime
 
                 var c = smr.bounds.center;
                 var vp = labCamera.WorldToViewportPoint(c);
+                var root = slot.member.BindRoot != null ? slot.member.BindRoot.position : c;
+                var rv = labCamera.WorldToViewportPoint(root);
                 var footY = slot.member.LowestFootY();
                 sb.Append($" {slot.slotGroup}=({c.x:F2},{c.z:F2}|vp{vp.x:F3}");
+                // the root's viewport point shows whether the clamp holds at the
+                // skeleton level or only the mesh bounds stay inside
+                sb.Append($"|rvp{rv.x:F3}");
                 // the foot line shows whether she stands on the floor or sinks into it
                 sb.Append($"|fy{(float.IsNaN(footY) ? 0f : footY):F2}");
                 // the concert's own switch says whether this performer is on stage

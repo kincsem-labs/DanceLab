@@ -201,6 +201,14 @@ namespace DanceLab.Runtime
                       $"focus=({roomFocus.x:F3},{roomFocus.z:F3}) window={Screen.width}x{Screen.height}");
         }
 
+        /// <summary>The dance room's world-space floor bounds, for the room overlay.</summary>
+        public void GetRoomBounds(out Vector3 min, out Vector3 max)
+        {
+            UpdateDanceRoomBounds();
+            min = danceRoomMin;
+            max = danceRoomMax;
+        }
+
         private Vector3 ClampToDanceRoom(Vector3 pos)
         {
             UpdateDanceRoomBounds();
@@ -223,21 +231,16 @@ namespace DanceLab.Runtime
                 return worldPos;
             }
 
-            var root = member.BindRoot;
-            var basePos = root.parent != null ? root.parent.position : Vector3.zero;
             UpdateDanceRoomBounds();
 
-            // the room is measured around the performer's own base, so the clip's
-            // staging offset is what has to stay inside it
-            var local = worldPos - basePos;
-            var halfWidth = (danceRoomMax.x - danceRoomMin.x) * 0.5f;
-            var halfDepth = (danceRoomMax.z - danceRoomMin.z) * 0.5f;
-            var room = new Vector3(
-                Mathf.Clamp(local.x, -halfWidth, halfWidth),
-                local.y,
-                Mathf.Clamp(local.z, -halfDepth, halfDepth));
-
-            return basePos + room;
+            // the clamp is against the room's world bounds, not a local offset
+            // around the performer's base: the base can sit anywhere, so a
+            // per-base room lets her drift off screen while standing in "her"
+            // room
+            return new Vector3(
+                Mathf.Clamp(worldPos.x, danceRoomMin.x, danceRoomMax.x),
+                worldPos.y,
+                Mathf.Clamp(worldPos.z, danceRoomMin.z, danceRoomMax.z));
         }
 
         /// <summary>
@@ -1102,6 +1105,11 @@ namespace DanceLab.Runtime
             }
 
             var root = slot.member.BindRoot;
+            // the pose already ran this frame, so the root holds the clip's
+            // travel plus any correction carried from the last snap; clamp
+            // the live position every frame, not only on detected snaps,
+            // because a snap repaired once can be re-applied by the clip on
+            // later frames at a different stage offset
             var clamped = ClampMemberToRoom(slot.member, root.position);
             if ((clamped - root.position).sqrMagnitude > 0.000001f)
             {
@@ -1171,6 +1179,16 @@ namespace DanceLab.Runtime
                             member.HasPrevRootPos = true;
                             member.PrevFormationOffset = slot.formationOffset;
                             member.CancelRootOffset();
+                            // still clamp the live position: the clip can carry
+                            // the root past the room without a per-frame snap
+                            var held = ClampMemberToRoom(member, currPos);
+                            if ((held - currPos).sqrMagnitude > 0.000001f)
+                            {
+                                member.AddRootCorrection(held - currPos);
+                                member.BindRoot.position = held;
+                                currPos = held;
+                                member.PrevRootWorldPos = held;
+                            }
                             return;
                         }
                     }
@@ -1194,6 +1212,17 @@ namespace DanceLab.Runtime
                 if (slot != null && slot.hasFormationOffset)
                 {
                     member.PrevFormationOffset = slot.formationOffset;
+                }
+
+                // the room is enforced on every frame, not only on snaps: the
+                // clip re-applies its baked travel each frame and a single
+                // snap repair does not hold against it
+                var roomHeld = ClampMemberToRoom(member, currPos);
+                if ((roomHeld - currPos).sqrMagnitude > 0.000001f)
+                {
+                    member.AddRootCorrection(roomHeld - currPos);
+                    member.BindRoot.position = roomHeld;
+                    member.PrevRootWorldPos = roomHeld;
                 }
             }
 
