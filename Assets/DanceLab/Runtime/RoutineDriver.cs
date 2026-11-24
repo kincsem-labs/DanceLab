@@ -237,10 +237,32 @@ namespace DanceLab.Runtime
             // around the performer's base: the base can sit anywhere, so a
             // per-base room lets her drift off screen while standing in "her"
             // room
-            return new Vector3(
+            var held = new Vector3(
                 Mathf.Clamp(worldPos.x, danceRoomMin.x, danceRoomMax.x),
                 worldPos.y,
                 Mathf.Clamp(worldPos.z, danceRoomMin.z, danceRoomMax.z));
+
+            // the room is measured at the focus depth, but the frustum is a
+            // trapezoid: at a different z the visible span is narrower, so a
+            // dancer clamped to the room edge can still sit off screen. clamp
+            // in viewport space as well so she is actually inside the frame
+            var cam = roomCamera;
+            if (cam != null)
+            {
+                var vp = cam.WorldToViewportPoint(held);
+                const float margin = 0.06f;
+                if (vp.x < margin || vp.x > 1f - margin || vp.z <= 0f)
+                {
+                    var clampedVp = new Vector3(
+                        Mathf.Clamp(vp.x, margin, 1f - margin),
+                        vp.y,
+                        vp.z);
+                    var back = cam.ViewportToWorldPoint(clampedVp);
+                    held = new Vector3(back.x, held.y, back.z);
+                }
+            }
+
+            return held;
         }
 
         /// <summary>
@@ -1085,7 +1107,9 @@ namespace DanceLab.Runtime
             // by it on every frame
             var stageOffset = formPos - slot.formationBase;
             slot.member.Instance.transform.position = slot.formationSpawn + stageOffset;
-            slot.member.MoveSlot(slot.member.Instance.transform.position);
+            // the lane mark tracks the concert's stage spot, not the clip's root
+            // travel, so the camera and the room stay framed on the dance floor
+            slot.member.MoveSlot(slot.formationSpawn + stageOffset);
             slot.formationOffset = stageOffset;
             slot.hasFormationOffset = true;
         }
