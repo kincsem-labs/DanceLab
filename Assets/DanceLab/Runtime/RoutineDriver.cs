@@ -558,12 +558,14 @@ namespace DanceLab.Runtime
 
                     if (placementMode == PlacementMode.ClipRoot)
                     {
-                        // the clip's own root track places her, so the pose has to be
-                        // sampled before the placement can read where she ended up
+                        // the worksheet's stage track is the concert's own staging:
+                        // it sets the slot's home and the clip's root track is the
+                        // travel on top. sampling the clip after the formation
+                        // offset lets the snap check see the clip's own move
                         slot.member.keepClipTravel = true;
                         ApplyFormationOffset(slot);
                         PoseMemberFromSchedule(slot, clips, ci);
-                        PlaceByClipRoot(slot);
+                        ClampMemberToRoomLive(slot);
                         continue;
                     }
 
@@ -1051,7 +1053,8 @@ namespace DanceLab.Runtime
                 var sci = IndexOfClip(activeSeg.clip);
                 if (sci >= 0 && clipTable[sci] != null)
                 {
-                    if (slot.activeClip != activeSeg.clip)
+                    var isNewClip = slot.activeClip != activeSeg.clip;
+                    if (isNewClip)
                     {
                         slot.activeClip = activeSeg.clip;
                         // a new clip starts a new root track, so the previous clip's
@@ -1063,6 +1066,15 @@ namespace DanceLab.Runtime
                     }
 
                     PoseOnMember(slot.member, clipTable[sci], (float)segClipTime, slot);
+
+                    // the game blends across a clip switch for half a second
+                    // (UseSecondMotion), so a segment seam is not a snap: the root
+                    // jump at the switch is the blend, not locomotion to repair
+                    if (isNewClip)
+                    {
+                        slot.member.HoldRootAcrossSeam();
+                    }
+
                     return;
                 }
             }
@@ -1115,16 +1127,12 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// Puts the performer on the concert's own stage spot and lets the clip's
-        /// root track carry her from there, then keeps her inside the dance room.
-        ///
-        /// The game composes the two as a sum: the worksheet's formation position
-        /// is where the slot stands and the clip's root track is the travel on top
-        /// of it. Measured over the installed concerts, the sum matched the
-        /// worksheet's own composed position in 77 of 79 keys for concert 1004 and
-        /// 86 of 88 for concert 1006.
+        /// Keeps the performer inside the dance room after the clip's root
+        /// track has run. The worksheet's stage spot is where the slot stands
+        /// and the clip's travel rides on top of it, so the room clamp runs on
+        /// the composed world position every frame.
         /// </summary>
-        private void PlaceByClipRoot(EnsembleSlot slot)
+        private void ClampMemberToRoomLive(EnsembleSlot slot)
         {
             if (slot.member?.BindRoot == null)
             {
@@ -1132,19 +1140,9 @@ namespace DanceLab.Runtime
             }
 
             var root = slot.member.BindRoot;
-            // the pose already ran this frame, so the root holds the clip's
-            // travel plus any correction carried from the last snap; clamp
-            // the live position every frame, not only on detected snaps,
-            // because a snap repaired once can be re-applied by the clip on
-            // later frames at a different stage offset
             var clamped = ClampMemberToRoom(slot.member, root.position);
             if ((clamped - root.position).sqrMagnitude > 0.000001f)
             {
-                // the correction rides on top of the clip's own track, so the room
-                // is enforced without discarding the concert's staging. it is set,
-                // not accumulated: the clip rewrites the root every frame, so the
-                // repair for this frame is the whole distance back, not a delta on
-                // top of last frame's repair
                 slot.member.SetRootCorrection(clamped - root.position);
                 root.position = clamped;
             }
@@ -1184,7 +1182,32 @@ namespace DanceLab.Runtime
             // the jump is measured
             if (member.BindRoot != null)
             {
+                // while a clip-switch blend is running the root jump at the seam
+                // is the blend, not a snap, so the snap check is suspended and the
+                // position is only held inside the room
+                var inSeam = member.InSeamBlend;
                 var currPos = member.BindRoot.position;
+                if (inSeam)
+                {
+                    member.PrevRootWorldPos = currPos;
+                    member.HasPrevRootPos = true;
+                    if (slot != null && slot.hasFormationOffset)
+                    {
+                        member.PrevFormationOffset = slot.formationOffset;
+                    }
+
+                    var seamHeld = ClampMemberToRoom(member, currPos);
+                    if ((seamHeld - currPos).sqrMagnitude > 0.000001f)
+                    {
+                        member.SetRootCorrection(seamHeld - currPos);
+                        member.BindRoot.position = seamHeld;
+                        member.PrevRootWorldPos = seamHeld;
+                    }
+
+                    member.CancelRootOffset();
+                    return;
+                }
+
                 if (member.HasPrevRootPos)
                 {
                     var delta = Vector3.Distance(member.PrevRootWorldPos, currPos);

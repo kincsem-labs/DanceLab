@@ -88,6 +88,38 @@ namespace DanceLab.Runtime
             HasPrevRootPos = false;
             PrevRootWorldPos = Vector3.zero;
             RootCorrection = Vector3.zero;
+            seamHoldFrames = 0;
+        }
+
+        /// <summary>
+        /// Frames left where the snap check is suspended because the clip just
+        /// switched. The game blends across a motion switch (UseSecondMotion), so
+        /// the root jump at the seam is the blend, not locomotion to repair.
+        /// </summary>
+        private int seamHoldFrames;
+
+        /// <summary>
+        /// Suspends the per-frame snap check for a short window after a clip
+        /// switch. 30 frames at 60 fps is half a second, the game's own blend
+        /// length across a motion switch.
+        /// </summary>
+        public void HoldRootAcrossSeam()
+        {
+            seamHoldFrames = 30;
+        }
+
+        /// <summary>True while a clip-switch blend is still running.</summary>
+        public bool InSeamBlend
+        {
+            get
+            {
+                if (seamHoldFrames > 0)
+                {
+                    seamHoldFrames--;
+                    return true;
+                }
+                return false;
+            }
         }
 
         /// <summary>The prefab nodes our decoded rig paths map onto.</summary>
