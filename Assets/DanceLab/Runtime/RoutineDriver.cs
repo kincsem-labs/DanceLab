@@ -188,7 +188,7 @@ namespace DanceLab.Runtime
                         aspect = 16f / 9f;
                     }
 
-                    halfWidth = distance * tanVertical * aspect;
+                    halfWidth = distance * tanVertical * aspect * 0.75f;
                     halfDepth = halfWidth * 0.5f;
                 }
             }
