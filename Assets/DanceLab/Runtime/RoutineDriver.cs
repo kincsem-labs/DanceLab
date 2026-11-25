@@ -575,6 +575,62 @@ namespace DanceLab.Runtime
             return seg.head / rt.timelineHz + into * seg.speed;
         }
 
+        /// <summary>
+        /// The game's placement rule, measured against the camera track's
+        /// charaPos ground truth on the failing concerts: a dancer's world
+        /// position is the clip's root curve anchored on the last camera
+        /// look-at key that carries a charaPos, plus that key's own root
+        /// position. Segment switches do not reset the anchor; the anchor key
+        /// is whatever the camera track last published.
+        /// </summary>
+        public Vector3? AnchoredWorldPosition(int frame, EnsembleSlot slot)
+        {
+            if (cameraTrack == null || slot == null || slot.segments.Count == 0)
+            {
+                return null;
+            }
+            if (!cameraTrack.LatestAnchor(frame, out var anchor))
+            {
+                return null;
+            }
+
+            var seg = slot.SegmentAt(routineTime, routine.timelineHz, out var clipTime);
+            var sci = IndexOfClip(seg.clip);
+            if (sci < 0 || clips == null || clips[sci] == null)
+            {
+                return null;
+            }
+            var clip = clips[sci];
+
+            // root value at the anchor key's frame, inside the anchor's segment
+            var anchorSeg = slot.SegmentAt(anchor.frame / routine.timelineHz, routine.timelineHz, out var anchorClipTime);
+            var aci = IndexOfClip(anchorSeg.clip);
+            if (aci < 0 || clips[aci] == null)
+            {
+                return null;
+            }
+            var anchorRoot = SampleRootPosition(clips[aci], (float)anchorClipTime);
+            var root = SampleRootPosition(clip, (float)clipTime);
+            return anchor.charaPos + (root - anchorRoot);
+        }
+
+        /// <summary>Reads the clip's root Position curve at a clip-local time.</summary>
+        private static Vector3 SampleRootPosition(AnimationClip clip, float clipTime)
+        {
+            var go = new GameObject("RootProbe");
+            try
+            {
+                clip.SampleAnimation(go, Mathf.Repeat(Mathf.Max(0f, clipTime), clip.length));
+                var root = go.transform.Find("Position");
+                var pos = root != null ? root.position : go.transform.position;
+                return pos;
+            }
+            finally
+            {
+                Destroy(go);
+            }
+        }
+
         public void ApplyPose()
         {
             if (routine == null || routine.segments.Count == 0 || rig == null)
@@ -607,6 +663,7 @@ namespace DanceLab.Runtime
                         slot.member.keepClipTravel = true;
                         ApplyFormationOffset(slot);
                         PoseMemberFromSchedule(slot, clips, ci);
+                        ApplyAnchoredPlacement(slot);
                         ClampMemberToRoomLive(slot);
                         continue;
                     }
@@ -1122,6 +1179,32 @@ namespace DanceLab.Runtime
             }
 
             PoseOnMember(slot.member, clipTable[fallbackIndex], (float)routineTime, slot);
+        }
+
+        /// <summary>
+        /// Re-anchors the host transform on the camera track's charaPos ground
+        /// truth. The clip writes the BindRoot underneath the host; the host
+        /// carries the delta between the anchored world position and the
+        /// clip's own root, so the sampled pose and the anchor compose.
+        /// </summary>
+        private void ApplyAnchoredPlacement(EnsembleSlot slot)
+        {
+            if (slot.member?.Instance == null)
+            {
+                return;
+            }
+            var frame = Mathf.RoundToInt((float)(routineTime * routine.timelineHz));
+            var anchored = AnchoredWorldPosition(frame, slot);
+            if (!anchored.HasValue)
+            {
+                return;
+            }
+            var rootWorld = slot.member.BindRoot != null
+                ? slot.member.BindRoot.position
+                : slot.member.Instance.transform.position;
+            var host = slot.member.transform;
+            host.position = anchored.Value + (host.position - rootWorld);
+            slot.member.MoveSlot(host.position);
         }
 
         /// <summary>

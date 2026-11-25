@@ -61,6 +61,32 @@ namespace DanceLab.Runtime
         public bool HasData => positions.Count > 0 || lookAts.Count > 0 || fovs.Count > 0;
 
         /// <summary>
+        /// Samples the last look-at key at or before a frame whose charaPos is
+        /// non-zero. The game stores the tracked character's world position in
+        /// each character-relative key; a zero charaPos means the key does not
+        /// carry one, so the previous carrying key is the anchor.
+        /// </summary>
+        public bool LatestAnchor(int frame, out CameraLookAtKey anchor)
+        {
+            anchor = default(CameraLookAtKey);
+            var found = false;
+            for (var i = 0; i < lookAts.Count; i++)
+            {
+                var key = lookAts[i];
+                if (key.frame > frame)
+                {
+                    break;
+                }
+                if (key.charaPos != Vector3.zero)
+                {
+                    anchor = key;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        /// <summary>
         /// Samples the camera's world position for a frame. A Character-relative
         /// key is resolved against the anchor the slot flags select, which is
         /// what keeps the camera's travel independent of the dancer's travel.
