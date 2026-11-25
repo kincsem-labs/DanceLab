@@ -1,0 +1,203 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace DanceLab.Runtime
+{
+    /// <summary>
+    /// One camera position key, as the game authored it. The position is an
+    /// offset from a character anchor when setType is Character, not a world
+    /// point.
+    /// </summary>
+    public struct CameraPositionKey
+    {
+        public int frame;
+        public int interpolateType;
+        public int setType;
+        public Vector3 position;
+        public Vector3 charaPos;
+        public int charaRelativeBase;
+        public int charaRelativeParts;
+    }
+
+    /// <summary>
+    /// One camera look-at key, as the game authored it.
+    /// </summary>
+    public struct CameraLookAtKey
+    {
+        public int frame;
+        public int interpolateType;
+        public int lookAtType;
+        public Vector3 position;
+        public int lookAtCharaPos;
+        public int lookAtCharaParts;
+        public Vector3 charaPos;
+    }
+
+    /// <summary>
+    /// One camera field-of-view key, as the game authored it.
+    /// </summary>
+    public struct CameraFovKey
+    {
+        public int frame;
+        public int interpolateType;
+        public float fov;
+    }
+
+    /// <summary>
+    /// The concert's authored camera track: where the camera sits, what it
+    /// looks at and how wide the lens is, sampled by frame.
+    /// </summary>
+    public class CameraTrack
+    {
+        public List<CameraPositionKey> positions = new List<CameraPositionKey>();
+        public List<CameraLookAtKey> lookAts = new List<CameraLookAtKey>();
+        public List<CameraFovKey> fovs = new List<CameraFovKey>();
+
+        /// <summary>Whether the track carries anything worth applying.</summary>
+        public bool HasData => positions.Count > 0 || lookAts.Count > 0 || fovs.Count > 0;
+
+        /// <summary>
+        /// Samples the camera's world position for a frame. A Character-relative
+        /// key is resolved against the anchor the slot flags select, which is
+        /// what keeps the camera's travel independent of the dancer's travel.
+        /// </summary>
+        public bool EvaluatePosition(
+            int frame,
+            System.Func<int, Vector3> anchorForSlot,
+            out Vector3 position)
+        {
+            position = Vector3.zero;
+            if (positions.Count == 0)
+            {
+                return false;
+            }
+
+            var index = FindSegment(positions.Count, frame, k => positions[k].frame);
+            var current = positions[index];
+            var next = index + 1 < positions.Count ? positions[index + 1] : current;
+            var blend = Blend(current.frame, next.frame, frame, current.interpolateType);
+
+            var value = Vector3.Lerp(current.position, next.position, blend);
+            if (current.setType == 0)
+            {
+                position = value;
+                return true;
+            }
+
+            var slot = FirstSlotInMask(current.charaRelativeBase);
+            var anchor = anchorForSlot != null && slot >= 0 ? anchorForSlot(slot) : Vector3.zero;
+            position = anchor + value;
+            return true;
+        }
+
+        /// <summary>
+        /// Samples the camera's look-at target for a frame, in the same way.
+        /// </summary>
+        public bool EvaluateLookAt(
+            int frame,
+            System.Func<int, Vector3> anchorForSlot,
+            out Vector3 target)
+        {
+            target = Vector3.zero;
+            if (lookAts.Count == 0)
+            {
+                return false;
+            }
+
+            var index = FindSegment(lookAts.Count, frame, k => lookAts[k].frame);
+            var current = lookAts[index];
+            var next = index + 1 < lookAts.Count ? lookAts[index + 1] : current;
+            var blend = Blend(current.frame, next.frame, frame, current.interpolateType);
+
+            var value = Vector3.Lerp(current.position, next.position, blend);
+            if (current.lookAtType == 0)
+            {
+                target = value;
+                return true;
+            }
+
+            var slot = FirstSlotInMask(current.lookAtCharaPos);
+            var anchor = anchorForSlot != null && slot >= 0 ? anchorForSlot(slot) : Vector3.zero;
+            target = anchor + value;
+            return true;
+        }
+
+        /// <summary>
+        /// Samples the authored field of view for a frame.
+        /// </summary>
+        public bool EvaluateFov(int frame, out float fov)
+        {
+            fov = 0f;
+            if (fovs.Count == 0)
+            {
+                return false;
+            }
+
+            var index = FindSegment(fovs.Count, frame, k => fovs[k].frame);
+            var current = fovs[index];
+            var next = index + 1 < fovs.Count ? fovs[index + 1] : current;
+            var blend = Blend(current.frame, next.frame, frame, current.interpolateType);
+            fov = Mathf.Lerp(current.fov, next.fov, blend);
+            return true;
+        }
+
+        /// <summary>
+        /// The blend weight from the current key to the next one. Hold keeps
+        /// the current value, the other modes move toward the next one.
+        /// </summary>
+        private static float Blend(int currentFrame, int nextFrame, int frame, int interpolateType)
+        {
+            if (interpolateType == 0 || nextFrame <= currentFrame)
+            {
+                return 0f;
+            }
+
+            var t = (frame - currentFrame) / (float)(nextFrame - currentFrame);
+            return Mathf.Clamp01(t);
+        }
+
+        /// <summary>
+        /// Finds the key that owns a frame, which is the last key at or before
+        /// it.
+        /// </summary>
+        private static int FindSegment(int count, int frame, System.Func<int, int> frameOf)
+        {
+            var index = 0;
+            for (var i = 0; i < count; i++)
+            {
+                if (frameOf(i) <= frame)
+                {
+                    index = i;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            return index;
+        }
+
+        /// <summary>
+        /// The lowest slot index a bitmask selects, which is the one the game
+        /// anchors the camera to.
+        /// </summary>
+        private static int FirstSlotInMask(int mask)
+        {
+            if (mask <= 0)
+            {
+                return -1;
+            }
+
+            for (var slot = 0; slot < 32; slot++)
+            {
+                if ((mask & (1 << slot)) != 0)
+                {
+                    return slot;
+                }
+            }
+
+            return -1;
+        }
+    }
+}

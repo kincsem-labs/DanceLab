@@ -45,6 +45,12 @@ namespace DanceLab.Runtime
         /// positions for each slot.
         /// </summary>
         public List<List<FormationOffset>> offsets = new List<List<FormationOffset>>();
+
+        /// <summary>
+        /// The concert's authored camera track: where the camera sits, what it
+        /// looks at and how wide the lens is.
+        /// </summary>
+        public CameraTrack camera = new CameraTrack();
     }
 
     /// <summary>
@@ -119,10 +125,14 @@ namespace DanceLab.Runtime
             }
 
             ReadFormationOffsets(sheet.formationOffsetSet, result.offsets);
+            ReadCameraTrack(sheet, result.camera);
 
             Debug.Log($"[dancelab] worksheet son{musicId}: {result.segments.Count} slots, " +
                       $"{CountSegments(result.segments)} segments, " +
-                      $"{CountOffsets(result.offsets)} formation offsets");
+                      $"{CountOffsets(result.offsets)} formation offsets, " +
+                      $"{result.camera.positions.Count} camera pos keys, " +
+                      $"{result.camera.lookAts.Count} look keys, " +
+                      $"{result.camera.fovs.Count} fov keys");
             return result;
         }
 
@@ -170,6 +180,80 @@ namespace DanceLab.Runtime
 
                 result.Add(offsets);
             }
+        }
+
+        /// <summary>
+        /// Reads the concert's authored camera track. The camera's own position
+        /// keys are character-relative offsets, so the track is kept as it was
+        /// authored and resolved against the dancers at playback time.
+        /// </summary>
+        private static void ReadCameraTrack(LiveTimelineWorkSheet sheet, CameraTrack track)
+        {
+            if (sheet == null || track == null)
+            {
+                return;
+            }
+
+            var positions = sheet.cameraPosKeys?.thisList;
+            if (positions != null)
+            {
+                foreach (var key in positions)
+                {
+                    track.positions.Add(new CameraPositionKey
+                    {
+                        frame = key.frame,
+                        interpolateType = key.interpolateType,
+                        setType = key.setType,
+                        position = ToVector3(key.position),
+                        charaPos = ToVector3(key.charaPos),
+                        charaRelativeBase = key.charaRelativeBase,
+                        charaRelativeParts = key.charaRelativeParts,
+                    });
+                }
+            }
+
+            var lookAts = sheet.cameraLookAtKeys?.thisList;
+            if (lookAts != null)
+            {
+                foreach (var key in lookAts)
+                {
+                    track.lookAts.Add(new CameraLookAtKey
+                    {
+                        frame = key.frame,
+                        interpolateType = key.interpolateType,
+                        lookAtType = key.lookAtType,
+                        position = ToVector3(key.position),
+                        lookAtCharaPos = key.lookAtCharaPos,
+                        lookAtCharaParts = key.lookAtCharaParts,
+                        charaPos = ToVector3(key.charaPos),
+                    });
+                }
+            }
+
+            var fovs = sheet.cameraFovKeys?.thisList;
+            if (fovs != null)
+            {
+                foreach (var key in fovs)
+                {
+                    track.fovs.Add(new CameraFovKey
+                    {
+                        frame = key.frame,
+                        interpolateType = key.interpolateType,
+                        fov = key.fov,
+                    });
+                }
+            }
+        }
+
+        /// <summary>Converts a worksheet vector into a Unity vector.</summary>
+        private static Vector3 ToVector3(Vector3f value)
+        {
+            if (value == null)
+            {
+                return Vector3.zero;
+            }
+
+            return new Vector3(value.x, value.y, value.z);
         }
 
         /// <summary>Counts every formation offset across the slots.</summary>

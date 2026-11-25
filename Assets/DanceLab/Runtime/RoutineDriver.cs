@@ -153,6 +153,16 @@ namespace DanceLab.Runtime
         public Vector3 roomFocus = Vector3.zero;
 
         /// <summary>
+        /// Sets the stage's ground origin, which places the concert's own stage
+        /// coordinates on the practice room's floor.
+        /// </summary>
+        public void SetStageOrigin(Vector3 origin)
+        {
+            stageOrigin = origin;
+            hasStageOrigin = true;
+        }
+
+        /// <summary>
         /// Points the room at the camera that frames the stage, so the room's size
         /// follows the window size. Called whenever the camera moves or the window
         /// changes size.
@@ -193,8 +203,21 @@ namespace DanceLab.Runtime
                 }
             }
 
-            danceRoomMin = new Vector3(roomFocus.x - halfWidth, -Mathf.Infinity, roomFocus.z - halfDepth);
-            danceRoomMax = new Vector3(roomFocus.x + halfWidth, Mathf.Infinity, roomFocus.z + halfDepth);
+            // when the concert's own camera track drives the view, the room must
+            // cover the authored stage rather than the current frustum, otherwise
+            // the world clamp pins dancers to the room edge while the real camera
+            // is looking elsewhere, which reads as sliding
+            if (cameraTrack != null && cameraTrack.HasData)
+            {
+                const float stageExtent = 400f;
+                danceRoomMin = new Vector3(-stageExtent, -Mathf.Infinity, -stageExtent);
+                danceRoomMax = new Vector3(stageExtent, Mathf.Infinity, stageExtent);
+            }
+            else
+            {
+                danceRoomMin = new Vector3(roomFocus.x - halfWidth, -Mathf.Infinity, roomFocus.z - halfDepth);
+                danceRoomMax = new Vector3(roomFocus.x + halfWidth, Mathf.Infinity, roomFocus.z + halfDepth);
+            }
             danceRoomBoundsDirty = false;
 
             Debug.Log($"[dancelab] ROOM halfWidth={halfWidth:F3} halfDepth={halfDepth:F3} " +
@@ -297,6 +320,20 @@ namespace DanceLab.Runtime
 
         /// <summary>The concert's authored stage placement track, when the routine has one.</summary>
         public readonly FormationPlayer formation = new FormationPlayer();
+
+        /// <summary>The concert's authored camera track, when the worksheet carried one.</summary>
+        public CameraTrack cameraTrack;
+
+        /// <summary>
+        /// The stage's ground origin in world space, so the concert's own stage
+        /// coordinates can be placed on the practice room's floor. The game
+        /// authors every position in stage space, and the room's own origin is
+        /// the point the stage sits on.
+        /// </summary>
+        public Vector3 stageOrigin = Vector3.zero;
+
+        /// <summary>Whether the stage origin has been set from the concert's own data.</summary>
+        public bool hasStageOrigin;
 
         /// <summary>One ensemble member: the character plus the clip its slot plays.</summary>
         [Serializable]
@@ -1115,14 +1152,16 @@ namespace DanceLab.Runtime
             }
 
             // the stage spot is an absolute place in the concert's stage space,
-            // so the host is set to its spawn plus the stage offset, not nudged
-            // by it on every frame
-            var stageOffset = formPos - slot.formationBase;
-            slot.member.Instance.transform.position = slot.formationSpawn + stageOffset;
+            // so the host is placed at that place, not nudged by the distance
+            // from wherever it happened to spawn
+            var stagePosition = formPos - stageOrigin;
+            slot.member.Instance.transform.position = stagePosition;
             // the lane mark tracks the concert's stage spot, not the clip's root
             // travel, so the camera and the room stay framed on the dance floor
-            slot.member.MoveSlot(slot.formationSpawn + stageOffset);
-            slot.formationOffset = stageOffset;
+            slot.member.MoveSlot(stagePosition);
+            // the stage track's move on this frame, measured from where the
+            // performer stood when the track was first read
+            slot.formationOffset = formPos - slot.formationBase;
             slot.hasFormationOffset = true;
         }
 

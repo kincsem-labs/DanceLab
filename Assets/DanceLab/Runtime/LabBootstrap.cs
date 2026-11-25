@@ -31,6 +31,9 @@ namespace DanceLab.Runtime
         /// <summary>The installed concert worksheet's own stage positions, per slot.</summary>
         private System.Collections.Generic.List<List<FormationOffset>> runtimeWorksheetOffsets;
 
+        /// <summary>The installed concert worksheet's own camera track.</summary>
+        private CameraTrack runtimeWorksheetCamera;
+
         /// <summary>How the practice room frames the stage.</summary>
         public enum CameraMode
         {
@@ -407,7 +410,14 @@ namespace DanceLab.Runtime
             if (runtimeWorksheetOffsets != null && runtimeWorksheetOffsets.Count > 0)
             {
                 driver.formation.LoadWorksheetOffsets(runtimeWorksheetOffsets, routine.timelineHz);
-                Debug.Log($"[dancelab] worksheet formation loaded: {runtimeWorksheetOffsets.Count} slots");
+                driver.cameraTrack = runtimeWorksheetCamera;
+                Debug.Log($"[dancelab] worksheet formation loaded: {runtimeWorksheetOffsets.Count} slots" +
+                          (driver.cameraTrack != null && driver.cameraTrack.HasData
+                              ? $", camera track {driver.cameraTrack.positions.Count} pos keys"
+                              : ""));
+                // the concert's stage space sits on the room's own origin, so
+                // authored stage coordinates map straight onto the floor
+                driver.SetStageOrigin(Vector3.zero);
                 return;
             }
 
@@ -529,6 +539,9 @@ namespace DanceLab.Runtime
                 camGo.tag = "MainCamera";
             }
 
+            // frame the cast's spawn layout, not its live positions: a dancer who
+            // walks off during the concert must not drag the room (and the camera)
+            // away from the dance floor the tutorial is framed on
             var centers = new List<Vector3>();
             var extents = new List<Vector3>();
             foreach (var member in castMembers)
@@ -537,13 +550,11 @@ namespace DanceLab.Runtime
                 {
                     continue;
                 }
-                var smr = member.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
-                if (smr == null)
-                {
-                    continue;
-                }
-                centers.Add(smr.bounds.center);
-                extents.Add(smr.bounds.extents);
+                // the spawn mark, not the live mesh bounds: the mesh bounds follow
+                // the concert's own travel, which is exactly what must not move
+                // the camera or the room
+                centers.Add(member.CurrentSlot + new Vector3(0f, 0.9f, 0f));
+                extents.Add(new Vector3(0.6f, 0.9f, 0.3f));
             }
 
             if (centers.Count == 0)
@@ -706,10 +717,10 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// Frames the whole cast once for a song window, solving the static camera so
-        /// everyone stays inside the shot from the window start to its end. Called by
-        /// the deterministic capture so a clip never walks out of frame.
-        /// </summary>
+        /// <summary>Frames the whole cast once for a song window, solving the static camera
+        /// on the cast's spawn layout so the dance floor stays a fixed size. Called by
+        /// the deterministic capture; the live positions are deliberately not measured,
+        /// because a dancer who walks off mid-concert must not widen the room.</summary>
         public void FrameCastAcross(float fromTime, float toTime)
         {
             if (labCamera == null || driver == null || castMembers.Count == 0)
@@ -719,32 +730,25 @@ namespace DanceLab.Runtime
 
             Bounds grown = default;
             var any = false;
-            for (var sample = 0; sample <= 8; sample++)
+            foreach (var member in castMembers)
             {
-                var t = Mathf.Lerp(fromTime, toTime, sample / 8f);
-                driver.StepTo(t);
-                foreach (var member in castMembers)
+                if (member.Instance == null)
                 {
-                    if (member.Instance == null)
-                    {
-                        continue;
-                    }
+                    continue;
+                }
 
-                    var smr = member.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
-                    if (smr == null)
-                    {
-                        continue;
-                    }
-
-                    if (!any)
-                    {
-                        grown = smr.bounds;
-                        any = true;
-                    }
-                    else
-                    {
-                        grown.Encapsulate(smr.bounds);
-                    }
+                // the spawn mark, not the live mesh bounds: the mesh follows the
+                // concert's own travel, which must not resize the dance floor
+                var c = member.CurrentSlot + new Vector3(0f, 0.9f, 0f);
+                var b = new Bounds(c, new Vector3(1.2f, 1.8f, 0.6f));
+                if (!any)
+                {
+                    grown = b;
+                    any = true;
+                }
+                else
+                {
+                    grown.Encapsulate(b);
                 }
             }
 
@@ -835,6 +839,7 @@ namespace DanceLab.Runtime
                 runtimeCast = cast;
                 runtimeMusicId = musicId;
                 runtimeWorksheetOffsets = worksheet.offsets;
+                runtimeWorksheetCamera = worksheet.camera;
 
                 // a runtime routine plays the concert's first motion clip for every
                 // performer, so the whole cast shares one timeline
@@ -1325,6 +1330,51 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Applies the concert's own camera track for the current frame. The
+        /// track's own position and look-at values are world points, so the
+        /// camera travels along the path the game authored instead of the
+        /// performers being dragged across the room to fake it.
+        /// </summary>
+        /// <returns>Whether the camera track was applied.</returns>
+        private bool ApplyAuthoredCamera()
+        {
+            var track = driver?.cameraTrack;
+            if (track == null || !track.HasData || labCamera == null)
+            {
+                return false;
+            }
+
+            var frame = Mathf.RoundToInt((float)(driver.RoutineTime * 60.0));
+            if (!track.EvaluatePosition(frame, null, out var position))
+            {
+                return false;
+            }
+
+            if (track.EvaluateLookAt(frame, null, out var target))
+            {
+                labCamera.transform.position = position;
+                labCamera.transform.LookAt(target);
+            }
+            else
+            {
+                labCamera.transform.position = position;
+            }
+
+            if (track.EvaluateFov(frame, out var fov))
+            {
+                // the authored lenses go down to under two degrees, which frames
+                // nothing in a practice room, so the lens keeps a floor
+                labCamera.fieldOfView = Mathf.Clamp(fov, 20f, 80f);
+            }
+
+            // the room follows the camera, so the dance floor is measured
+            // against what the concert's own shot actually shows
+            cameraFocus = new Vector3(target.x, 0f, target.z);
+            RefreshRoomBounds();
+            return true;
+        }
+
+        /// <summary>
         /// Keeps the camera on the cast while the concert's own track moves them
         /// around the stage, and writes where each performer actually ended up so
         /// the placement can be measured rather than eyeballed.
@@ -1336,6 +1386,14 @@ namespace DanceLab.Runtime
             GlobalShade.Publish(labCamera);
 
             if (driver == null || castMembers == null || castMembers.Count == 0)
+            {
+                return;
+            }
+
+            // the concert's own camera track drives the view, so the camera's
+            // travel stays camera travel instead of showing up as the dancers
+            // sliding across the room
+            if (ApplyAuthoredCamera())
             {
                 return;
             }
