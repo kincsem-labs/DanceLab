@@ -1203,12 +1203,12 @@ namespace DanceLab.Runtime
                 ? slot.member.BindRoot.position
                 : slot.member.Instance.transform.position;
             var host = slot.member.transform;
-            // the authored stage height is dropped so dancers and camera share
-            // the lab floor at y=0
-            var anchoredY = anchored.Value.y - stageHeightOffset;
+            // the authored stage height is dropped from the x/z anchor; y is
+            // kept from the clip's own root so feet stay on the lab floor
+            var dy = host.position.y - rootWorld.y;
             host.position = new Vector3(
                 anchored.Value.x + (host.position.x - rootWorld.x),
-                anchoredY + (host.position.y - rootWorld.y),
+                dy,
                 anchored.Value.z + (host.position.z - rootWorld.z));
             slot.member.MoveSlot(host.position);
         }
