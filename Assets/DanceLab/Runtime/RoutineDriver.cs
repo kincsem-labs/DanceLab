@@ -663,7 +663,6 @@ namespace DanceLab.Runtime
                         slot.member.keepClipTravel = true;
                         ApplyFormationOffset(slot);
                         PoseMemberFromSchedule(slot, clips, ci);
-                        ApplyAnchoredPlacement(slot);
                         ClampMemberToRoomLive(slot);
                         continue;
                     }
