@@ -1055,8 +1055,8 @@ namespace DanceLab.Runtime
             }
             else if (runtimeRoutineReady)
             {
-                // a concert built straight from the install has no authored stage
-                // track, so the motion clip's own root travel is the staging
+                // a concert built straight from the install composes each
+                // dancer from her clip's root curve plus the formation track
                 driver.placementMode = RoutineDriver.PlacementMode.ClipRoot;
             }
 

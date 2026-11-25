@@ -662,7 +662,7 @@ namespace DanceLab.Runtime
                         // offset lets the snap check see the clip's own move
                         slot.member.keepClipTravel = true;
                         PoseMemberFromSchedule(slot, clips, ci);
-                        ApplyFormationOffset(slot);
+                        ApplyAnchoredPlacement(slot);
                         ClampMemberToRoomLive(slot);
                         continue;
                     }
