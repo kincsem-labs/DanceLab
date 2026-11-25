@@ -203,15 +203,14 @@ namespace DanceLab.Runtime
                 }
             }
 
-            // when the concert's own camera track drives the view, the room must
-            // cover the authored stage rather than the current frustum, otherwise
-            // the world clamp pins dancers to the room edge while the real camera
-            // is looking elsewhere, which reads as sliding
+            // when the concert's own camera track drives the view, the room clamp
+            // is off entirely: the real camera is what frames the dancers, and a
+            // world-space clamp against a stale frustum pins them to an edge the
+            // camera is not looking at, which reads as sliding
             if (cameraTrack != null && cameraTrack.HasData)
             {
-                const float stageExtent = 400f;
-                danceRoomMin = new Vector3(-stageExtent, -Mathf.Infinity, -stageExtent);
-                danceRoomMax = new Vector3(stageExtent, Mathf.Infinity, stageExtent);
+                danceRoomMin = new Vector3(-Mathf.Infinity, -Mathf.Infinity, -Mathf.Infinity);
+                danceRoomMax = new Vector3(Mathf.Infinity, Mathf.Infinity, Mathf.Infinity);
             }
             else
             {
@@ -270,7 +269,10 @@ namespace DanceLab.Runtime
             // dancer clamped to the room edge can still sit off screen. clamp
             // in viewport space as well so she is actually inside the frame
             var cam = roomCamera;
-            if (cam != null)
+            // with the concert's own camera track driving the view, the camera
+            // frames the dancers itself, so a viewport clamp against the current
+            // shot only fights the authored framing
+            if (cam != null && (cameraTrack == null || !cameraTrack.HasData))
             {
                 var vp = cam.WorldToViewportPoint(held);
                 const float margin = 0.06f;
