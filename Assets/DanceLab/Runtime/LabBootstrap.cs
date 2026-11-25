@@ -1369,10 +1369,10 @@ namespace DanceLab.Runtime
                 {
                     break;
                 }
-                // an absolute key (base 0) starts a new authored space; a
-                // character-relative key inherits the height of the last
-                // carrying key, which is how the game switches stage space
-                if (key.charaRelativeBase == 0 || key.charaPos.y > 0.001f)
+                // an absolute key (base 0) starts a new authored space and its
+                // charaPos carries that space's height; a relative key keeps
+                // the last carrying height
+                if (key.charaRelativeBase == 0 || key.charaPos != Vector3.zero)
                 {
                     height = key.charaPos.y;
                 }
@@ -1395,7 +1395,7 @@ namespace DanceLab.Runtime
                 }
                 // same space rule as position keys: an absolute look-at key
                 // starts a new authored space
-                if (key.lookAtCharaPos == 0 || key.charaPos.y > 0.001f)
+                if (key.lookAtCharaPos == 0 || key.charaPos != Vector3.zero)
                 {
                     height = key.charaPos.y;
                 }

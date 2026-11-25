@@ -77,9 +77,11 @@ namespace DanceLab.Runtime
                 {
                     break;
                 }
-                // an absolute look-at key (base 0) starts a new authored space;
-                // a character-relative key keeps the last carrying anchor
-                if (key.lookAtCharaPos == 0 || key.charaPos.y > 0.001f)
+                // a key carries a world anchor when its tracked-character
+                // position is not fully zero; the game re-anchors per authored
+                // space (stage keys carry the stage height, move keys carry
+                // the floor-space world position)
+                if (key.charaPos != Vector3.zero)
                 {
                     anchor = key;
                     found = true;
