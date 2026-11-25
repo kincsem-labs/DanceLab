@@ -1369,12 +1369,16 @@ namespace DanceLab.Runtime
 
             if (track.EvaluateLookAt(frame, anchor, out var target))
             {
-                labCamera.transform.position = position;
-                labCamera.transform.LookAt(target);
+                // the authored stage height is dropped so the camera and the
+                // dancers share the lab floor at y=0
+                var floorPos = new Vector3(position.x, position.y - track.stageHeight, position.z);
+                var floorTarget = new Vector3(target.x, target.y - track.stageHeight, target.z);
+                labCamera.transform.position = floorPos;
+                labCamera.transform.LookAt(floorTarget);
             }
             else
             {
-                labCamera.transform.position = position;
+                labCamera.transform.position = new Vector3(position.x, position.y - track.stageHeight, position.z);
             }
 
             if (track.EvaluateFov(frame, out var fov))
