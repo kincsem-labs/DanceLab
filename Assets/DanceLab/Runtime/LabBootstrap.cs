@@ -416,9 +416,24 @@ namespace DanceLab.Runtime
                 // lab floor and the authored framing share one y=0
                 if (runtimeWorksheetCamera != null && runtimeWorksheetCamera.positions.Count > 0)
                 {
-                    // both the camera keys and the dancers drop the stage base
-                    // height, so the lab floor and the authored framing share y=0
+                    // the camera keys' charaPos is the tracked character's world
+                    // position, which carries the stage height; the lab floor sits
+                    // at y=0 so both camera and dancers drop it
                     var stageBase = runtimeWorksheetCamera.positions[0].charaPos.y;
+                    if (stageBase == 0f)
+                    {
+                        // a concert whose first camera key does not carry the
+                        // height (base 0 keys store zero); take the first key
+                        // that does
+                        foreach (var key in runtimeWorksheetCamera.positions)
+                        {
+                            if (key.charaPos.y != 0f)
+                            {
+                                stageBase = key.charaPos.y;
+                                break;
+                            }
+                        }
+                    }
                     runtimeWorksheetCamera.stageHeight = stageBase;
                     driver.stageHeightOffset = stageBase;
                 }
