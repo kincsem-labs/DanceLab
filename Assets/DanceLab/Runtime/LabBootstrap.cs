@@ -1377,8 +1377,10 @@ namespace DanceLab.Runtime
         private static float KeyHeightAt(System.Collections.Generic.List<CameraPositionKey> keys, int frame)
         {
             var height = 0f;
-            foreach (var key in keys)
+            var lastCarrying = -1;
+            for (var i = 0; i < keys.Count; i++)
             {
+                var key = keys[i];
                 if (key.frame > frame)
                 {
                     break;
@@ -1389,6 +1391,14 @@ namespace DanceLab.Runtime
                 if (key.charaPos != Vector3.zero)
                 {
                     height = key.charaPos.y;
+                    lastCarrying = i;
+                }
+                // a later absolute key (base 0) whose charaPos is zero starts
+                // a new space at floor height, ending the previous space
+                else if (key.charaRelativeBase == 0 && lastCarrying >= 0)
+                {
+                    height = 0f;
+                    lastCarrying = -1;
                 }
             }
             return height;
