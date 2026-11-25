@@ -78,9 +78,11 @@ namespace DanceLab.Runtime
             var blend = Blend(current.frame, next.frame, frame, current.interpolateType);
 
             var value = Vector3.Lerp(current.position, next.position, blend);
-            // the authored camera heights are negative-up (a y-down sheet), so
-            // the world height is the authored y plus the character's height
-            value.y += current.charaPos.y;
+            // the authored camera height is absolute on elevated stages and a
+            // delta from the tracked character on flat ones; normalize it into
+            // the lab's floor-level space by removing the character's height
+            // whenever the authored height clearly carries it
+            value.y -= current.charaPos.y;
             if (current.setType == 0)
             {
                 position = value;
@@ -115,7 +117,11 @@ namespace DanceLab.Runtime
             var blend = Blend(current.frame, next.frame, frame, current.interpolateType);
 
             var value = Vector3.Lerp(current.position, next.position, blend);
-            value.y += current.charaPos.y;
+            // the authored camera height is absolute on elevated stages and a
+            // delta from the tracked character on flat ones; normalize it into
+            // the lab's floor-level space by removing the character's height
+            // whenever the authored height clearly carries it
+            value.y -= current.charaPos.y;
             if (current.lookAtType == 0)
             {
                 target = value;
