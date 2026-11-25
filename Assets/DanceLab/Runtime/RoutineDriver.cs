@@ -1152,8 +1152,8 @@ namespace DanceLab.Runtime
             // the stage spot is an absolute place in the concert's stage space:
             // the host sits on it and the clip's animated root node underneath
             // adds the world travel on top, matching root(t) + formation(t)
-            var stagePosition = new Vector3(formPos.x, slot.member.Instance.transform.position.y, formPos.z);
-            slot.member.Instance.transform.position = stagePosition;
+            var stagePosition = new Vector3(formPos.x, slot.member.transform.position.y, formPos.z);
+            slot.member.transform.position = stagePosition;
             slot.member.MoveSlot(stagePosition);
             slot.formationOffset = formPos;
             slot.hasFormationOffset = true;
