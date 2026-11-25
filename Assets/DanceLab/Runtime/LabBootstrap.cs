@@ -1379,9 +1379,11 @@ namespace DanceLab.Runtime
 
             if (track.EvaluateFov(frame, out var fov))
             {
-                // the authored lenses go down to under two degrees, which frames
-                // nothing in a practice room, so the lens keeps a floor
-                labCamera.fieldOfView = Mathf.Clamp(fov, 20f, 80f);
+                // the authored lens is what the concert was framed with; the
+                // narrowest authored values are real telephoto shots, but a
+                // lens under ~12 degrees frames nothing at dance-floor range,
+                // so the floor keeps the shot readable
+                labCamera.fieldOfView = Mathf.Clamp(fov, 12f, 80f);
             }
 
             if (Time.frameCount % 30 == 0)

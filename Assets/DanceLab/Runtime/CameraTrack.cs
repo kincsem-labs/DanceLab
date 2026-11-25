@@ -84,10 +84,6 @@ namespace DanceLab.Runtime
             var blend = Blend(current.frame, next.frame, frame, next.interpolateType);
 
             var value = Vector3.Lerp(current.position, next.position, blend);
-            // the camera key is authored relative to the tracked character's
-            // position, so the world point is the character anchor plus the key;
-            // the anchor's height is the stage base, which the lab floor drops
-            value += current.charaPos;
             if (current.setType == 0)
             {
                 position = value;
@@ -122,7 +118,6 @@ namespace DanceLab.Runtime
             var blend = Blend(current.frame, next.frame, frame, next.interpolateType);
 
             var value = Vector3.Lerp(current.position, next.position, blend);
-            value += current.charaPos;
             if (current.lookAtType == 0)
             {
                 target = value;
