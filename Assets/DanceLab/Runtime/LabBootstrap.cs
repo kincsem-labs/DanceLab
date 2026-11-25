@@ -1345,12 +1345,18 @@ namespace DanceLab.Runtime
             }
 
             var frame = Mathf.RoundToInt((float)(driver.RoutineTime * 60.0));
-            if (!track.EvaluatePosition(frame, null, out var position))
+            // a character-relative key is measured from the tracked dancer's
+            // live world position, not from the key's frozen charaPos
+            System.Func<int, UnityEngine.Vector3> anchor = slot =>
+                slot >= 0 && slot < castMembers.Count && castMembers[slot] != null
+                    ? castMembers[slot].transform.position
+                    : UnityEngine.Vector3.zero;
+            if (!track.EvaluatePosition(frame, anchor, out var position))
             {
                 return false;
             }
 
-            if (track.EvaluateLookAt(frame, null, out var target))
+            if (track.EvaluateLookAt(frame, anchor, out var target))
             {
                 labCamera.transform.position = position;
                 labCamera.transform.LookAt(target);
@@ -1365,6 +1371,11 @@ namespace DanceLab.Runtime
                 // the authored lenses go down to under two degrees, which frames
                 // nothing in a practice room, so the lens keeps a floor
                 labCamera.fieldOfView = Mathf.Clamp(fov, 20f, 80f);
+            }
+
+            if (Time.frameCount % 30 == 0)
+            {
+                Debug.Log($"[dancelab] CAM f={frame} pos={position.x:F2},{position.y:F2},{position.z:F2} tgt={target.x:F2},{target.y:F2},{target.z:F2}");
             }
 
             // the room follows the camera, so the dance floor is measured

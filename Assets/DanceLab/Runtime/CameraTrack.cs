@@ -78,6 +78,9 @@ namespace DanceLab.Runtime
             var blend = Blend(current.frame, next.frame, frame, current.interpolateType);
 
             var value = Vector3.Lerp(current.position, next.position, blend);
+            // the authored camera heights are negative-up (a y-down sheet), so
+            // the world height is the authored y plus the character's height
+            value.y += current.charaPos.y;
             if (current.setType == 0)
             {
                 position = value;
@@ -85,8 +88,10 @@ namespace DanceLab.Runtime
             }
 
             var slot = FirstSlotInMask(current.charaRelativeBase);
-            var anchor = anchorForSlot != null && slot >= 0 ? anchorForSlot(slot) : Vector3.zero;
-            position = anchor + value;
+            // the key's own charaPos is the tracked character's world position,
+            // which is the anchor a character-relative key is measured from
+            var anchor = anchorForSlot != null && slot >= 0 ? anchorForSlot(slot) : current.charaPos;
+            position = value;
             return true;
         }
 
@@ -110,6 +115,7 @@ namespace DanceLab.Runtime
             var blend = Blend(current.frame, next.frame, frame, current.interpolateType);
 
             var value = Vector3.Lerp(current.position, next.position, blend);
+            value.y += current.charaPos.y;
             if (current.lookAtType == 0)
             {
                 target = value;
@@ -117,8 +123,8 @@ namespace DanceLab.Runtime
             }
 
             var slot = FirstSlotInMask(current.lookAtCharaPos);
-            var anchor = anchorForSlot != null && slot >= 0 ? anchorForSlot(slot) : Vector3.zero;
-            target = anchor + value;
+            var anchor = anchorForSlot != null && slot >= 0 ? anchorForSlot(slot) : current.charaPos;
+            target = value;
             return true;
         }
 
@@ -147,6 +153,8 @@ namespace DanceLab.Runtime
         /// </summary>
         private static float Blend(int currentFrame, int nextFrame, int frame, int interpolateType)
         {
+            // interpolateType 0 is a hold: the key's value stays until the next
+            // key, so nothing blends toward it
             if (interpolateType == 0 || nextFrame <= currentFrame)
             {
                 return 0f;
