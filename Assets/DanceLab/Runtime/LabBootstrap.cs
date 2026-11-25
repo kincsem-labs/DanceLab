@@ -411,6 +411,17 @@ namespace DanceLab.Runtime
             {
                 driver.formation.LoadWorksheetOffsets(runtimeWorksheetOffsets, routine.timelineHz);
                 driver.cameraTrack = runtimeWorksheetCamera;
+                // the tracked character's height in the game's world is the stage
+                // base on elevated stages; dancers and camera both drop it so the
+                // lab floor and the authored framing share one y=0
+                if (runtimeWorksheetCamera != null && runtimeWorksheetCamera.positions.Count > 0)
+                {
+                    // both the camera keys and the dancers drop the stage base
+                    // height, so the lab floor and the authored framing share y=0
+                    var stageBase = runtimeWorksheetCamera.positions[0].charaPos.y;
+                    runtimeWorksheetCamera.stageHeight = stageBase;
+                    driver.stageHeightOffset = stageBase;
+                }
                 Debug.Log($"[dancelab] worksheet formation loaded: {runtimeWorksheetOffsets.Count} slots" +
                           (driver.cameraTrack != null && driver.cameraTrack.HasData
                               ? $", camera track {driver.cameraTrack.positions.Count} pos keys"
@@ -1376,6 +1387,14 @@ namespace DanceLab.Runtime
             if (Time.frameCount % 30 == 0)
             {
                 Debug.Log($"[dancelab] CAM f={frame} pos={position.x:F2},{position.y:F2},{position.z:F2} tgt={target.x:F2},{target.y:F2},{target.z:F2}");
+                foreach (var slot in driver.ensemble)
+                {
+                    var m = slot.member?.Instance?.transform;
+                    if (m != null)
+                    {
+                        Debug.Log($"[dancelab] MEM {slot.slotGroup} world={m.position.x:F2},{m.position.y:F2},{m.position.z:F2}");
+                    }
+                }
             }
 
             // the room follows the camera, so the dance floor is measured

@@ -333,6 +333,9 @@ namespace DanceLab.Runtime
         /// the point the stage sits on.
         /// </summary>
         public Vector3 stageOrigin = Vector3.zero;
+        // the stage's base height in the game's world, taken from the camera
+        // track's tracked character so dancers and camera share one floor
+        public float stageHeightOffset;
 
         /// <summary>Whether the stage origin has been set from the concert's own data.</summary>
         public bool hasStageOrigin;

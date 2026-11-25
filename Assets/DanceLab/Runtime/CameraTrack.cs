@@ -53,6 +53,10 @@ namespace DanceLab.Runtime
         public List<CameraLookAtKey> lookAts = new List<CameraLookAtKey>();
         public List<CameraFovKey> fovs = new List<CameraFovKey>();
 
+        // the stage base height in the game's world; the lab floor sits at y=0
+        // so both camera and dancers drop it
+        public float stageHeight;
+
         /// <summary>Whether the track carries anything worth applying.</summary>
         public bool HasData => positions.Count > 0 || lookAts.Count > 0 || fovs.Count > 0;
 
@@ -75,14 +79,15 @@ namespace DanceLab.Runtime
             var index = FindSegment(positions.Count, frame, k => positions[k].frame);
             var current = positions[index];
             var next = index + 1 < positions.Count ? positions[index + 1] : current;
-            var blend = Blend(current.frame, next.frame, frame, current.interpolateType);
+            // the next key's interpolateType decides how the current value blends
+            // into it (0 hold, 1 linear, 2 curve)
+            var blend = Blend(current.frame, next.frame, frame, next.interpolateType);
 
             var value = Vector3.Lerp(current.position, next.position, blend);
-            // the authored camera height is absolute on elevated stages and a
-            // delta from the tracked character on flat ones; normalize it into
-            // the lab's floor-level space by removing the character's height
-            // whenever the authored height clearly carries it
-            value.y -= current.charaPos.y;
+            // the camera key is authored relative to the tracked character's
+            // position, so the world point is the character anchor plus the key;
+            // the anchor's height is the stage base, which the lab floor drops
+            value += current.charaPos;
             if (current.setType == 0)
             {
                 position = value;
@@ -114,14 +119,10 @@ namespace DanceLab.Runtime
             var index = FindSegment(lookAts.Count, frame, k => lookAts[k].frame);
             var current = lookAts[index];
             var next = index + 1 < lookAts.Count ? lookAts[index + 1] : current;
-            var blend = Blend(current.frame, next.frame, frame, current.interpolateType);
+            var blend = Blend(current.frame, next.frame, frame, next.interpolateType);
 
             var value = Vector3.Lerp(current.position, next.position, blend);
-            // the authored camera height is absolute on elevated stages and a
-            // delta from the tracked character on flat ones; normalize it into
-            // the lab's floor-level space by removing the character's height
-            // whenever the authored height clearly carries it
-            value.y -= current.charaPos.y;
+            value += current.charaPos;
             if (current.lookAtType == 0)
             {
                 target = value;
