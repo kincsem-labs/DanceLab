@@ -879,16 +879,30 @@ namespace DanceLab.Runtime
 
                 foreach (var member in cast.members)
                 {
-                    routine.segments.Add(new MotionSegment
+                    // the game schedules each performer's own clips from the
+                    // worksheet, so the runtime routine follows that schedule
+                    // instead of holding one clip for the whole timeline
+                    var scheduled = member.segments;
+                    if (scheduled == null || scheduled.Length == 0)
                     {
-                        clip = member.clip,
-                        start = 0,
-                        length = 0,
-                        head = 0,
-                        speed = 1f,
-                        loop = false,
-                        useSecondMotion = true
-                    });
+                        routine.segments.Add(new MotionSegment
+                        {
+                            clip = member.clip,
+                            start = 0,
+                            length = 0,
+                            head = 0,
+                            speed = 1f,
+                            loop = false,
+                            useSecondMotion = true
+                        });
+                    }
+                    else
+                    {
+                        foreach (var seg in scheduled)
+                        {
+                            routine.segments.Add(seg);
+                        }
+                    }
                 }
 
                 routines.Add(routine);
