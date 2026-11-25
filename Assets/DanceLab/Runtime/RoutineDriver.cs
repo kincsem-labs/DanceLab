@@ -602,14 +602,14 @@ namespace DanceLab.Runtime
             }
             var clip = clips[sci];
 
-            // root value at the anchor key's frame, inside the anchor's segment
+            // the clip root at the current frame and at the anchor key's own
+            // frame, both read in the anchor's segment when the schedule allows,
+            // so a segment switch does not jump the composed position
             var anchorSeg = slot.SegmentAt(anchor.frame / routine.timelineHz, routine.timelineHz, out var anchorClipTime);
             var aci = IndexOfClip(anchorSeg.clip);
-            if (aci < 0 || clips[aci] == null)
-            {
-                return null;
-            }
-            var anchorRoot = SampleRootPosition(clips[aci], (float)anchorClipTime);
+            var anchorClip = aci >= 0 && clips != null && clips[aci] != null ? clips[aci] : clip;
+            var anchorClipTimeValue = aci >= 0 ? anchorClipTime : clipTime;
+            var anchorRoot = SampleRootPosition(anchorClip, (float)anchorClipTimeValue);
             var root = SampleRootPosition(clip, (float)clipTime);
             return anchor.charaPos + (root - anchorRoot);
         }
