@@ -77,9 +77,10 @@ namespace DanceLab.Runtime
                 {
                     break;
                 }
-                // any non-zero component means the key carries a world anchor;
-                // a fully zero charaPos means it does not
-                if (key.charaPos != Vector3.zero)
+                // a key carries a world anchor when its tracked-character
+                // height is non-zero; the later move keys author in the floor
+                // space with y=0 and x/z set, so they do not move the anchor
+                if (key.charaPos.y > 0.001f)
                 {
                     anchor = key;
                     found = true;

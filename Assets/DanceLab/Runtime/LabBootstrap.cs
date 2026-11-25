@@ -1369,7 +1369,7 @@ namespace DanceLab.Runtime
                 {
                     break;
                 }
-                if (key.charaPos != Vector3.zero)
+                if (key.charaPos.y > 0.001f)
                 {
                     height = key.charaPos.y;
                 }
@@ -1390,7 +1390,7 @@ namespace DanceLab.Runtime
                 {
                     break;
                 }
-                if (key.charaPos != Vector3.zero)
+                if (key.charaPos.y > 0.001f)
                 {
                     height = key.charaPos.y;
                 }
