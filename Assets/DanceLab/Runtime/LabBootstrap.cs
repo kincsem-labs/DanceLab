@@ -1383,10 +1383,10 @@ namespace DanceLab.Runtime
                 {
                     break;
                 }
-                // an absolute key (base 0) starts a new authored space and its
-                // charaPos carries that space's height; a relative key keeps
-                // the last carrying height
-                if (key.charaRelativeBase == 0 || key.charaPos != Vector3.zero)
+                // the tracked character's height at this key is the authored
+                // space height; the camera position is authored relative to
+                // it, so dropping it puts the shot on the lab floor
+                if (key.charaPos != Vector3.zero)
                 {
                     height = key.charaPos.y;
                 }
@@ -1407,9 +1407,9 @@ namespace DanceLab.Runtime
                 {
                     break;
                 }
-                // same space rule as position keys: an absolute look-at key
-                // starts a new authored space
-                if (key.lookAtCharaPos == 0 || key.charaPos != Vector3.zero)
+                // same rule as position keys: the last carrying charaPos sets
+                // the authored space height
+                if (key.charaPos != Vector3.zero)
                 {
                     height = key.charaPos.y;
                 }

@@ -1193,22 +1193,34 @@ namespace DanceLab.Runtime
                 return;
             }
             var frame = Mathf.RoundToInt((float)(routineTime * routine.timelineHz));
-            var anchored = AnchoredWorldPosition(frame, slot);
-            if (!anchored.HasValue)
+            // the game's composition rule, measured against the camera track's
+            // charaPos ground truth: dancer world = clip root(t) + formation(t)
+            var seg = slot.SegmentAt(routineTime, routine.timelineHz, out var clipTime);
+            var sci = IndexOfClip(seg.clip);
+            if (sci < 0 || clips == null || clips[sci] == null)
             {
                 return;
             }
+            var root = SampleRootPosition(clips[sci], (float)clipTime);
+
+            Vector3 formPos = Vector3.zero;
+            if (string.IsNullOrEmpty(slot.slotGroup)
+                || !formation.Evaluate(slot.slotGroup, (float)routineTime, out formPos, out _, out _))
+            {
+                formPos = Vector3.zero;
+            }
+
+            var composed = root + formPos;
             var rootWorld = slot.member.BindRoot != null
                 ? slot.member.BindRoot.position
                 : slot.member.Instance.transform.position;
             var host = slot.member.transform;
-            // the authored stage height is dropped from the x/z anchor; y is
-            // kept from the clip's own root so feet stay on the lab floor
-            var dy = host.position.y - rootWorld.y;
+            // the composed y carries the authored stage height, so it is
+            // dropped to put the feet on the lab floor
             host.position = new Vector3(
-                anchored.Value.x + (host.position.x - rootWorld.x),
-                dy,
-                anchored.Value.z + (host.position.z - rootWorld.z));
+                composed.x + (host.position.x - rootWorld.x),
+                host.position.y - rootWorld.y,
+                composed.z + (host.position.z - rootWorld.z));
             slot.member.MoveSlot(host.position);
         }
 
