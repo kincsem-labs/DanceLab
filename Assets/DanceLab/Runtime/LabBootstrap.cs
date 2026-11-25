@@ -1446,20 +1446,20 @@ namespace DanceLab.Runtime
 
             if (track.EvaluateLookAt(frame, anchor, out var target))
             {
-                // a key's own charaPos carries the space that key was authored
-                // in (elevated stage vs floor), so drop the height per key
-                // instead of once for the whole track
-                var camDrop = KeyHeightAt(track.positions, frame);
-                var tgtDrop = KeyHeightAt(track.lookAts, frame);
-                var floorPos = new Vector3(position.x, position.y - camDrop, position.z);
-                var floorTarget = new Vector3(target.x, target.y - tgtDrop, target.z);
+                // the tracked character's height at this frame is the authored
+                // space height; position keys carry it in charaPos, look-at
+                // keys only in the stage sections, so the position track is
+                // the source of truth for both
+                var drop = KeyHeightAt(track.positions, frame);
+                var floorPos = new Vector3(position.x, position.y - drop, position.z);
+                var floorTarget = new Vector3(target.x, target.y - drop, target.z);
                 labCamera.transform.position = floorPos;
                 labCamera.transform.LookAt(floorTarget);
             }
             else
             {
-                var camDrop = KeyHeightAt(track.positions, frame);
-                labCamera.transform.position = new Vector3(position.x, position.y - camDrop, position.z);
+                var drop = KeyHeightAt(track.positions, frame);
+                labCamera.transform.position = new Vector3(position.x, position.y - drop, position.z);
             }
 
             if (track.EvaluateFov(frame, out var fov))
@@ -1473,9 +1473,8 @@ namespace DanceLab.Runtime
 
             if (Time.frameCount % 30 == 0)
             {
-                var camDropLog = KeyHeightAt(track.positions, frame);
-                var tgtDropLog = track.EvaluateLookAt(frame, anchor, out var tgtLog) ? KeyHeightAt(track.lookAts, frame) : camDropLog;
-                Debug.Log($"[dancelab] CAM f={frame} pos={position.x:F2},{position.y - camDropLog:F2},{position.z:F2} tgt={target.x:F2},{target.y - tgtDropLog:F2},{target.z:F2}");
+                var dropLog = KeyHeightAt(track.positions, frame);
+                Debug.Log($"[dancelab] CAM f={frame} pos={position.x:F2},{position.y - dropLog:F2},{position.z:F2} tgt={target.x:F2},{target.y - dropLog:F2},{target.z:F2}");
                 foreach (var slot in driver.ensemble)
                 {
                     var m = slot.member?.Instance?.transform;
