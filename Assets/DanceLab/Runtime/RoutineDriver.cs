@@ -661,8 +661,8 @@ namespace DanceLab.Runtime
                         // travel on top. sampling the clip after the formation
                         // offset lets the snap check see the clip's own move
                         slot.member.keepClipTravel = true;
-                        ApplyFormationOffset(slot);
                         PoseMemberFromSchedule(slot, clips, ci);
+                        ApplyFormationOffset(slot);
                         ClampMemberToRoomLive(slot);
                         continue;
                     }
@@ -1238,9 +1238,11 @@ namespace DanceLab.Runtime
             }
 
             // the stage spot is an absolute place in the concert's stage space:
-            // the host sits on it and the clip's animated root node underneath
-            // adds the world travel on top, matching root(t) + formation(t)
-            var stagePosition = new Vector3(formPos.x, slot.member.transform.position.y, formPos.z);
+            // the clip has just written its root Position curve onto the node
+            // under the host, so the host is set to the stage spot minus that
+            // root travel and the composed world lands on root(t) + formation(t)
+            var rootLocal = slot.member.BindRoot != null ? slot.member.BindRoot.localPosition : Vector3.zero;
+            var stagePosition = new Vector3(formPos.x - rootLocal.x, slot.member.transform.position.y, formPos.z - rootLocal.z);
             slot.member.transform.position = stagePosition;
             slot.member.MoveSlot(stagePosition);
             slot.formationOffset = formPos;
