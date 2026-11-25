@@ -77,6 +77,8 @@ namespace DanceLab.Runtime
                 {
                     break;
                 }
+                // any non-zero component means the key carries a world anchor;
+                // a fully zero charaPos means it does not
                 if (key.charaPos != Vector3.zero)
                 {
                     anchor = key;
