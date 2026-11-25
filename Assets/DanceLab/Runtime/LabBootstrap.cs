@@ -1394,7 +1394,9 @@ namespace DanceLab.Runtime
                     var m = slot.member?.Instance?.transform;
                     if (m != null)
                     {
-                        Debug.Log($"[dancelab] MEM {slot.slotGroup} world={m.position.x:F2},{m.position.y:F2},{m.position.z:F2}");
+                        var br = slot.member?.BindRoot;
+                        var rootLocal = br != null ? br.localPosition : UnityEngine.Vector3.zero;
+                        Debug.Log($"[dancelab] MEM {slot.slotGroup} world={m.position.x:F2},{m.position.y:F2},{m.position.z:F2} rootLocal={rootLocal.x:F2},{rootLocal.y:F2},{rootLocal.z:F2}");
                     }
                 }
             }

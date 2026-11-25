@@ -1159,7 +1159,10 @@ namespace DanceLab.Runtime
             // the stage spot is an absolute place in the concert's stage space,
             // so the host is placed at that place, not nudged by the distance
             // from wherever it happened to spawn
-            var stagePosition = formPos - stageOrigin;
+            // the formation track is an offset that rides on the clip's root
+            // travel, so the host transform only carries the track's move since
+            // it was first read; the clip root supplies the world travel itself
+            var stagePosition = slot.formationSpawn + (formPos - slot.formationBase);
             slot.member.Instance.transform.position = stagePosition;
             // the lane mark tracks the concert's stage spot, not the clip's root
             // travel, so the camera and the room stay framed on the dance floor
@@ -1266,11 +1269,14 @@ namespace DanceLab.Runtime
                     if (stageOffset.IsSet)
                     {
                         // the stage track's own move is the concert's staging, so
-                        // it is taken back out before the clip's travel is judged
+                        // it is taken back out before the clip's travel is judged;
+                        // with the concert camera driving, the room clamp is off
+                        // and a clip can legitimately travel tens of metres
                         var clipDelta = Vector3.Distance(
                             member.PrevRootWorldPos - stageOffset.Previous,
                             currPos - stageOffset.Current);
-                        if (clipDelta <= teleportClampThreshold)
+                        if (clipDelta <= teleportClampThreshold ||
+                            (cameraTrack != null && cameraTrack.HasData))
                         {
                             member.PrevRootWorldPos = currPos;
                             member.HasPrevRootPos = true;
