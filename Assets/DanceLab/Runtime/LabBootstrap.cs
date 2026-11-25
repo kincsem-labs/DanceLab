@@ -1392,7 +1392,7 @@ namespace DanceLab.Runtime
 
             if (Time.frameCount % 30 == 0)
             {
-                Debug.Log($"[dancelab] CAM f={frame} pos={position.x:F2},{position.y:F2},{position.z:F2} tgt={target.x:F2},{target.y:F2},{target.z:F2}");
+                Debug.Log($"[dancelab] CAM f={frame} pos={position.x:F2},{position.y - track.stageHeight:F2},{position.z:F2} tgt={target.x:F2},{target.y - track.stageHeight:F2},{target.z:F2}");
                 foreach (var slot in driver.ensemble)
                 {
                     var m = slot.member?.Instance?.transform;
@@ -1406,7 +1406,8 @@ namespace DanceLab.Runtime
             }
 
             // the room follows the camera, so the dance floor is measured
-            // against what the concert's own shot actually shows
+            // against what the concert's own shot actually shows; the look-at
+            // target is floor-relative (authored height already dropped)
             cameraFocus = new Vector3(target.x, 0f, target.z);
             RefreshRoomBounds();
             return true;
