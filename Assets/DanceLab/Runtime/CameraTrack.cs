@@ -77,10 +77,9 @@ namespace DanceLab.Runtime
                 {
                     break;
                 }
-                // a key carries a world anchor when its tracked-character
-                // height is non-zero; the later move keys author in the floor
-                // space with y=0 and x/z set, so they do not move the anchor
-                if (key.charaPos.y > 0.001f)
+                // an absolute look-at key (base 0) starts a new authored space;
+                // a character-relative key keeps the last carrying anchor
+                if (key.lookAtCharaPos == 0 || key.charaPos.y > 0.001f)
                 {
                     anchor = key;
                     found = true;
