@@ -1149,27 +1149,13 @@ namespace DanceLab.Runtime
                 return;
             }
 
-            if (!slot.hasFormationBase)
-            {
-                slot.formationBase = formPos;
-                slot.hasFormationBase = true;
-                slot.formationSpawn = slot.member.Instance.transform.position;
-            }
-
-            // the stage spot is an absolute place in the concert's stage space,
-            // so the host is placed at that place, not nudged by the distance
-            // from wherever it happened to spawn
-            // the formation track is an offset that rides on the clip's root
-            // travel, so the host transform only carries the track's move since
-            // it was first read; the clip root supplies the world travel itself
-            var stagePosition = slot.formationSpawn + (formPos - slot.formationBase);
+            // the stage spot is an absolute place in the concert's stage space:
+            // the host sits on it and the clip's animated root node underneath
+            // adds the world travel on top, matching root(t) + formation(t)
+            var stagePosition = new Vector3(formPos.x, slot.member.Instance.transform.position.y, formPos.z);
             slot.member.Instance.transform.position = stagePosition;
-            // the lane mark tracks the concert's stage spot, not the clip's root
-            // travel, so the camera and the room stay framed on the dance floor
             slot.member.MoveSlot(stagePosition);
-            // the stage track's move on this frame, measured from where the
-            // performer stood when the track was first read
-            slot.formationOffset = formPos - slot.formationBase;
+            slot.formationOffset = formPos;
             slot.hasFormationOffset = true;
         }
 
