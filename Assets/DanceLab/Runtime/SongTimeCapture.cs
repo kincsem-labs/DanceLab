@@ -96,6 +96,9 @@ namespace DanceLab.Runtime
             {
                 var songTime = startTime + i / (double)framesPerSecond;
                 driver.StepTo(songTime);
+                // the routine was stepped after the frame's own late update, so
+                // the camera is re-aimed here for the exact frame being written
+                bootstrap.RefreshCameraFraming();
                 yield return new WaitForEndOfFrame();
 
                 var path = Path.Combine(outputDir, $"{tag}_{i:D5}.jpg");

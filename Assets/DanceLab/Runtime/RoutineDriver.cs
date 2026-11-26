@@ -496,6 +496,11 @@ namespace DanceLab.Runtime
             // measured from this routine's own opening spot
             foreach (var slot in ensemble)
             {
+                // the lane marks belong to the routine that laid them out, so a
+                // new routine starts without them
+                slot.hasLaneMark = false;
+                slot.laneMark = Vector3.zero;
+
                 if (slot.member == null)
                 {
                     continue;
@@ -1177,9 +1182,10 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
-                places.Add(slot.hasLaneMark
+                var inLane = placementMode == PlacementMode.FixedLane && slot.hasLaneMark;
+                places.Add(inLane
                     ? slot.laneMark + slot.member.TravelFromStart
-                    : slot.member.Instance.transform.position);
+                    : slot.member.WorldSpot);
             }
         }
 
@@ -1207,7 +1213,8 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
-                var mark = slot.hasLaneMark ? slot.laneMark : slot.member.Instance.transform.position;
+                var inLane = placementMode == PlacementMode.FixedLane && slot.hasLaneMark;
+                var mark = inLane ? slot.laneMark : slot.member.WorldSpot;
                 if (!slot.hasTravel)
                 {
                     places.Add(mark);

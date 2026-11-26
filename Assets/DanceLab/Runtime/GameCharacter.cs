@@ -1036,6 +1036,31 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Where the dancer actually is on the floor right now, which is the
+        /// formation spot plus the walk her own clip carries. The camera frames
+        /// this, not the bare formation spot, so a dancer who walks is framed
+        /// where she is rather than where she started.
+        /// </summary>
+        public Vector3 WorldSpot
+        {
+            get
+            {
+                if (Instance == null)
+                {
+                    return CurrentSlot;
+                }
+
+                var smr = Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+                if (smr == null)
+                {
+                    return CurrentSlot;
+                }
+
+                return smr.bounds.center;
+            }
+        }
+
+        /// <summary>
         /// Shows or hides this dancer, following the concert's own switch for which
         /// performers are on stage at this moment.
         /// </summary>

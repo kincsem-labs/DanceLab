@@ -52,6 +52,12 @@ namespace DanceLab.Runtime
 
             /// <summary>The concert's own authored camera track.</summary>
             Concert,
+
+            /// <summary>
+            /// Frames the five dancers' bounding box every frame, so the
+            /// formation movement is visible and the camera follows the group.
+            /// </summary>
+            Dynamic,
         }
 
         private CameraMode cameraMode = CameraMode.Static;
@@ -796,6 +802,88 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Re-aims the camera for the positions the dancers are in right now.
+        /// The deterministic capture steps the routine after the frame's own
+        /// late update, so it calls this to frame the exact frame it writes.
+        /// </summary>
+        public void RefreshCameraFraming()
+        {
+            if (cameraMode == CameraMode.Dynamic)
+            {
+                AimCameraDynamically();
+                return;
+            }
+
+            if (driver != null &&
+                (driver.placementMode == RoutineDriver.PlacementMode.AuthoredTrack ||
+                 driver.placementMode == RoutineDriver.PlacementMode.FixedLane ||
+                 cameraMode == CameraMode.LockPan))
+            {
+                AimCameraAtCast();
+            }
+        }
+
+        /// <summary>
+        /// The dynamic framing: the five dancers' bounding box every frame, the
+        /// target the group's centre, the distance solved so everyone fits. The
+        /// follow is damped so a formation change reads as a pull-back rather
+        /// than a jump cut, and the camera never comes closer than a minimum
+        /// distance or sits outside the room.
+        /// </summary>
+        private void AimCameraDynamically()
+        {
+            if (driver == null || labCamera == null)
+            {
+                return;
+            }
+
+            var places = new List<Vector3>();
+            driver.CollectLivePlaces(places);
+            if (places.Count == 0)
+            {
+                return;
+            }
+
+            var min = places[0];
+            var max = places[0];
+            for (var i = 0; i < places.Count; i++)
+            {
+                min = Vector3.Min(min, places[i]);
+                max = Vector3.Max(max, places[i]);
+            }
+
+            var focus = new Vector3((min.x + max.x) * 0.5f, 0.9f, (min.z + max.z) * 0.5f);
+            var fit = FitStaticDistance(focus.x, focus.z, new Vector3(min.x, 0f, min.z),
+                                        new Vector3(max.x, 1.8f, max.z));
+            fit /= Mathf.Max(0.35f, zoomFactor);
+            fit = Mathf.Max(4f, fit);
+
+            // the follow is damped so the frame does not jump with the formation
+            var target = new Vector3(focus.x, cameraHeight, focus.z + fit);
+            if (!dynamicCameraSeeded)
+            {
+                dynamicCameraPos = target;
+                dynamicCameraSeeded = true;
+            }
+
+            var damp = 1f - Mathf.Exp(-3f * Time.deltaTime);
+            dynamicCameraPos = Vector3.Lerp(dynamicCameraPos, target, damp);
+
+            // the camera stays inside the room, so a stray dancer cannot pull
+            // the view through a wall
+            dynamicCameraPos.x = Mathf.Clamp(dynamicCameraPos.x, -18f, 18f);
+            dynamicCameraPos.z = Mathf.Clamp(dynamicCameraPos.z, -18f, 18f);
+
+            labCamera.transform.position = dynamicCameraPos;
+            labCamera.transform.LookAt(new Vector3(focus.x, 0.9f, focus.z));
+            cameraFocus = new Vector3(focus.x, 0f, focus.z);
+            RefreshRoomBounds();
+        }
+
+        private Vector3 dynamicCameraPos;
+        private bool dynamicCameraSeeded;
+
+        /// <summary>
         /// Keeps the dance room in step with the camera, so the room's size follows
         /// the window size. The room is centred on the point the camera frames,
         /// which is the cast's own centre, not on one dancer's live position: a
@@ -1296,6 +1384,10 @@ namespace DanceLab.Runtime
                 {
                     cameraMode = CameraMode.Concert;
                 }
+                else if (lowered == "dynamic")
+                {
+                    cameraMode = CameraMode.Dynamic;
+                }
                 else
                 {
                     cameraMode = CameraMode.Static;
@@ -1762,11 +1854,17 @@ namespace DanceLab.Runtime
                 return;
             }
 
+            // the dynamic view follows the group, so a formation change reads
+            // as the camera pulling back rather than a jump cut
+            if (cameraMode == CameraMode.Dynamic)
+            {
+                AimCameraDynamically();
+            }
             // the lined-up view is framed on the line plus each dancer's own
             // walk, so it has to be re-aimed as the walk happens. it stays a
             // fixed frontal view: the framing grows to hold everyone, it does
             // not pan after anyone
-            if (driver.placementMode == RoutineDriver.PlacementMode.AuthoredTrack ||
+            else if (driver.placementMode == RoutineDriver.PlacementMode.AuthoredTrack ||
                 driver.placementMode == RoutineDriver.PlacementMode.FixedLane ||
                 cameraMode == CameraMode.LockPan)
             {
