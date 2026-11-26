@@ -29,6 +29,8 @@ namespace DanceLab.Runtime
         public float rotationY;
         public float localRotationY;
         public bool visible;
+        public int interpolateType;
+        public int easingType;
     }
 
     /// <summary>
@@ -173,7 +175,9 @@ namespace DanceLab.Runtime
                             position = new Vector3(key.Position?.x ?? 0f, key.Position?.y ?? 0f, key.Position?.z ?? 0f),
                             rotationY = key.RotationY,
                             localRotationY = key.LocalRotationY,
-                            visible = key.visible != 0
+                            visible = key.visible != 0,
+                            interpolateType = key.interpolateType,
+                            easingType = key.easingType
                         });
                     }
                 }

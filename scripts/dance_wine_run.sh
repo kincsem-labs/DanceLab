@@ -110,6 +110,6 @@ podman run --name "$CONTAINER" \
     exit 0
   "
 
-SHOTS=$(ls "$SHOT_DIR"/*.png 2>/dev/null | wc -l)
+SHOTS=$(ls "$SHOT_DIR"/*.jpg 2>/dev/null | wc -l)
 echo "SHOTS=$SHOTS dir=$SHOT_DIR"
 ls -la "$SHOT_DIR" 2>/dev/null | head -20

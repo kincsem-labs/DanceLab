@@ -20,6 +20,22 @@ namespace DanceLab.Runtime
         public int interp;
         public int easing;
         public float[] curve;
+
+        /// <summary>
+        /// True when the key carries a position the dancer can stand at. A key
+        /// beyond the sentinel distance is the game's placeholder for "no
+        /// position here", and a key above the jump ceiling or below the floor
+        /// is not a place a dancer can be.
+        /// </summary>
+        public bool IsUsable(float sentinelDistance, float jumpCeiling)
+        {
+            if (Mathf.Abs(x) > sentinelDistance || Mathf.Abs(z) > sentinelDistance)
+            {
+                return false;
+            }
+
+            return y <= jumpCeiling && y >= 0f;
+        }
     }
 
     /// <summary>
@@ -127,8 +143,8 @@ namespace DanceLab.Runtime
                         z = offset.position.z,
                         rotY = offset.rotationY,
                         visible = offset.visible ? 1 : 0,
-                        interp = 0,
-                        easing = 0,
+                        interp = offset.interpolateType,
+                        easing = offset.easingType,
                         curve = null
                     });
                 }
@@ -139,8 +155,23 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Distance beyond which a formation offset is the game's placeholder
+        /// rather than a position on the stage.
+        /// </summary>
+        public const float SentinelDistance = 50f;
+
+        /// <summary>
+        /// Height beyond which a formation offset is not a jump but bad data.
+        /// </summary>
+        public const float JumpCeiling = 2f;
+
+        /// <summary>
         /// Returns the authored placement for one slot at one song time, or false
         /// when that slot has no track.
+        ///
+        /// Keys carrying an impossible position are skipped, so the dancer keeps
+        /// the last place she could stand. A key the concert marked as a hold
+        /// cuts to its own position in one frame, which is how the game plays it.
         /// </summary>
         public bool Evaluate(string group, float time, out Vector3 position, out float rotationY, out bool visible)
         {
@@ -160,6 +191,18 @@ namespace DanceLab.Runtime
                 return false;
             }
 
+            // an unusable key is skipped, and the search walks back to the last
+            // key the dancer could stand at
+            while (index >= 0 && !keys[index].IsUsable(SentinelDistance, JumpCeiling))
+            {
+                index--;
+            }
+
+            if (index < 0)
+            {
+                return false;
+            }
+
             var current = keys[index];
             var next = index + 1 < keys.Count ? keys[index + 1] : null;
             var blend = Interpolation(current, next, time);
@@ -174,6 +217,66 @@ namespace DanceLab.Runtime
 
             visible = current.visible != 0;
             return true;
+        }
+
+        /// <summary>
+        /// Describes a change of place that the concert asked for by holding a
+        /// key, so the change can be logged instead of being invisible.
+        /// </summary>
+        public struct FormationCut
+        {
+            public float frame;
+            public Vector3 from;
+            public Vector3 to;
+            public float distance;
+        }
+
+        /// <summary>
+        /// Returns the cuts the concert asked for in one group, in time order. A
+        /// cut is a span the concert marked as a hold, so the dancer changes
+        /// place in one frame rather than travelling.
+        /// </summary>
+        public List<FormationCut> Cuts(string group)
+        {
+            var cuts = new List<FormationCut>();
+            List<FormationKey> keys;
+            if (!tracks.TryGetValue(group ?? "", out keys) || keys.Count < 2)
+            {
+                return cuts;
+            }
+
+            for (var i = 1; i < keys.Count; i++)
+            {
+                var previous = keys[i - 1];
+                var current = keys[i];
+                if (current.interp != 0)
+                {
+                    continue;
+                }
+
+                if (!current.IsUsable(SentinelDistance, JumpCeiling))
+                {
+                    continue;
+                }
+
+                var from = previous.Position();
+                var to = current.Position();
+                var distance = Vector3.Distance(from, to);
+                if (distance <= 0.0001f)
+                {
+                    continue;
+                }
+
+                cuts.Add(new FormationCut
+                {
+                    frame = current.frame,
+                    from = from,
+                    to = to,
+                    distance = distance
+                });
+            }
+
+            return cuts;
         }
 
         /// <summary>
@@ -230,14 +333,24 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// Works out how far the performer has travelled between two authored keys.
-        /// A span that begins or ends with the performer hidden is a staged change
-        /// of place and is snapped; a span that keeps her on stage is eased so she
-        /// travels instead of stepping sideways.
+        /// Works out how far the performer has travelled between two authored keys,
+        /// using the concert's own interpolation type.
+        ///
+        /// The game's key type is LiveCameraInterpolateType: None = 0, Linear = 1,
+        /// Curve = 2, Ease = 3. The game's consumer holds the current key's value
+        /// whenever the next key's type is None, and only blends for the other
+        /// three. A held key is a cut, so the performer changes place in one frame
+        /// instead of sliding across the floor.
         /// </summary>
         private static float Interpolation(FormationKey current, FormationKey next, float time)
         {
             if (current == null || next == null)
+            {
+                return 0f;
+            }
+
+            // a held key is a cut, so the blend never starts
+            if (next.interp == 0)
             {
                 return 0f;
             }
@@ -257,10 +370,8 @@ namespace DanceLab.Runtime
                 return EaseInOut(raw);
             }
 
-            // every span is travelled, including the ones the concert marked as an
-            // offstage change of place, because a step across the floor is what the
-            // practice room has to erase
-            return SmoothStep(raw);
+            // the game blends linearly for every other type
+            return Mathf.Clamp01(raw);
         }
 
         /// <summary>

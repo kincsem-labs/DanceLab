@@ -61,18 +61,39 @@ namespace DanceLab.Runtime
         public bool HasData => positions.Count > 0 || lookAts.Count > 0 || fovs.Count > 0;
 
         /// <summary>
-        /// Samples the last look-at key at or before a frame whose charaPos is
+        /// One camera anchor: a key that carries the tracked character's world
+        /// position, plus the slot the key tracks.
+        /// </summary>
+        public struct CameraAnchor
+        {
+            /// <summary>The frame the anchor key sits on.</summary>
+            public int frame;
+
+            /// <summary>The tracked character's world position at that key.</summary>
+            public Vector3 charaPos;
+
+            /// <summary>The slot index the key tracks, or -1 when it tracks none.</summary>
+            public int slot;
+        }
+
+        /// <summary>
+        /// Samples the last camera key at or before a frame whose charaPos is
         /// non-zero. The game stores the tracked character's world position in
         /// each character-relative key; a zero charaPos means the key does not
         /// carry one, so the previous carrying key is the anchor.
+        ///
+        /// Position keys are searched before look-at keys, because the position
+        /// track is the one that carries a tracked-character anchor from the
+        /// first key of the concert.
         /// </summary>
-        public bool LatestAnchor(int frame, out CameraLookAtKey anchor)
+        public bool LatestAnchor(int frame, out CameraAnchor anchor)
         {
-            anchor = default(CameraLookAtKey);
+            anchor = default(CameraAnchor);
             var found = false;
-            for (var i = 0; i < lookAts.Count; i++)
+
+            for (var i = 0; i < positions.Count; i++)
             {
-                var key = lookAts[i];
+                var key = positions[i];
                 if (key.frame > frame)
                 {
                     break;
@@ -83,10 +104,34 @@ namespace DanceLab.Runtime
                 // the floor-space world position)
                 if (key.charaPos != Vector3.zero)
                 {
-                    anchor = key;
+                    anchor.frame = key.frame;
+                    anchor.charaPos = key.charaPos;
+                    anchor.slot = FirstSlotInMask(key.charaRelativeBase);
                     found = true;
                 }
             }
+
+            if (found)
+            {
+                return true;
+            }
+
+            for (var i = 0; i < lookAts.Count; i++)
+            {
+                var key = lookAts[i];
+                if (key.frame > frame)
+                {
+                    break;
+                }
+                if (key.charaPos != Vector3.zero)
+                {
+                    anchor.frame = key.frame;
+                    anchor.charaPos = key.charaPos;
+                    anchor.slot = FirstSlotInMask(key.lookAtCharaPos);
+                    found = true;
+                }
+            }
+
             return found;
         }
 
@@ -124,7 +169,9 @@ namespace DanceLab.Runtime
             // the key's own charaPos is the tracked character's world position,
             // which is the anchor a character-relative key is measured from
             var anchor = anchorForSlot != null && slot >= 0 ? anchorForSlot(slot) : current.charaPos;
-            position = value;
+            // a character-relative key is an offset from the tracked character's
+            // live position, so add the anchor back to get the world position
+            position = anchor + value;
             return true;
         }
 
@@ -156,7 +203,9 @@ namespace DanceLab.Runtime
 
             var slot = FirstSlotInMask(current.lookAtCharaPos);
             var anchor = anchorForSlot != null && slot >= 0 ? anchorForSlot(slot) : current.charaPos;
-            target = value;
+            // a character-relative look-at key is an offset from the tracked
+            // character's live position, so add the anchor back
+            target = anchor + value;
             return true;
         }
 

@@ -42,6 +42,9 @@ namespace DanceLab.Runtime
 
             /// <summary>A fixed view that pans sideways with the cast.</summary>
             LockPan,
+
+            /// <summary>The concert's own authored camera track.</summary>
+            Concert,
         }
 
         private CameraMode cameraMode = CameraMode.Static;
@@ -443,7 +446,6 @@ namespace DanceLab.Runtime
                               : ""));
                 // the concert's stage space sits on the room's own origin, so
                 // authored stage coordinates map straight onto the floor
-                driver.SetStageOrigin(Vector3.zero);
                 return;
             }
 
@@ -678,6 +680,31 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Finds a shader that ships in the player build for the room overlay.
+        /// </summary>
+        private static Shader FindRoomShader()
+        {
+            var names = new[]
+            {
+                "Universal Render Pipeline/Unlit",
+                "Unlit/Color",
+                "Sprites/Default",
+                "Universal Render Pipeline/Lit",
+                "Universal Render Pipeline/Simple Lit",
+                "Standard",
+            };
+            foreach (var name in names)
+            {
+                var shader = Shader.Find(name);
+                if (shader != null)
+                {
+                    return shader;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
         /// Draws a simple wire room so the dance-room bounds are visible in 3D:
         /// a floor quad plus four low walls, resized whenever the window or the
         /// camera framing changes the room.
@@ -691,7 +718,10 @@ namespace DanceLab.Runtime
                 return;
             }
 
-            driver.GetRoomBounds(out var min, out var max);
+            // the overlay draws the framed extents, not the placement clamp,
+            // because the clamp is unbounded when the concert's own camera track
+            // frames the dancers, which would collapse the floor to a NaN plane
+            driver.GetFramedRoomBounds(out var min, out var max);
             var w = max.x - min.x;
             var d = max.z - min.z;
             if (w <= 0.01f || d <= 0.01f)
@@ -709,10 +739,38 @@ namespace DanceLab.Runtime
                 }
             }
 
-            var mat = new Material(Shader.Find("Hidden/Internal-Colored"));
-            mat.SetColor("_Color", new Color(0.2f, 0.8f, 1f, 0.35f));
+            // the room floor and walls need a shader that ships in the player
+            // build, so try the project's own list before giving up on them
+            var shader = FindRoomShader();
+            if (shader == null)
+            {
+                Debug.LogWarning("[dancelab] no room shader available, room overlay skipped");
+                return;
+            }
+            var mat = new Material(shader);
 
-            GameObject Part(PrimitiveType type, Vector3 pos, Vector3 scale)
+            // the scene's directional light is intentionally dark, because the
+            // characters carry the game's own toon shading, so the room uses an
+            // unlit material that renders the same regardless of the lighting
+            void Tint(Material target, Color color)
+            {
+                if (target.HasProperty("_BaseColor"))
+                {
+                    target.SetColor("_BaseColor", color);
+                }
+                if (target.HasProperty("_Color"))
+                {
+                    target.SetColor("_Color", color);
+                }
+            }
+
+            // the floor is darker than the walls, so the room reads as a room
+            // instead of one flat grey box
+            Tint(mat, new Color(0.16f, 0.16f, 0.18f, 1f));
+            var wallMat = new Material(mat);
+            Tint(wallMat, new Color(0.34f, 0.34f, 0.38f, 1f));
+
+            GameObject Part(PrimitiveType type, Vector3 pos, Vector3 scale, Material material)
             {
                 var go = GameObject.CreatePrimitive(type);
                 go.transform.SetParent(roomRoot, false);
@@ -726,7 +784,7 @@ namespace DanceLab.Runtime
                 var r = go.GetComponent<Renderer>();
                 if (r != null)
                 {
-                    r.sharedMaterial = mat;
+                    r.sharedMaterial = material;
                 }
                 roomOverlay.Add(go);
                 return go;
@@ -734,12 +792,29 @@ namespace DanceLab.Runtime
 
             var cx = (min.x + max.x) * 0.5f;
             var cz = (min.z + max.z) * 0.5f;
-            var wallH = 2.2f;
-            Part(PrimitiveType.Cube, new Vector3(cx, 0f, cz), new Vector3(w, 0.05f, d));
-            Part(PrimitiveType.Cube, new Vector3(min.x, wallH * 0.5f, cz), new Vector3(0.05f, wallH, d));
-            Part(PrimitiveType.Cube, new Vector3(max.x, wallH * 0.5f, cz), new Vector3(0.05f, wallH, d));
-            Part(PrimitiveType.Cube, new Vector3(cx, wallH * 0.5f, min.z), new Vector3(w, wallH, 0.05f));
-            Part(PrimitiveType.Cube, new Vector3(cx, wallH * 0.5f, max.z), new Vector3(w, wallH, 0.05f));
+            // the walls are tall enough to read as a room from the audience
+            // distance, which is a fraction of the room's own size
+            var wallH = Mathf.Max(4f, d * 0.25f);
+            var floor = Part(PrimitiveType.Cube, new Vector3(cx, 0f, cz), new Vector3(w, 0.05f, d), mat);
+            // a wall on the camera's side of the room sits between the camera and
+            // the dancers and hides them, so only the far walls are drawn
+            var camPos = labCamera != null ? labCamera.transform.position : Vector3.zero;
+            if (camPos.x > min.x + 0.5f)
+            {
+                Part(PrimitiveType.Cube, new Vector3(min.x, wallH * 0.5f, cz), new Vector3(0.05f, wallH, d), wallMat);
+            }
+            if (camPos.x < max.x - 0.5f)
+            {
+                Part(PrimitiveType.Cube, new Vector3(max.x, wallH * 0.5f, cz), new Vector3(0.05f, wallH, d), wallMat);
+            }
+            if (camPos.z > min.z + 0.5f)
+            {
+                Part(PrimitiveType.Cube, new Vector3(cx, wallH * 0.5f, min.z), new Vector3(w, wallH, 0.05f), wallMat);
+            }
+            if (camPos.z < max.z - 0.5f)
+            {
+                Part(PrimitiveType.Cube, new Vector3(cx, wallH * 0.5f, max.z), new Vector3(w, wallH, 0.05f), wallMat);
+            }
         }
 
         /// <summary>
@@ -929,6 +1004,19 @@ namespace DanceLab.Runtime
             var sel = LauncherBridge.LoadSelection();
             if (sel == null)
             {
+                // without a selection.json, the install is still the source of
+                // truth: DANCE_ROUTINE_ID names a concert, and the game files
+                // build the routine instead of falling back to the shipped bank
+                var envId = System.Environment.GetEnvironmentVariable("DANCE_ROUTINE_ID");
+                if (!string.IsNullOrEmpty(envId))
+                {
+                    var musicPart = envId.Split('_')[0];
+                    if (int.TryParse(musicPart, out var musicId) && BuildRuntimeRoutine(musicId))
+                    {
+                        Debug.Log($"[dancelab] env music {musicId} -> runtime routine from the install");
+                        return;
+                    }
+                }
                 return;
             }
 
@@ -1069,6 +1157,10 @@ namespace DanceLab.Runtime
                 if (lowered == "lockpan")
                 {
                     cameraMode = CameraMode.LockPan;
+                }
+                else if (lowered == "concert")
+                {
+                    cameraMode = CameraMode.Concert;
                 }
                 else
                 {
@@ -1461,24 +1553,31 @@ namespace DanceLab.Runtime
                 // keys only in the stage sections, so the position track is
                 // the source of truth for both
                 var drop = KeyHeightAt(track.positions, frame);
-                var floorPos = new Vector3(position.x, position.y - drop, position.z);
-                var floorTarget = new Vector3(target.x, target.y - drop, target.z);
+                // the authored camera rides at stage-foot level; after dropping the
+                // stage to the lab floor that lands on or below the floor, which
+                // frames nothing but legs. elevate to a usable viewing height above
+                // the floor while keeping the authored x/z travel and lens.
+                var camY = Mathf.Max(position.y - drop, 2.5f);
+                var tgtY = Mathf.Max(target.y - drop, 0f);
+                var floorPos = new Vector3(position.x, camY, position.z);
+                var floorTarget = new Vector3(target.x, tgtY, target.z);
                 labCamera.transform.position = floorPos;
                 labCamera.transform.LookAt(floorTarget);
             }
             else
             {
                 var drop = KeyHeightAt(track.positions, frame);
-                labCamera.transform.position = new Vector3(position.x, position.y - drop, position.z);
+                var camY = Mathf.Max(position.y - drop, 2.5f);
+                labCamera.transform.position = new Vector3(position.x, camY, position.z);
             }
 
             if (track.EvaluateFov(frame, out var fov))
             {
-                // the authored lens is what the concert was framed with; a
-                // lens under ~30 degrees is a real telephoto close-up in the
-                // game's stage space, which at lab-floor scale frames only a
-                // sliver, so the floor keeps the shot readable
-                labCamera.fieldOfView = Mathf.Clamp(fov, 30f, 80f);
+                // the authored lens is what the concert was framed with; at
+                // lab-floor scale a narrow telephoto lens crops the performers,
+                // so keep the lens wide enough to frame a full body even when
+                // the camera sits close to the stage
+                labCamera.fieldOfView = Mathf.Clamp(fov, 60f, 90f);
             }
 
             if (Time.frameCount % 30 == 0)
@@ -1524,7 +1623,7 @@ namespace DanceLab.Runtime
             // the concert's own camera track drives the view, so the camera's
             // travel stays camera travel instead of showing up as the dancers
             // sliding across the room
-            if (ApplyAuthoredCamera())
+            if (cameraMode == CameraMode.Concert && ApplyAuthoredCamera())
             {
                 return;
             }

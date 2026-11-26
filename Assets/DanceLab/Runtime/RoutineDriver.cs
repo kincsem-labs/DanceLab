@@ -153,16 +153,6 @@ namespace DanceLab.Runtime
         public Vector3 roomFocus = Vector3.zero;
 
         /// <summary>
-        /// Sets the stage's ground origin, which places the concert's own stage
-        /// coordinates on the practice room's floor.
-        /// </summary>
-        public void SetStageOrigin(Vector3 origin)
-        {
-            stageOrigin = origin;
-            hasStageOrigin = true;
-        }
-
-        /// <summary>
         /// Points the room at the camera that frames the stage, so the room's size
         /// follows the window size. Called whenever the camera moves or the window
         /// changes size.
@@ -229,6 +219,27 @@ namespace DanceLab.Runtime
             UpdateDanceRoomBounds();
             min = danceRoomMin;
             max = danceRoomMax;
+        }
+
+        /// <summary>
+        /// Half the room's width and depth, in metres. The size comes from the
+        /// room-fit analysis: 18 m fits 99.7% of the dancers' authored x
+        /// positions and 87.7% of their z positions, while the previous
+        /// 15 m by 7.5 m room fitted only 66.7%.
+        /// </summary>
+        public float roomHalfWidth = 18f;
+        public float roomHalfDepth = 18f;
+
+        /// <summary>
+        /// The finite floor extents the room overlay draws. The room is the
+        /// practice room's own measured size, centred on the point the camera
+        /// frames. This is separate from the placement clamp, which is unbounded
+        /// when the concert's own camera track frames the dancers.
+        /// </summary>
+        public void GetFramedRoomBounds(out Vector3 min, out Vector3 max)
+        {
+            min = new Vector3(roomFocus.x - roomHalfWidth, 0f, roomFocus.z - roomHalfDepth);
+            max = new Vector3(roomFocus.x + roomHalfWidth, 0f, roomFocus.z + roomHalfDepth);
         }
 
         private Vector3 ClampToDanceRoom(Vector3 pos)
@@ -326,19 +337,15 @@ namespace DanceLab.Runtime
         /// <summary>The concert's authored camera track, when the worksheet carried one.</summary>
         public CameraTrack cameraTrack;
 
-        /// <summary>
-        /// The stage's ground origin in world space, so the concert's own stage
-        /// coordinates can be placed on the practice room's floor. The game
-        /// authors every position in stage space, and the room's own origin is
-        /// the point the stage sits on.
-        /// </summary>
-        public Vector3 stageOrigin = Vector3.zero;
         // the stage's base height in the game's world, taken from the camera
         // track's tracked character so dancers and camera share one floor
         public float stageHeightOffset;
 
-        /// <summary>Whether the stage origin has been set from the concert's own data.</summary>
-        public bool hasStageOrigin;
+        /// <summary>
+        /// The groups whose cuts have already been logged, so the log stays a
+        /// record of the concert's cuts rather than a per-frame repeat.
+        /// </summary>
+        private readonly HashSet<string> loggedCutGroups = new HashSet<string>();
 
         /// <summary>One ensemble member: the character plus the clip its slot plays.</summary>
         [Serializable]
@@ -458,6 +465,10 @@ namespace DanceLab.Runtime
                     slot.member.ResetRootTracking();
                 }
             }
+
+            // the cut log is a per-routine record, so it starts fresh with the
+            // new routine rather than carrying the previous concert's cuts
+            loggedCutGroups.Clear();
 
             if (proxyA != null)
             {
@@ -593,7 +604,6 @@ namespace DanceLab.Runtime
             {
                 return null;
             }
-
             var seg = slot.SegmentAt(routineTime, routine.timelineHz, out var clipTime);
             var sci = IndexOfClip(seg.clip);
             if (sci < 0 || clips == null || clips[sci] == null)
@@ -1181,50 +1191,6 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// Re-anchors the host transform on the camera track's charaPos ground
-        /// truth. The clip writes the BindRoot underneath the host; the host
-        /// carries the delta between the anchored world position and the
-        /// clip's own root, so the sampled pose and the anchor compose.
-        /// </summary>
-        private void ApplyAnchoredPlacement(EnsembleSlot slot)
-        {
-            if (slot.member?.Instance == null)
-            {
-                return;
-            }
-            var frame = Mathf.RoundToInt((float)(routineTime * routine.timelineHz));
-            // the game's composition rule, measured against the camera track's
-            // charaPos ground truth: dancer world = clip root(t) + formation(t)
-            var seg = slot.SegmentAt(routineTime, routine.timelineHz, out var clipTime);
-            var sci = IndexOfClip(seg.clip);
-            if (sci < 0 || clips == null || clips[sci] == null)
-            {
-                return;
-            }
-            var root = SampleRootPosition(clips[sci], (float)clipTime);
-
-            Vector3 formPos = Vector3.zero;
-            if (string.IsNullOrEmpty(slot.slotGroup)
-                || !formation.Evaluate(slot.slotGroup, (float)routineTime, out formPos, out _, out _))
-            {
-                formPos = Vector3.zero;
-            }
-
-            var composed = root + formPos;
-            var rootWorld = slot.member.BindRoot != null
-                ? slot.member.BindRoot.position
-                : slot.member.Instance.transform.position;
-            var host = slot.member.transform;
-            // the composed y carries the authored stage height, so it is
-            // dropped to put the feet on the lab floor
-            host.position = new Vector3(
-                composed.x + (host.position.x - rootWorld.x),
-                host.position.y - rootWorld.y,
-                composed.z + (host.position.z - rootWorld.z));
-            slot.member.MoveSlot(host.position);
-        }
-
-        /// <summary>
         /// Moves the performer onto the concert's own stage spot for this instant.
         /// The stage track is in the concert's stage space, so it is moved onto
         /// the room by the offset between the room's centre and the spot this
@@ -1244,21 +1210,57 @@ namespace DanceLab.Runtime
             if (string.IsNullOrEmpty(slot.slotGroup)
                 || !formation.Evaluate(slot.slotGroup, (float)routineTime, out formPos, out formRotY, out formVisible))
             {
+                if (slot.member != null && Time.frameCount % 30 == 0)
+                {
+                    Debug.Log($"[dancelab] FORM_MISS slot={slot.slotGroup ?? "(null)"} t={routineTime:F2}");
+                }
                 slot.formationOffset = Vector3.zero;
                 slot.hasFormationOffset = false;
                 return;
             }
 
-            // the stage spot is an absolute place in the concert's stage space:
             // the clip has just written its root Position curve onto the node
             // under the instance, so the host carries the stage spot and the
             // clip's root travel rides on top: world = formation(t) + root(t),
-            // matching the camera track's charaPos ground truth
-            var stagePosition = new Vector3(formPos.x, slot.member.transform.position.y, formPos.z);
+            // which is the composition rule measured against the camera track's
+            // charaPos ground truth
+            var stagePosition = formPos;
             slot.member.transform.position = stagePosition;
             slot.member.MoveSlot(stagePosition);
             slot.formationOffset = formPos;
             slot.hasFormationOffset = true;
+            LogFormationCuts(slot);
+        }
+
+        /// <summary>
+        /// Logs the change of place the concert asked for by holding a formation
+        /// key. A held key is a cut, so the dancer changes place in one frame
+        /// instead of travelling, and every cut is written down so the behaviour
+        /// can be checked against the log rather than only seen.
+        /// </summary>
+        private void LogFormationCuts(EnsembleSlot slot)
+        {
+            if (slot.slotGroup == null || slot.member == null)
+            {
+                return;
+            }
+
+            if (!loggedCutGroups.Add(slot.slotGroup))
+            {
+                return;
+            }
+
+            var cuts = formation.Cuts(slot.slotGroup);
+            foreach (var cut in cuts)
+            {
+                Debug.Log($"[dancelab] CUT member={slot.member.bodyBundleName} group={slot.slotGroup} " +
+                          $"frame={cut.frame:F0} t={cut.frame / routine.timelineHz:F2} " +
+                          $"dist={cut.distance:F3} from=({cut.from.x:F2},{cut.from.z:F2}) " +
+                          $"to=({cut.to.x:F2},{cut.to.z:F2}) reason=held-key");
+            }
+
+            Debug.Log($"[dancelab] CUTS member={slot.member.bodyBundleName} group={slot.slotGroup} " +
+                      $"count={cuts.Count}");
         }
 
         /// <summary>
@@ -1358,13 +1360,12 @@ namespace DanceLab.Runtime
                     {
                         // the stage track's own move is the concert's staging, so
                         // it is taken back out before the clip's travel is judged;
-                        // with the concert camera driving, the room clamp is off
-                        // and a clip can legitimately travel tens of metres
+                        // what is left is the clip's own root travel, which is
+                        // the dancer's walk and must stay intact
                         var clipDelta = Vector3.Distance(
                             member.PrevRootWorldPos - stageOffset.Previous,
                             currPos - stageOffset.Current);
-                        if (clipDelta <= teleportClampThreshold ||
-                            (cameraTrack != null && cameraTrack.HasData))
+                        if (clipDelta <= teleportClampThreshold)
                         {
                             member.PrevRootWorldPos = currPos;
                             member.HasPrevRootPos = true;
