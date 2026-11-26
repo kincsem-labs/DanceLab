@@ -29,7 +29,7 @@ if [ ! -d "$GAME_DATA" ]; then
 fi
 
 mkdir -p "$SHOT_DIR" "$LOG_DIR"
-rm -f "$SHOT_DIR"/*.png 2>/dev/null
+rm -f "$SHOT_DIR"/*.jpg "$SHOT_DIR"/*.png 2>/dev/null
 
 if [ ! -f "$PLAYER/DanceLab.exe" ]; then
   echo "MISSING_PLAYER $PLAYER/DanceLab.exe"
