@@ -171,27 +171,13 @@ namespace DanceLab.Runtime
                 return;
             }
 
-            var halfWidth = 7.5f;
-            var halfDepth = 3.75f;
-            var cam = roomCamera;
-            if (cam != null)
-            {
-                // the visible world span at the focus depth, which follows the
-                // window size because the frustum follows it
-                var distance = Vector3.Distance(cam.transform.position, roomFocus);
-                if (distance > 0.01f)
-                {
-                    var tanVertical = Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);
-                    var aspect = cam.aspect;
-                    if (aspect <= 0.1f)
-                    {
-                        aspect = 16f / 9f;
-                    }
-
-                    halfWidth = distance * tanVertical * aspect * 0.75f;
-                    halfDepth = halfWidth * 0.5f;
-                }
-            }
+            // the room is the practice room's own measured size, centred on the
+            // point the camera frames. it is a physical space, not the camera's
+            // frustum: clamping a dancer to the frustum instead would squash
+            // the concert's own formation into whatever the lens happens to
+            // cover, which is the opposite of what the room is for.
+            var halfWidth = roomHalfWidth;
+            var halfDepth = roomHalfDepth;
 
             // when the concert's own camera track drives the view, the room clamp
             // is off entirely: the real camera is what frames the dancers, and a
@@ -275,29 +261,11 @@ namespace DanceLab.Runtime
                 worldPos.y,
                 Mathf.Clamp(worldPos.z, danceRoomMin.z, danceRoomMax.z));
 
-            // the room is measured at the focus depth, but the frustum is a
-            // trapezoid: at a different z the visible span is narrower, so a
-            // dancer clamped to the room edge can still sit off screen. clamp
-            // in viewport space as well so she is actually inside the frame
-            var cam = roomCamera;
-            // with the concert's own camera track driving the view, the camera
-            // frames the dancers itself, so a viewport clamp against the current
-            // shot only fights the authored framing
-            if (cam != null && (cameraTrack == null || !cameraTrack.HasData))
-            {
-                var vp = cam.WorldToViewportPoint(held);
-                const float margin = 0.06f;
-                if (vp.x < margin || vp.x > 1f - margin || vp.z <= 0f)
-                {
-                    var clampedVp = new Vector3(
-                        Mathf.Clamp(vp.x, margin, 1f - margin),
-                        vp.y,
-                        vp.z);
-                    var back = cam.ViewportToWorldPoint(clampedVp);
-                    held = new Vector3(back.x, held.y, back.z);
-                }
-            }
-
+            // the room is a physical space, so holding a dancer inside it is
+            // the whole job. there is no viewport clamp: the practice cameras
+            // frame the dancers themselves, so pulling a dancer to the screen
+            // edge would squash the concert's own formation into whatever the
+            // lens happens to cover.
             return held;
         }
 
