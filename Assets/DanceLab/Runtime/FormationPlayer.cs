@@ -259,6 +259,14 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
+                // a hidden key's position is the game's collapse point rather than
+                // a place on stage, so the move into it is not a cut the dancer
+                // should make
+                if (current.visible == 0)
+                {
+                    continue;
+                }
+
                 var from = previous.Position();
                 var to = current.Position();
                 var distance = Vector3.Distance(from, to);

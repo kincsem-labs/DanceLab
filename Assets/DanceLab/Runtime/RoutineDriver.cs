@@ -1219,6 +1219,16 @@ namespace DanceLab.Runtime
                 return;
             }
 
+            // the concert's hidden flag means off the camera's perspective, not
+            // off stage. The hidden keys collapse to the origin or to a shared
+            // mark, so the dancer keeps the last place she was seen at instead of
+            // teleporting to that collapse point. The height returns to the
+            // floor, because a hidden key never holds a dancer in the air.
+            if (!formVisible && slot.hasLastShown)
+            {
+                formPos = new Vector3(slot.lastShown.x, 0f, slot.lastShown.z);
+            }
+
             // the clip has just written its root Position curve onto the node
             // under the instance, so the host carries the stage spot and the
             // clip's root travel rides on top: world = formation(t) + root(t),
@@ -1229,6 +1239,14 @@ namespace DanceLab.Runtime
             slot.member.MoveSlot(stagePosition);
             slot.formationOffset = formPos;
             slot.hasFormationOffset = true;
+
+            // the last place she was seen at, so a hidden key can hold it
+            if (formVisible)
+            {
+                slot.lastShown = stagePosition;
+                slot.hasLastShown = true;
+            }
+
             LogFormationCuts(slot);
         }
 
