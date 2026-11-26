@@ -70,6 +70,7 @@ podman run --name "$CONTAINER" \
   -e DANCE_CAP_LEN="${DANCE_CAP_LEN:-}" \
   -e DANCE_CAP_START="${DANCE_CAP_START:-}" \
   -e DANCE_CAP_FPS="${DANCE_CAP_FPS:-30}" \
+  -e DANCE_PLACE_EVERY="${DANCE_PLACE_EVERY:-}" \
   -v "$PLAYER:/uv2" \
   -v "$SHOT_DIR:/shots" \
   -v "$LOG_DIR:/logs" \

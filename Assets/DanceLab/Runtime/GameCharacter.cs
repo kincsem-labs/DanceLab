@@ -862,6 +862,74 @@ namespace DanceLab.Runtime
         public bool keepClipTravel;
 
         /// <summary>
+        /// True when the dancer's own walk is kept but measured from where she
+        /// started, so the walk-in and walk-out survive while the group stays in
+        /// line. The clip's root track is the walk, and the lane mark is where
+        /// she began, so the mark plus the travel since the start is her spot.
+        /// </summary>
+        public bool keepTravelFromStart;
+
+        private Vector3 travelOrigin;
+        private bool hasTravelOrigin;
+
+        /// <summary>
+        /// Records where the dancer's walk began, so the walk can be measured
+        /// from her own starting spot rather than from the concert's stage.
+        /// </summary>
+        public void CaptureTravelOrigin()
+        {
+            if (BindRoot == null || hasTravelOrigin)
+            {
+                return;
+            }
+
+            travelOrigin = BindRoot.localPosition;
+            hasTravelOrigin = true;
+        }
+
+        /// <summary>
+        /// Forgets the dancer's walk origin, so the next routine starts a new one.
+        /// </summary>
+        public void ClearTravelOrigin()
+        {
+            hasTravelOrigin = false;
+            travelOrigin = Vector3.zero;
+        }
+
+        /// <summary>
+        /// The dancer's own travel since she started, which is the walk the
+        /// learner is meant to copy. The root node carries only the travel once
+        /// the opening offset has been taken out of it.
+        /// </summary>
+        public Vector3 TravelFromStart
+        {
+            get
+            {
+                if (BindRoot == null || !hasTravelOrigin)
+                {
+                    return Vector3.zero;
+                }
+                return BindRoot.localPosition;
+            }
+        }
+
+        /// <summary>
+        /// Takes the dancer's opening root offset out of the skeleton, so the
+        /// root node carries only the travel since she started. The clip writes
+        /// the root every frame, so the offset is subtracted each time rather
+        /// than once.
+        /// </summary>
+        public void ApplyTravelFromStart()
+        {
+            if (BindRoot == null || !hasTravelOrigin)
+            {
+                return;
+            }
+
+            BindRoot.localPosition = BindRoot.localPosition - travelOrigin;
+        }
+
+        /// <summary>
         /// Pins the animated Position node to one spot. Concert clips bake locomotion
         /// into this node, so for practice we freeze it at its opening value; assigning
         /// the absolute anchor every frame cannot accumulate drift.
@@ -876,6 +944,13 @@ namespace DanceLab.Runtime
             // when the clip's own root track places this dancer, the root's travel
             // is the concert's staging and must not be frozen at its opening value
             if (keepClipTravel)
+            {
+                return;
+            }
+
+            // when the walk is kept relative to her own starting spot, the root's
+            // travel is the dancer's walk and must not be frozen either
+            if (keepTravelFromStart)
             {
                 return;
             }

@@ -347,6 +347,14 @@ namespace DanceLab.Runtime
         /// </summary>
         private readonly HashSet<string> loggedCutGroups = new HashSet<string>();
 
+        /// <summary>
+        /// The widest lane-and-walk extent the cast has reached in this routine,
+        /// so the lined-up view holds the whole rehearsal without pumping.
+        /// </summary>
+        private Vector3 framingMin;
+
+        private Vector3 framingMax;
+
         /// <summary>One ensemble member: the character plus the clip its slot plays.</summary>
         [Serializable]
         public sealed class EnsembleSlot
@@ -373,6 +381,15 @@ namespace DanceLab.Runtime
 
             /// <summary>The clip this member is currently dancing, for change logging.</summary>
             public string activeClip;
+
+            /// <summary>
+            /// How far this member's own clips carry her from where she started,
+            /// measured from the clips' own root tracks. The practice line uses
+            /// this to keep the dancers from walking into each other.
+            /// </summary>
+            public Vector3 travelMin;
+            public Vector3 travelMax;
+            public bool hasTravel;
 
             /// <summary>
             /// Whether the concert's own switch may take this member off stage. The
@@ -469,6 +486,23 @@ namespace DanceLab.Runtime
             // the cut log is a per-routine record, so it starts fresh with the
             // new routine rather than carrying the previous concert's cuts
             loggedCutGroups.Clear();
+
+            // the framing extent is per routine, so a new concert starts from
+            // its own lane again
+            framingMin = Vector3.zero;
+            framingMax = Vector3.zero;
+
+            // each routine starts a new walk for every dancer, so the travel is
+            // measured from this routine's own opening spot
+            foreach (var slot in ensemble)
+            {
+                if (slot.member == null)
+                {
+                    continue;
+                }
+                slot.member.keepTravelFromStart = false;
+                slot.member.ClearTravelOrigin();
+            }
 
             if (proxyA != null)
             {
@@ -624,16 +658,87 @@ namespace DanceLab.Runtime
             return anchor.charaPos + (root - anchorRoot);
         }
 
-        /// <summary>Reads the clip's root Position curve at a clip-local time.</summary>
-        private static Vector3 SampleRootPosition(AnimationClip clip, float clipTime)
+        /// <summary>
+        /// Reads the clip's root Position curve at a clip-local time. The probe
+        /// carries a Position child, because the clip's curves are bound to that
+        /// transform path and a probe without it samples nothing.
+        /// </summary>
+        private static Vector3 SampleRootPosition(AnimationClip clip, float clipTime, Transform probeRoot = null)
         {
+            var own = probeRoot == null;
+            var go = own ? new GameObject("RootProbe") : null;
+            var root = probeRoot;
+            if (own)
+            {
+                root = new GameObject("Position").transform;
+                root.SetParent(go.transform, false);
+            }
+
+            try
+            {
+                clip.SampleAnimation(own ? go : probeRoot.parent.gameObject,
+                                     Mathf.Repeat(Mathf.Max(0f, clipTime), clip.length));
+                return root.localPosition;
+            }
+            finally
+            {
+                if (own)
+                {
+                    Destroy(go);
+                }
+            }
+        }
+
+        /// <summary>
+        /// How far the clip's own root track travels, measured from the clip's
+        /// opening root value. This is the dancer's walk, so it is read from the
+        /// clip and not from a guessed distance. The sweep is limited to the
+        /// clip times the segment actually plays, because a clip carries more
+        /// walk than the concert ever reaches.
+        /// </summary>
+        private static void MeasureClipTravel(AnimationClip clip, out Vector3 min, out Vector3 max, float fromTime, float toTime)
+        {
+            min = Vector3.zero;
+            max = Vector3.zero;
+            if (clip == null || clip.length <= 0f)
+            {
+                return;
+            }
+
+            var start = Mathf.Clamp(Mathf.Min(fromTime, toTime), 0f, clip.length);
+            var end = Mathf.Clamp(Mathf.Max(fromTime, toTime), 0f, clip.length);
+            if (end - start < 0.001f)
+            {
+                end = Mathf.Min(start + 0.001f, clip.length);
+            }
+
+            // one probe is reused for the whole sweep, because creating a
+            // GameObject per sample is slow on a two minute clip
             var go = new GameObject("RootProbe");
             try
             {
-                clip.SampleAnimation(go, Mathf.Repeat(Mathf.Max(0f, clipTime), clip.length));
-                var root = go.transform.Find("Position");
-                var pos = root != null ? root.position : go.transform.position;
-                return pos;
+                var probeRoot = new GameObject("Position").transform;
+                probeRoot.SetParent(go.transform, false);
+
+                var origin = SampleRootPosition(clip, start, probeRoot);
+                var any = false;
+                // the walk is smooth, so a quarter second of clip time is enough
+                // to find its extent without sampling every frame
+                var step = 0.25f;
+                for (var t = start; t <= end + 0.001f; t += step)
+                {
+                    var p = SampleRootPosition(clip, Mathf.Min(t, end), probeRoot) - origin;
+                    if (!any)
+                    {
+                        min = p;
+                        max = p;
+                        any = true;
+                        continue;
+                    }
+
+                    min = Vector3.Min(min, p);
+                    max = Vector3.Max(max, p);
+                }
             }
             finally
             {
@@ -679,7 +784,9 @@ namespace DanceLab.Runtime
 
                     if (placementMode == PlacementMode.FixedLane)
                     {
-                        PlaceInLane(slot);
+                        // the dancer's own walk is kept, measured from where she
+                        // started, so the walk-in and walk-out survive the line
+                        slot.member.keepTravelFromStart = true;
                     }
                     else
                     {
@@ -689,6 +796,19 @@ namespace DanceLab.Runtime
                     // every member dances her own schedule, because a concert may
                     // switch one performer's clip while the others keep dancing
                     PoseMemberFromSchedule(slot, clips, ci);
+
+                    if (placementMode == PlacementMode.FixedLane)
+                    {
+                        // the walk origin is captured once the first pose has been
+                        // written, so the travel is measured from her opening spot
+                        slot.member.CaptureTravelOrigin();
+                        // the clip's opening root offset is taken out of the
+                        // skeleton, so the root node carries only the travel
+                        // since she started and the lane mark can be where she
+                        // began
+                        slot.member.ApplyTravelFromStart();
+                        PlaceInLane(slot);
+                    }
                 }
 
                 if (placementMode == PlacementMode.FixedLane)
@@ -928,52 +1048,199 @@ namespace DanceLab.Runtime
 
         /// <summary>
         /// Gives every member one lane mark on the practice floor and keeps her on
-        /// it. The cast order is the concert's own left to right order, so the room
-        /// reads the same way the stage does.
+        /// it. The five marks sit on one line across the room, in the concert's own
+        /// left to right order, so every dancer reads separately on screen instead
+        /// of stacking up behind each other.
         /// </summary>
         private void LayoutLanes()
         {
-            // the lane order is the concert's own left to right order, encoded in
-            // the slot group names: left2, left1, center, right1, right2. the lead
-            // (center) stands front and dead centre
+            // the lane order is the concert's own, encoded in the slot group
+            // names: left2, left1, center, right1, right2
+            var order = new List<EnsembleSlot>();
             foreach (var slot in ensemble)
             {
-                if (slot.member == null)
+                if (slot.member != null)
                 {
-                    continue;
+                    order.Add(slot);
                 }
+            }
 
-                float x, z;
-                switch (slot.slotGroup)
-                {
-                    case "center":
-                        x = 0f; z = 0f;
-                        break;
-                    case "left1":
-                        x = -laneSpacing; z = 0f;
-                        break;
-                    case "right1":
-                        x = laneSpacing; z = 0f;
-                        break;
-                    case "left2":
-                        x = -laneSpacing * 0.5f; z = -laneBackDepth;
-                        break;
-                    case "right2":
-                        x = laneSpacing * 0.5f; z = -laneBackDepth;
-                        break;
-                    default:
-                        // unexpected group: keep her behind the camera line
-                        x = 0f; z = -laneBackDepth;
-                        break;
-                }
+            order.Sort((a, b) => laneIndex(a.slotGroup).CompareTo(laneIndex(b.slotGroup)));
 
-                slot.laneMark = new Vector3(x, floorHeight, z);
+            // the spacing is the practice room's lane spacing, one step per
+            // lane. the walk rides on top of the mark, so the dancer's own
+            // walk-in and walk-out still happen and the line stays the room's
+            // line.
+            foreach (var slot in order)
+            {
+                MeasureSlotTravel(slot);
+
+                var x = laneSpacing * laneIndex(slot.slotGroup);
+                slot.laneMark = new Vector3(x, floorHeight, 0f);
                 slot.hasLaneMark = true;
+            }
+
+            // the line is centred on the room, so the practice view is the same
+            // whichever concert is loaded
+            if (order.Count > 0)
+            {
+                var first = order[0].laneMark.x;
+                var last = order[order.Count - 1].laneMark.x;
+                var shift = -(first + last) * 0.5f;
+                foreach (var slot in order)
+                {
+                    slot.laneMark = new Vector3(slot.laneMark.x + shift, floorHeight, 0f);
+                }
             }
         }
 
         /// <summary>
-        /// Holds one member on her lane mark, turned to face the room.
+        /// Reads how far this member's own clips carry her from where she
+        /// started. The clip's root track is the walk, so it is read from the
+        /// clip and not from a guessed distance.
+        /// </summary>
+        private void MeasureSlotTravel(EnsembleSlot slot)
+        {
+            slot.hasTravel = false;
+            slot.travelMin = Vector3.zero;
+            slot.travelMax = Vector3.zero;
+
+            var any = false;
+            foreach (var seg in slot.segments)
+            {
+                var ci = IndexOfClip(seg.clip);
+                if (ci < 0 || clips == null || ci >= clips.Length || clips[ci] == null)
+                {
+                    continue;
+                }
+
+                // clip time runs from the segment's head to its head plus the
+                // segment's own length, advanced by the segment's speed
+                var hz = routine != null ? routine.timelineHz : 60f;
+                var speed = seg.speed <= 0f ? 1f : seg.speed;
+                var from = seg.head / hz;
+                var to = from + seg.length / hz * speed;
+                MeasureClipTravel(clips[ci], out var min, out var max, from, to);
+                if (!any)
+                {
+                    slot.travelMin = min;
+                    slot.travelMax = max;
+                    any = true;
+                    continue;
+                }
+
+                slot.travelMin = Vector3.Min(slot.travelMin, min);
+                slot.travelMax = Vector3.Max(slot.travelMax, max);
+            }
+
+            slot.hasTravel = any;
+        }
+
+        /// <summary>
+        /// Where a lane sits on the practice line, counted from the left. The
+        /// order is the concert's own, encoded in the slot group names: left2,
+        /// left1, center, right1, right2. Every mark is on the same depth line,
+        /// because a staggered row puts the back dancers behind the front ones
+        /// and a learner cannot see who is who.
+        /// </summary>
+        private static int laneIndex(string slotGroup)
+        {
+            switch (slotGroup)
+            {
+                case "left2": return -2;
+                case "left1": return -1;
+                case "center": return 0;
+                case "right1": return 1;
+                case "right2": return 2;
+                default: return 0;
+            }
+        }
+
+        /// <summary>
+        /// Where each member stands right now, lane mark plus the walk she has
+        /// made since she started. The lined-up camera frames these, so a dancer
+        /// doing her walk-in stays inside the shot without the camera following
+        /// her around.
+        /// </summary>
+        public void CollectLivePlaces(List<Vector3> places)
+        {
+            if (places == null)
+            {
+                return;
+            }
+
+            places.Clear();
+            foreach (var slot in ensemble)
+            {
+                if (slot.member?.Instance == null)
+                {
+                    continue;
+                }
+
+                places.Add(slot.hasLaneMark
+                    ? slot.laneMark + slot.member.TravelFromStart
+                    : slot.member.Instance.transform.position);
+            }
+        }
+
+        /// <summary>
+        /// The lane marks the cast stands on. The lined-up view is fixed and
+        /// frames the line, so the marks are the framing and the dancer's own
+        /// walk does not pull the view back as she moves.
+        /// </summary>
+        public void CollectFramingPlaces(List<Vector3> places)
+        {
+            if (places == null)
+            {
+                return;
+            }
+
+            // the frame covers the line and every place the dancers' own walks
+            // can reach. the reach comes from the clips' own root tracks, so the
+            // frame is fixed from the first frame and does not pump as a dancer
+            // walks.
+            places.Clear();
+            foreach (var slot in ensemble)
+            {
+                if (slot.member?.Instance == null)
+                {
+                    continue;
+                }
+
+                var mark = slot.hasLaneMark ? slot.laneMark : slot.member.Instance.transform.position;
+                if (!slot.hasTravel)
+                {
+                    places.Add(mark);
+                    continue;
+                }
+
+                // the mark plus the walk's own reach, at both ends of the walk
+                places.Add(mark + slot.travelMin);
+                places.Add(mark + slot.travelMax);
+            }
+
+            if (places.Count == 0)
+            {
+                return;
+            }
+
+            framingMin = places[0];
+            framingMax = places[0];
+            for (var i = 0; i < places.Count; i++)
+            {
+                framingMin = Vector3.Min(framingMin, places[i]);
+                framingMax = Vector3.Max(framingMax, places[i]);
+            }
+
+            places.Clear();
+            places.Add(framingMin);
+            places.Add(framingMax);
+        }
+
+        /// <summary>
+        /// Holds one member on her lane mark, turned to face the room. The mark
+        /// is where she started, so the walk she has made since then rides on
+        /// top of it and her walk-in and walk-out still happen.
         /// </summary>
         private void PlaceInLane(EnsembleSlot slot)
         {
@@ -982,8 +1249,9 @@ namespace DanceLab.Runtime
                 LayoutLanes();
             }
 
-            // the rendered body is the prefab instance, not the wrapper object, so
-            // the mark has to land on the instance itself
+            // the lane mark is where she began. Her own walk since then rides on
+            // the skeleton's root node, which the clip rewrites every frame, so
+            // the mark itself never changes and the travel cannot accumulate.
             slot.member.SetWorldPose(slot.laneMark, slot.laneYaw);
             slot.visible = true;
             slot.member.SetVisible(slot.visible);
@@ -1036,8 +1304,11 @@ namespace DanceLab.Runtime
                     Quaternion.Euler(0f, slot.laneYaw, 0f);
 
                 // the mark is snapped onto the drawn body, because the baked travel
-                // moves the body inside the rig as well as the rig itself
-                member.SnapToFloorMark(slot.laneMark, floorHeight);
+                // moves the body inside the rig as well as the rig itself. The
+                // dancer's own walk is on the skeleton's root node, so the snap
+                // target carries it and the drawn body lands on the mark plus
+                // the walk she has made since she started.
+                member.SnapToFloorMark(slot.laneMark + member.TravelFromStart, floorHeight);
             }
         }
 
@@ -1168,6 +1439,9 @@ namespace DanceLab.Runtime
                         // a new clip starts a new root track, so the previous clip's
                         // snap repair must not ride onto it
                         slot.member.ResetRootTracking();
+                        // the walk origin belongs to the old clip's root track, so
+                        // the new clip's travel is measured from where it starts
+                        slot.member.ClearTravelOrigin();
                         Debug.Log($"[dancelab] SEGMENT member={slot.member.bodyBundleName} " +
                                   $"t={routineTime:F2} clip={activeSeg.clip} start={activeSeg.start} " +
                                   $"head={activeSeg.head} length={activeSeg.length} speed={activeSeg.speed:F2}");
