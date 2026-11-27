@@ -626,9 +626,22 @@ namespace DanceLab.Runtime
             var aci = IndexOfClip(anchorSeg.clip);
             var anchorClip = aci >= 0 && clips != null && clips[aci] != null ? clips[aci] : clip;
             var anchorClipTimeValue = aci >= 0 ? anchorClipTime : clipTime;
-            var anchorRoot = SampleRootPosition(anchorClip, (float)anchorClipTimeValue);
-            var root = SampleRootPosition(clip, (float)clipTime);
+            var anchorRoot = SampleRootPosition(anchorClip, (float)anchorClipTimeValue, null, anchorSeg.loop);
+            var root = SampleRootPosition(clip, (float)clipTime, null, seg.loop);
             return anchor.charaPos + (root - anchorRoot);
+        }
+
+        /// <summary>
+        /// The clip-local time to sample at. The game's own sequencer sets
+        /// WrapMode.Clamp and only repeats the clip when the worksheet key's loop
+        /// flag is set, so a non-looping segment holds its last pose when the
+        /// scheduled clip time runs past the clip's own end. Repeating there
+        /// would snap the dancer from the clip's last position back to its first.
+        /// </summary>
+        private static float ClipSampleTime(AnimationClip clip, float clipTime, bool loop)
+        {
+            var t = Mathf.Max(0f, clipTime);
+            return loop ? Mathf.Repeat(t, clip.length) : Mathf.Clamp(t, 0f, clip.length);
         }
 
         /// <summary>
@@ -636,7 +649,7 @@ namespace DanceLab.Runtime
         /// carries a Position child, because the clip's curves are bound to that
         /// transform path and a probe without it samples nothing.
         /// </summary>
-        private static Vector3 SampleRootPosition(AnimationClip clip, float clipTime, Transform probeRoot = null)
+        private static Vector3 SampleRootPosition(AnimationClip clip, float clipTime, Transform probeRoot = null, bool loop = false)
         {
             var own = probeRoot == null;
             var go = own ? new GameObject("RootProbe") : null;
@@ -650,7 +663,7 @@ namespace DanceLab.Runtime
             try
             {
                 clip.SampleAnimation(own ? go : probeRoot.parent.gameObject,
-                                     Mathf.Repeat(Mathf.Max(0f, clipTime), clip.length));
+                                     ClipSampleTime(clip, clipTime, loop));
                 return root.localPosition;
             }
             finally
@@ -815,7 +828,7 @@ namespace DanceLab.Runtime
                 return;
             }
 
-            SampleInto(clip, clipTime, proxyA);
+            SampleInto(clip, clipTime, proxyA, seg.loop);
             ApplyRootOffset(clip, proxyA);
 
             var blend = style == PlayStyle.Humanized ? TryBlendAcrossSeam(idx, clipTime) : -1f;
@@ -944,9 +957,13 @@ namespace DanceLab.Runtime
                 return;
             }
 
+            // the game's own sequencer clamps the animation and repeats only when
+            // the worksheet key asks for it, so the state wraps the same way
+            animator.wrapMode = WrapMode.Clamp;
+            state.wrapMode = seg.loop ? WrapMode.Loop : WrapMode.Clamp;
             state.enabled = true;
             state.weight = 1f;
-            state.time = Mathf.Max(0f, clipTime);
+            state.time = ClipSampleTime(clip, clipTime, seg.loop);
             animator.Sample();
             state.enabled = false;
 
@@ -1422,7 +1439,7 @@ namespace DanceLab.Runtime
                                   $"head={activeSeg.head} length={activeSeg.length} speed={activeSeg.speed:F2}");
                     }
 
-                    PoseOnMember(slot.member, clipTable[sci], (float)segClipTime, slot);
+                    PoseOnMember(slot.member, clipTable[sci], (float)segClipTime, slot, activeSeg.loop);
 
                     // the game blends across a clip switch for half a second
                     // (UseSecondMotion), so a segment seam is not a snap: the root
@@ -1436,7 +1453,9 @@ namespace DanceLab.Runtime
                 }
             }
 
-            PoseOnMember(slot.member, clipTable[fallbackIndex], (float)routineTime, slot);
+            // the unscheduled fallback holds one clip for the whole routine, which
+            // is the loop the worksheet would have asked for itself
+            PoseOnMember(slot.member, clipTable[fallbackIndex], (float)routineTime, slot, true);
         }
 
         /// <summary>
@@ -1555,7 +1574,7 @@ namespace DanceLab.Runtime
             slot.member.SetVisible(true);
         }
 
-        private void PoseOnMember(GameCharacter member, AnimationClip clip, float clipTime, EnsembleSlot slot = null)
+        private void PoseOnMember(GameCharacter member, AnimationClip clip, float clipTime, EnsembleSlot slot = null, bool loop = false)
         {
             if (member == null || member.Instance == null || clip == null)
             {
@@ -1565,7 +1584,7 @@ namespace DanceLab.Runtime
             // sample straight onto the real prefab: SampleAnimation resolves each
             // curve by transform path, so every bond the clip animates is written
             // regardless of legacy Animation state bookkeeping
-            clip.SampleAnimation(member.Instance, Mathf.Repeat(Mathf.Max(0f, clipTime), clip.length));
+            clip.SampleAnimation(member.Instance, ClipSampleTime(clip, clipTime, loop));
 
             // the clip wrote the root from its own track, so the correction that
             // repaired an earlier snap is put back on top of it
@@ -1767,7 +1786,7 @@ namespace DanceLab.Runtime
             }
 
             var nextTime = ClipTime(routine, next, routineTime + lead);
-            SampleInto(clips[nextIdx], nextTime, proxyB);
+            SampleInto(clips[nextIdx], nextTime, proxyB, next.loop);
 
             var t = 1f - (float)(lead / seamBlend);
             return Mathf.Clamp01(Mathf.SmoothStep(0f, 1f, t));
@@ -1804,9 +1823,9 @@ namespace DanceLab.Runtime
             return Quaternion.Slerp(current, followed, maxStep / angle);
         }
 
-        private void SampleInto(AnimationClip clip, double time, GameObject target)
+        private void SampleInto(AnimationClip clip, double time, GameObject target, bool loop = false)
         {
-            clip.SampleAnimation(target, (float)Math.Max(0.0, time));
+            clip.SampleAnimation(target, ClipSampleTime(clip, (float)time, loop));
         }
 
         /// <summary>
