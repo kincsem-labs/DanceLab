@@ -350,6 +350,10 @@ namespace DanceLab.Runtime
             /// <summary>The clip this member is currently dancing, for change logging.</summary>
             public string activeClip;
 
+            /// <summary>The scheduled segment this member is currently dancing.</summary>
+            public int activeSegmentHead = int.MinValue;
+            public int activeSegmentStart = int.MinValue;
+
             /// <summary>
             /// How far this member's own clips carry her from where she started,
             /// measured from the clips' own root tracks. The practice line uses
@@ -475,6 +479,11 @@ namespace DanceLab.Runtime
                 }
                 slot.member.keepTravelFromStart = false;
                 slot.member.ClearTravelOrigin();
+                // a new routine starts a new walk, so the first scheduled
+                // segment re-anchors it instead of carrying the previous one
+                slot.activeClip = null;
+                slot.activeSegmentHead = int.MinValue;
+                slot.activeSegmentStart = int.MinValue;
             }
 
             if (proxyA != null)
@@ -505,6 +514,13 @@ namespace DanceLab.Runtime
         }
 
         private float accumulator;
+
+        /// <summary>
+        /// The routine time the last pose was applied at. A step that lands
+        /// far from it is a seek or a scrub rather than playback, so the walk
+        /// is re-derived instead of carried across a gap.
+        /// </summary>
+        private double lastAppliedRoutineTime = -1.0;
 
         private void LateUpdate()
         {
@@ -680,22 +696,26 @@ namespace DanceLab.Runtime
         /// opening root value. This is the dancer's walk, so it is read from the
         /// clip and not from a guessed distance. The sweep is limited to the
         /// clip times the segment actually plays, because a clip carries more
-        /// walk than the concert ever reaches.
+        /// walk than the concert ever reaches. The value at the end of the
+        /// sweep is returned as well, because the next segment's walk is
+        /// carried on top of it.
         /// </summary>
-        private static void MeasureClipTravel(AnimationClip clip, out Vector3 min, out Vector3 max, float fromTime, float toTime)
+        private static void MeasureClipTravel(AnimationClip clip, out Vector3 min, out Vector3 max,
+                                              out Vector3 end, float fromTime, float toTime)
         {
             min = Vector3.zero;
             max = Vector3.zero;
+            end = Vector3.zero;
             if (clip == null || clip.length <= 0f)
             {
                 return;
             }
 
             var start = Mathf.Clamp(Mathf.Min(fromTime, toTime), 0f, clip.length);
-            var end = Mathf.Clamp(Mathf.Max(fromTime, toTime), 0f, clip.length);
-            if (end - start < 0.001f)
+            var endTime = Mathf.Clamp(Mathf.Max(fromTime, toTime), 0f, clip.length);
+            if (endTime - start < 0.001f)
             {
-                end = Mathf.Min(start + 0.001f, clip.length);
+                endTime = Mathf.Min(start + 0.001f, clip.length);
             }
 
             // one probe is reused for the whole sweep, because creating a
@@ -711,9 +731,9 @@ namespace DanceLab.Runtime
                 // the walk is smooth, so a quarter second of clip time is enough
                 // to find its extent without sampling every frame
                 var step = 0.25f;
-                for (var t = start; t <= end + 0.001f; t += step)
+                for (var t = start; t <= endTime + 0.001f; t += step)
                 {
-                    var p = SampleRootPosition(clip, Mathf.Min(t, end), probeRoot) - origin;
+                    var p = SampleRootPosition(clip, Mathf.Min(t, endTime), probeRoot) - origin;
                     if (!any)
                     {
                         min = p;
@@ -725,6 +745,8 @@ namespace DanceLab.Runtime
                     min = Vector3.Min(min, p);
                     max = Vector3.Max(max, p);
                 }
+
+                end = SampleRootPosition(clip, endTime, probeRoot) - origin;
             }
             finally
             {
@@ -806,6 +828,7 @@ namespace DanceLab.Runtime
                     RelaxOverlaps();
                 }
 
+                lastAppliedRoutineTime = routineTime;
                 dirty = false;
                 return;
             }
@@ -1096,6 +1119,11 @@ namespace DanceLab.Runtime
             slot.travelMax = Vector3.zero;
 
             var any = false;
+            // the walk carries across a seam, so the envelope is the chained
+            // one: each segment's own motion rides on top of the ground the
+            // previous segments have already covered. the vertical arc stays
+            // per segment, because a jump's baseline is its own head.
+            var carry = Vector3.zero;
             foreach (var seg in slot.segments)
             {
                 var ci = IndexOfClip(seg.clip);
@@ -1110,17 +1138,22 @@ namespace DanceLab.Runtime
                 var speed = seg.speed <= 0f ? 1f : seg.speed;
                 var from = seg.head / hz;
                 var to = from + seg.length / hz * speed;
-                MeasureClipTravel(clips[ci], out var min, out var max, from, to);
+                MeasureClipTravel(clips[ci], out var min, out var max, out var end, from, to);
+                var minCarried = new Vector3(min.x + carry.x, min.y, min.z + carry.z);
+                var maxCarried = new Vector3(max.x + carry.x, max.y, max.z + carry.z);
                 if (!any)
                 {
-                    slot.travelMin = min;
-                    slot.travelMax = max;
+                    slot.travelMin = minCarried;
+                    slot.travelMax = maxCarried;
                     any = true;
-                    continue;
+                }
+                else
+                {
+                    slot.travelMin = Vector3.Min(slot.travelMin, minCarried);
+                    slot.travelMax = Vector3.Max(slot.travelMax, maxCarried);
                 }
 
-                slot.travelMin = Vector3.Min(slot.travelMin, min);
-                slot.travelMax = Vector3.Max(slot.travelMax, max);
+                carry = new Vector3(carry.x + end.x, 0f, carry.z + end.z);
             }
 
             slot.hasTravel = any;
@@ -1425,15 +1458,50 @@ namespace DanceLab.Runtime
                 if (sci >= 0 && clipTable[sci] != null)
                 {
                     var isNewClip = slot.activeClip != activeSeg.clip;
+                    var isNewSegment = isNewClip
+                        || slot.activeSegmentHead != activeSeg.head
+                        || slot.activeSegmentStart != activeSeg.start;
+                    // a seek, a scrub or the routine's own wrap lands mid
+                    // schedule, so the walk must be re-derived from where it
+                    // starts instead of carried across a gap that was never
+                    // played. only a small forward step is continuous playback.
+                    var discontinuous = lastAppliedRoutineTime < 0.0
+                        || routineTime < lastAppliedRoutineTime
+                        || routineTime - lastAppliedRoutineTime > 0.5;
                     if (isNewClip)
                     {
                         slot.activeClip = activeSeg.clip;
                         // a new clip starts a new root track, so the previous clip's
                         // snap repair must not ride onto it
                         slot.member.ResetRootTracking();
-                        // the walk origin belongs to the old clip's root track, so
-                        // the new clip's travel is measured from where it starts
-                        slot.member.ClearTravelOrigin();
+                    }
+                    if (isNewSegment || discontinuous)
+                    {
+                        slot.activeSegmentHead = activeSeg.head;
+                        slot.activeSegmentStart = activeSeg.start;
+                        if (placementMode == PlacementMode.FixedLane)
+                        {
+                            // the walk carries across a seam: the new segment's
+                            // opening root value becomes the reference and the
+                            // walk she has already made stays, so the segment's
+                            // motion is added on top of it instead of throwing
+                            // her back onto her lane mark
+                            var carry = discontinuous
+                                ? Vector3.zero
+                                : slot.member.TravelFromStart;
+                            var hz = routine != null ? routine.timelineHz : 60f;
+                            var headRoot = SampleRootPosition(clipTable[sci], activeSeg.head / hz, null, activeSeg.loop);
+                            slot.member.ReanchorTravel(headRoot, carry);
+                        }
+                        else
+                        {
+                            // outside the line the clip's own root places her,
+                            // so a seam starts a fresh measurement as before
+                            slot.member.ClearTravelOrigin();
+                        }
+                    }
+                    if (isNewClip)
+                    {
                         Debug.Log($"[dancelab] SEGMENT member={slot.member.bodyBundleName} " +
                                   $"t={routineTime:F2} clip={activeSeg.clip} start={activeSeg.start} " +
                                   $"head={activeSeg.head} length={activeSeg.length} speed={activeSeg.speed:F2}");

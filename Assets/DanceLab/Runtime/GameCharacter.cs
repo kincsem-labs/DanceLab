@@ -873,6 +873,32 @@ namespace DanceLab.Runtime
         private bool hasTravelOrigin;
 
         /// <summary>
+        /// Re-anchors the walk when the schedule moves the dancer to another
+        /// clip or to another part of the same clip. The new segment's own
+        /// opening root value becomes the reference and the walk she has
+        /// already made is carried, so the segment's motion is added on top of
+        /// the walk. Clearing the origin at a switch throws her back onto her
+        /// lane mark.
+        /// </summary>
+        public void ReanchorTravel(Vector3 segmentHeadRoot, Vector3 travelSoFar)
+        {
+            if (BindRoot == null)
+            {
+                return;
+            }
+
+            // the walk carries in x and z, so the segment's motion is added on
+            // top of the ground she has already covered. the vertical arc is
+            // measured from the segment's own head instead, because a jump is
+            // per segment and carrying its baseline would sink or lift her.
+            travelOrigin = new Vector3(
+                segmentHeadRoot.x - travelSoFar.x,
+                segmentHeadRoot.y,
+                segmentHeadRoot.z - travelSoFar.z);
+            hasTravelOrigin = true;
+        }
+
+        /// <summary>
         /// Records where the dancer's walk began, so the walk can be measured
         /// from her own starting spot rather than from the concert's stage.
         /// </summary>
