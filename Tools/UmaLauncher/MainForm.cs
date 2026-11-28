@@ -361,7 +361,7 @@ namespace UmaLauncher
                 return;
             }
 
-            var allowed = Db.AllowedCharas(song.MusicId);
+            var allowed = AllowedCharas(song.MusicId);
             var recommended = Db.RecommendedCast(song.MusicId);
             int count = song.LiveMemberNumber;
             // the renderer only draws the first 5 performers, so the picker
@@ -410,6 +410,14 @@ namespace UmaLauncher
             songInfo.Text = $"{LanguageManager.Name(titles.GetValueOrDefault(song.MusicId, "music " + song.MusicId))}  |  {count} {LanguageManager.T("members")}  |  id {song.MusicId}";
         }
 
+        // the game's permission table can be empty for a song it stores no cast
+        // for; the player then picks from every character the install dresses.
+        private List<int> AllowedCharas(int musicId)
+        {
+            var permitted = Db.AllowedCharas(musicId);
+            return permitted.Count > 0 ? permitted : Db.CharaIds();
+        }
+
         private string SlotLabel(SlotPick pick)
         {
             string who = pick.CharaId == 0 ? LanguageManager.T("empty")
@@ -433,7 +441,7 @@ namespace UmaLauncher
         private void OpenCharaPicker(SlotPick pick)
         {
             if (selectedSong is null) return;
-            using CharaPickerForm picker = new(selectedSong.MusicId, charaNames, dressNames, liveDresses, pick.CharaId, Db.AllowedCharas(selectedSong.MusicId), PortraitFor);
+            using CharaPickerForm picker = new(selectedSong.MusicId, charaNames, dressNames, liveDresses, pick.CharaId, AllowedCharas(selectedSong.MusicId), PortraitFor);
             if (picker.ShowDialog(this) != DialogResult.OK) return;
             pick.CharaId = picker.SelectedChara;
             pick.DressId = picker.SelectedDress;

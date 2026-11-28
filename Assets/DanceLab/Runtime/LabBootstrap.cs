@@ -1105,20 +1105,7 @@ namespace DanceLab.Runtime
         /// <summary>Finds the game install folder, honouring the run-time override.</summary>
         private string ResolveDataRoot()
         {
-            var overrideRoot = System.Environment.GetEnvironmentVariable("DANCE_DATA_ROOT");
-            if (!string.IsNullOrEmpty(overrideRoot))
-            {
-                return overrideRoot;
-            }
-
-            var launcherRoot = LauncherBridge.LoadMainPath();
-            if (!string.IsNullOrEmpty(launcherRoot))
-            {
-                return launcherRoot;
-            }
-
-            return System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile) +
-                   "/Umamusume/umamusume_Data/Persistent";
+            return GameStageLocator.Resolve();
         }
 
         /// <summary>
@@ -1365,9 +1352,12 @@ namespace DanceLab.Runtime
             }
             else if (runtimeRoutineReady)
             {
-                // a concert built straight from the install composes each
-                // dancer from her clip's root curve plus the formation track
-                driver.placementMode = RoutineDriver.PlacementMode.ClipRoot;
+                // a concert built straight from the install is a practice
+                // rehearsal, so the dancers hold the room's lane line and keep
+                // their own walk on top of it. the authored placement is not
+                // what a learner copies from, and it lets the dancers leave
+                // the room's floor.
+                driver.placementMode = RoutineDriver.PlacementMode.FixedLane;
             }
 
             // DANCE_CAM selects the framing: static holds a fixed frontal view,

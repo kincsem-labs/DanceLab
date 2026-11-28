@@ -18,17 +18,11 @@ namespace DanceLab.Runtime
         public int characterId;
 
         /// <summary>Where the game data lives on this machine.</summary>
-        public string dataRoot =
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) +
-            "/Umamusume/umamusume_Data/Persistent";
+        public string dataRoot = "";
 
         private void Awake()
         {
-            var overrideRoot = System.Environment.GetEnvironmentVariable("DANCE_DATA_ROOT");
-            if (!string.IsNullOrEmpty(overrideRoot))
-            {
-                dataRoot = overrideRoot;
-            }
+            dataRoot = GameStageLocator.Resolve();
         }
 
         /// <summary>The instantiated game prefab, parented under this object.</summary>

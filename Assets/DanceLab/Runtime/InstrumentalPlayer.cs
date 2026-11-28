@@ -19,9 +19,7 @@ namespace DanceLab.Runtime
     public sealed class InstrumentalPlayer : MonoBehaviour
     {
         /// <summary>Where the game data lives on this machine.</summary>
-        public string dataRoot =
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) +
-            "/Umamusume/umamusume_Data/Persistent";
+        public string dataRoot = "";
 
         /// <summary>The concert whose karaoke bank plays.</summary>
         public int songId = 1004;
@@ -82,11 +80,7 @@ namespace DanceLab.Runtime
 
         private void Awake()
         {
-            var override_root = System.Environment.GetEnvironmentVariable("DANCE_DATA_ROOT");
-            if (!string.IsNullOrEmpty(override_root))
-            {
-                dataRoot = override_root;
-            }
+            dataRoot = GameStageLocator.Resolve();
         }
 
         /// <summary>
