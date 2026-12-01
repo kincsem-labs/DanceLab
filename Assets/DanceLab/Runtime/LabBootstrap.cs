@@ -993,12 +993,22 @@ namespace DanceLab.Runtime
             }
 
             labCamera.fieldOfView = dynamicFieldOfView;
+
+            // the camera looks toward negative z, so the lens sits on the
+            // positive z side of the cast and the performers nearest the lens
+            // are the ones at the largest z.
+            //
+            // the aim point follows the cast's middle across the room but
+            // sits toward its near edge in depth. a cast staged across the
+            // room has performers at very different depths, and aiming at
+            // the middle of that spread put them all at a distance where
+            // none of them read clearly.
             var focusX = (min.x + max.x) * 0.5f;
-            var focusZ = (min.z + max.z) * 0.5f;
+            var focusZ = max.z - (max.z - min.z) * dynamicAimDepthFraction;
             var bodyHeight = driver.CastMedianBodyHeight();
 
             var firstFrame = !dynamicCameraSeeded;
-            if (firstFrame)
+            if (!dynamicPitchLocked)
             {
                 // the pitch is chosen once, so the locked angle stays locked for
                 // the whole concert. it is the angle that puts the camera at
@@ -1028,6 +1038,12 @@ namespace DanceLab.Runtime
                 // foreshortens the depth away. the pitch is solved for the
                 // spread the cast actually has, and it stays fixed for the
                 // whole concert so the horizon does not move.
+                //
+                // the concert opens with one performer on the stage and the
+                // rest walk on, so the angle cannot be solved on the first
+                // frame: the cast has no spread yet and the solver would pick
+                // the steepest angle for a solo shot. the angle is solved once
+                // the cast has assembled, and it is held from then on.
                 var solvedSpreadPitch = SolveSpreadPitch(bodyHeight, tanVertical0, rise);
                 if (solvedSpreadPitch > 0f)
                 {
@@ -1035,6 +1051,49 @@ namespace DanceLab.Runtime
                 }
 
                 dynamicCameraPitch = pitch;
+
+            }
+
+            if (!dynamicPitchLocked)
+            {
+                // the concert opens with a couple of performers and the rest
+                // walk on, so the angle cannot be settled on the first frame:
+                // the cast has no spread yet and the solver would pick the
+                // steepest angle for a solo shot.
+                //
+                // the angle is settled once the cast has spread out, and it
+                // is held from then on, which is what keeps the horizon from
+                // moving. the spread the solver reads is the widest the cast
+                // has reached so far, because the concert's widest formation
+                // is the one the shot has to be able to hold.
+                var spreadPlaces = new List<Vector3>();
+                driver.CollectLivePlaces(spreadPlaces);
+                if (spreadPlaces.Count >= 2)
+                {
+                    var spreadX = 0f;
+                    var spreadZ = 0f;
+                    for (var i = 0; i < spreadPlaces.Count; i++)
+                    {
+                        for (var j = i + 1; j < spreadPlaces.Count; j++)
+                        {
+                            spreadX = Mathf.Max(spreadX, Mathf.Abs(spreadPlaces[i].x - spreadPlaces[j].x));
+                            spreadZ = Mathf.Max(spreadZ, Mathf.Abs(spreadPlaces[i].z - spreadPlaces[j].z));
+                        }
+                    }
+
+                    if (spreadX >= dynamicPitchLockSpread || spreadZ >= dynamicPitchLockSpread)
+                    {
+                        var spreadTanVertical = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
+                        var spreadRise = Mathf.Max(0f, cameraHeight - dynamicAimHeight);
+                        var solved = SolveSpreadPitch(bodyHeight, spreadTanVertical, spreadRise);
+                        if (solved > 0f)
+                        {
+                            dynamicCameraPitch = solved;
+                        }
+
+                        dynamicPitchLocked = true;
+                    }
+                }
             }
 
             // the distance at which one body fills the target fraction of the
@@ -1046,23 +1105,26 @@ namespace DanceLab.Runtime
             // pitch. without that factor the solver sat too close and the
             // performers came out about a third smaller than the target.
             var tanVertical = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
-            var projectedHeight = bodyHeight * Mathf.Cos(dynamicCameraPitch);
-            var bodyDistance = bodyHeight > 0f
-                ? projectedHeight / (dynamicBodyHeightFraction * 2f * tanVertical)
-                : 0f;
 
-            // the depth the nearest dancer must keep from the lens, so she
-            // still reads as a body and does not fill the frame
-            var readableDistance = bodyHeight > 0f
-                ? projectedHeight / (dynamicMaxBodyHeightFraction * 2f * tanVertical)
-                : 0f;
-
+            // the framing target is about one body, so the target distance is
+            // solved against where that body actually stands in the room.
+            //
+            // the body that sets the framing is the one nearest the aim
+            // point, because that is the one the camera is aimed at. a body
+            // that stands further back is seen at a greater depth and reads
+            // smaller, so framing against it pulls the lens too far away.
             var damp = 1f - Mathf.Exp(-3f * Time.deltaTime);
             if (firstFrame)
             {
                 // the first frame starts at the solved framing, not at zero. the
                 // camera's distance is damped from wherever it was, and starting
-                // from zero put the lens inside the cast on frame one
+                // from zero put the lens inside the cast on frame one.
+                //
+                // the focus is seeded before anything is measured against it.
+                // the aim point was still at the room's origin on the first
+                // frame while the cast was already on the stage, so the lens
+                // measured itself from the wrong place and opened the shot far
+                // too wide.
                 dynamicCameraX = focusX;
                 dynamicCameraZ = focusZ;
                 dynamicCameraSeeded = true;
@@ -1073,9 +1135,59 @@ namespace DanceLab.Runtime
                 dynamicCameraZ = Mathf.Lerp(dynamicCameraZ, focusZ, damp);
             }
 
+            var bodyPlaces = new List<Vector3>();
+            driver.CollectLivePlaces(bodyPlaces);
+            var aim = new Vector3(dynamicCameraX, dynamicAimHeight, dynamicCameraZ);
+            var bodyPlace = Vector3.zero;
+            var nearest = float.MaxValue;
+            for (var i = 0; i < bodyPlaces.Count; i++)
+            {
+                var placeOffset = bodyPlaces[i] - aim;
+                var along = placeOffset.y * Mathf.Sin(dynamicCameraPitch) +
+                            placeOffset.z * Mathf.Cos(dynamicCameraPitch);
+                var away = Mathf.Abs(along);
+                if (away < nearest)
+                {
+                    nearest = away;
+                    bodyPlace = bodyPlaces[i];
+                }
+            }
+
+            // a concert may stage its cast across the room rather than in a
+            // line. the performers then stand at very different depths and
+            // no single distance makes them all read the same size. the
+            // target is the performer nearest the aim, and the shot lets the
+            // ones further back read smaller, which is what the reference
+            // videos do when the camera pulls back for a wide formation.
+
+            var bodyDistance = DistanceForBodyFraction(
+                dynamicCameraPitch, bodyHeight, dynamicBodyHeightFraction, bodyPlace, aim);
+
+            // every performer the concert is showing has to stay under the
+            // ceiling, so the lens keeps its distance from whichever one
+            // would fill the picture. the reference videos hold their nearest
+            // performers under half the frame height, and a performer who
+            // fills more than that hides everyone behind her.
+            //
+            // every visible performer is measured here rather than only the
+            // one nearest the aim, because a dancer who steps toward the lens
+            // or raises her arms is the one that grows, and the cast changes
+            // while the concert runs.
+            var readableDistance = 0f;
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member?.Instance == null || !slot.concertVisible)
+                {
+                    continue;
+                }
+
+                readableDistance = Mathf.Max(readableDistance, DistanceForBodyFraction(
+                    dynamicCameraPitch, bodyHeight, dynamicMaxBodyHeightFraction, slot.member.WorldSpot, aim));
+            }
+
             // the fit is solved against the camera's own aim point, which is the
             // damped one, so the framing does not jump when the group moves
-            var fit = FitDynamicDistance(dynamicCameraX, dynamicCameraZ, min, max, bodyHeight);
+            var fit = FitDynamicDistance(dynamicCameraX, dynamicCameraZ, bodyHeight);
 
             // the lens looks along the ray toward negative z, so the near edge
             // of the group is the one with the largest z. the lens has to sit
@@ -1090,18 +1202,32 @@ namespace DanceLab.Runtime
             // reading, and even then it stops there. a wide concert formation
             // is the concert's own staging, and the shot does not turn into a
             // wide shot of tiny figures to hide it.
-            var distance = bodyDistance;
-            var minimumBodyDistance = bodyHeight > 0f
-                ? projectedHeight / (dynamicMinBodyHeightFraction * 2f * tanVertical)
-                : 0f;
-            if (fit > distance)
-            {
-                distance = Mathf.Min(fit, Mathf.Max(distance, minimumBodyDistance));
-            }
+            //
+            // the shot holds the whole cast inside the frame first and frames
+            // to the body size second. a concert's own staging can be wide
+            // enough that both cannot hold at once, and a cropped performer
+            // is worse than a small one. the reference videos pull back for
+            // their wide formations rather than losing anyone off the edge.
+            var distance = Mathf.Max(bodyDistance, fit);
 
             distance = Mathf.Max(distance, readableDistance);
             distance /= Mathf.Max(0.35f, zoomFactor);
             distance = Mathf.Max(2f, distance);
+
+            // the smallest body the shot may show is a limit on how far the
+            // lens may back away, not a reason to back away. the body gets
+            // smaller as the lens retreats, so the distance at which the body
+            // reaches the smallest share is the furthest the lens may go.
+            //
+            // holding the whole cast inside the frame wins over the smallest
+            // body. a wide concert formation cannot hold both at once, and a
+            // performer off the edge is worse than a small one.
+            var smallestBodyDistance = DistanceForBodyFraction(
+                dynamicCameraPitch, bodyHeight, dynamicMinBodyHeightFraction, bodyPlace, aim);
+            if (smallestBodyDistance > 0f && fit <= smallestBodyDistance)
+            {
+                distance = Mathf.Min(distance, smallestBodyDistance);
+            }
 
             // the lens has to stay in front of the nearest dancer. the near
             // edge moves when the concert brings a performer in or takes her
@@ -1115,19 +1241,22 @@ namespace DanceLab.Runtime
             var rawClearance = 0f;
             foreach (var slot in driver.ensemble)
             {
-                var instance = slot.member?.Instance;
-                if (instance == null || !slot.concertVisible)
+                if (slot.member?.Instance == null || !slot.concertVisible)
                 {
                     continue;
                 }
 
-                var renderer = instance.GetComponentInChildren<SkinnedMeshRenderer>();
-                if (renderer == null)
+                slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                if (bodyMax == bodyMin)
                 {
                     continue;
                 }
 
-                var offset = renderer.bounds.center - new Vector3(dynamicCameraX, dynamicAimHeight, dynamicCameraZ);
+                // the clearance is against the near edge of the body, not
+                // its middle. the lens sits on the positive z side, so the
+                // near edge is the body's own furthest z.
+                var near = new Vector3(bodyMax.x, bodyMax.y, bodyMax.z);
+                var offset = near - new Vector3(dynamicCameraX, dynamicAimHeight, dynamicCameraZ);
                 var k = offset.y * Mathf.Sin(dynamicCameraPitch) +
                         offset.z * Mathf.Cos(dynamicCameraPitch);
                 rawClearance = Mathf.Max(rawClearance, k + dynamicCameraClearance);
@@ -1143,10 +1272,19 @@ namespace DanceLab.Runtime
             }
 
             distance = Mathf.Max(distance, dynamicClearanceFloor);
+            var solvedDistance = distance;
 
             if (firstFrame)
             {
                 dynamicCameraDistance = distance;
+            }
+            else if (distance > dynamicCameraDistance)
+            {
+                // backing away has to keep up with the cast, because the
+                // performer who would fill the picture is the one that made
+                // the shot too close. easing into the move let her overshoot
+                // the ceiling for a moment before the lens caught up.
+                dynamicCameraDistance = Mathf.Lerp(dynamicCameraDistance, distance, damp * 4f);
             }
             else
             {
@@ -1181,14 +1319,31 @@ namespace DanceLab.Runtime
                         continue;
                     }
 
-                    var top = labCamera.WorldToViewportPoint(smr.bounds.center + Vector3.up * smr.bounds.extents.y);
-                    var bottom = labCamera.WorldToViewportPoint(smr.bounds.center - Vector3.up * smr.bounds.extents.y);
+                    // the camera frames the performers the concert is showing,
+                    // so the reading follows the same set.
+                    if (!slot.concertVisible)
+                    {
+                        continue;
+                    }
+
+                    slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                    if (bodyMax == bodyMin)
+                    {
+                        continue;
+                    }
+
+                    var mid = (bodyMin + bodyMax) * 0.5f;
+                    var top = labCamera.WorldToViewportPoint(new Vector3(mid.x, bodyMax.y, mid.z));
+                    var bottom = labCamera.WorldToViewportPoint(new Vector3(mid.x, bodyMin.y, mid.z));
+
                     var fraction = Mathf.Abs(top.y - bottom.y);
                     fractions.Add(fraction);
                     bodyFraction = Mathf.Max(bodyFraction, fraction);
                 }
 
                 var perDancer = new List<string>();
+                var offFrame = 0;
+                var framed = 0;
                 foreach (var slot in driver.ensemble)
                 {
                     var smr = slot.member?.Instance?.GetComponentInChildren<SkinnedMeshRenderer>();
@@ -1197,14 +1352,52 @@ namespace DanceLab.Runtime
                         continue;
                     }
 
-                    var centre = labCamera.WorldToViewportPoint(smr.bounds.center);
-                    var top = labCamera.WorldToViewportPoint(smr.bounds.center + Vector3.up * smr.bounds.extents.y);
-                    var bottom = labCamera.WorldToViewportPoint(smr.bounds.center - Vector3.up * smr.bounds.extents.y);
+                    // the camera frames the performers the concert is showing,
+                    // so the containment check follows the same set.
+                    if (!slot.concertVisible)
+                    {
+                        continue;
+                    }
+
+                    framed++;
+                    slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                    if (bodyMax == bodyMin)
+                    {
+                        continue;
+                    }
+
+                    var bodyMid = (bodyMin + bodyMax) * 0.5f;
+                    var centre = labCamera.WorldToViewportPoint(bodyMid);
+                    var top = labCamera.WorldToViewportPoint(new Vector3(bodyMid.x, bodyMax.y, bodyMid.z));
+                    var bottom = labCamera.WorldToViewportPoint(new Vector3(bodyMid.x, bodyMin.y, bodyMid.z));
+                    var sideA = labCamera.WorldToViewportPoint(new Vector3(bodyMin.x, bodyMid.y, bodyMid.z));
+                    var sideB = labCamera.WorldToViewportPoint(new Vector3(bodyMax.x, bodyMid.y, bodyMid.z));
+
+                    // the camera looks toward negative z, so its right is the
+                    // world's negative x. the two ends of the body are ordered
+                    // on screen rather than by their world coordinate.
+                    var leftX = Mathf.Min(sideA.x, sideB.x);
+                    var rightX = Mathf.Max(sideA.x, sideB.x);
+                    var topY = Mathf.Max(top.y, bottom.y);
+                    var bottomY = Mathf.Min(top.y, bottom.y);
+
+                    // a performer is out of frame when any corner of her body
+                    // falls outside the picture.
+                    var inside = centre.z > 0f &&
+                                 topY <= 1f && bottomY >= 0f &&
+                                 leftX >= -1f && rightX <= 1f;
+                    if (!inside)
+                    {
+                        offFrame++;
+                    }
+
                     perDancer.Add(
-                        $"z={centre.z:F2} vp=({centre.x:F2},{centre.y:F2}) h={Mathf.Abs(top.y - bottom.y):F3}");
+                        $"z={centre.z:F2} vp=({centre.x:F2},{centre.y:F2}) h={Mathf.Abs(top.y - bottom.y):F3} " +
+                        $"x=({leftX:F2},{rightX:F2}) {(inside ? "in" : "OUT")}");
                 }
 
                 Debug.Log("[dancelab] DANCER " + string.Join(" ", perDancer));
+                Debug.Log($"[dancelab] CONTAIN framed={framed} offFrame={offFrame}");
 
                 fractions.Sort();
                 var medianFraction = fractions.Count > 0 ? fractions[fractions.Count / 2] : 0f;
@@ -1223,7 +1416,11 @@ namespace DanceLab.Runtime
                           $"height={driver.CastBodyHeight():F3} fit={fit:F3} bodyD={bodyDistance:F3} " +
                           $"readD={readableDistance:F3} clear={dynamicClearanceFloor:F3} " +
                           $"spread={(max.x - min.x):F3}x{(max.z - min.z):F3} " +
-                          $"n={fractions.Count} inband={inBand}");
+                          $"pred={ProjectedBodyFraction(dynamicCameraDistance, dynamicCameraPitch, bodyHeight, bodyPlace, aim):F3} " +
+                          $"atBodyD={ProjectedBodyFraction(bodyDistance, dynamicCameraPitch, bodyHeight, bodyPlace, aim):F3} " +
+                          $"bh={bodyHeight:F3} solved={solvedDistance:F3} damp={damp:F4} place=({bodyPlace.x:F2},{bodyPlace.z:F2}) aim=({aim.x:F2},{aim.z:F2}) " +
+                          $"n={fractions.Count} inband={inBand} " +
+                          $"tgtMeas={TargetMeasuredFraction(bodyPlace):F3} tgtY={bodyPlace.y:F3}");
             }
         }
 
@@ -1238,11 +1435,27 @@ namespace DanceLab.Runtime
         /// be, so it is fitted sideways and the body height sets the distance.
         /// </summary>
         /// <summary>
-        /// Works out the pitch at which the live cast fits the frame at the
-        /// framing size. a cast that stands deep into the stage needs a
-        /// shallower angle, because a steep angle shortens the depth the
-        /// frame covers and the shot would have to pull back far enough for
-        /// the bodies to shrink.
+        /// How many performers the concert is showing right now.
+        /// </summary>
+        private int VisibleCastCount()
+        {
+            var count = 0;
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member?.Instance != null && slot.concertVisible)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
+        /// <summary>
+        /// Works out the pitch at which the live cast reads best in the frame.
+        /// a cast that stands deep into the stage needs a shallower angle,
+        /// because a steep angle shortens the depth the frame covers and the
+        /// shot has to pull back far enough for the bodies to shrink.
         ///
         /// the pitch is chosen once, so the horizon stays where it is for the
         /// whole concert.
@@ -1263,31 +1476,111 @@ namespace DanceLab.Runtime
 
             // the pitch and the distance pull against each other: a steeper
             // angle foreshortens the depth away but pushes the lens back, and
-            // a shallower one shows more depth but flattens the shot. each
-            // candidate angle is measured the same way the shot is, and the
-            // one that leaves every performer the largest on screen wins.
+            // a shallower one shows more depth but flattens the shot.
+            //
+            // the angle that wins is the one that leaves the cast reading
+            // largest as a group. the smallest performer alone is the wrong
+            // measure, because a shallow angle always makes the smallest one
+            // bigger by shortening the depth the frame has to cover, which
+            // pushed the answer to the shallow end of the range every time.
+            //
+            // the nearest performer is capped instead, because a performer who
+            // fills more than half the picture hides everyone behind her.
             var aspect = labCamera.aspect > 0.1f ? labCamera.aspect : 16f / 9f;
             var tanHorizontal = tanVertical * aspect;
             var bestPitch = 0f;
-            var bestSmallest = 0f;
+            var bestReading = 0f;
 
-            for (var step = 0; step <= 12; step++)
+            for (var step = 0; step <= 24; step++)
             {
-                var candidate = Mathf.Deg2Rad * Mathf.Lerp(dynamicMinCameraPitch, dynamicMaxCameraPitch, step / 12f);
-                var smallest = SmallestBodyFractionAtPitch(places, candidate, bodyHeight, tanVertical, tanHorizontal);
-                if (smallest <= 0f)
+                var candidate = Mathf.Deg2Rad * Mathf.Lerp(dynamicMinCameraPitch, dynamicMaxCameraPitch, step / 24f);
+                var reading = CastReadingAtPitch(places, candidate, bodyHeight, tanVertical, tanHorizontal);
+                if (reading > bestReading)
                 {
-                    continue;
-                }
-
-                if (smallest > bestSmallest)
-                {
-                    bestSmallest = smallest;
+                    bestReading = reading;
                     bestPitch = candidate;
                 }
             }
 
             return bestPitch;
+        }
+
+        /// <summary>
+        /// How large the cast reads at a candidate pitch, with the lens placed
+        /// at the closest distance that still holds the whole cast inside the
+        /// frame. the score is the middle performer's share of the frame
+        /// height.
+        /// </summary>
+        private float CastReadingAtPitch(
+            List<Vector3> places,
+            float pitch,
+            float bodyHeight,
+            float tanVertical,
+            float tanHorizontal)
+        {
+            var mins = new List<Vector3>();
+            var maxs = new List<Vector3>();
+            var centres = new List<Vector3>();
+            CollectLiveBounds(mins, maxs, centres);
+            if (centres.Count == 0)
+            {
+                return 0f;
+            }
+
+            var focusX = 0f;
+            var focusZ = 0f;
+            for (var i = 0; i < centres.Count; i++)
+            {
+                focusX += centres[i].x;
+                focusZ += centres[i].z;
+            }
+
+            focusX /= centres.Count;
+            focusZ /= centres.Count;
+            var focus = new Vector3(focusX, dynamicAimHeight, focusZ);
+
+            // the closest distance that holds every performer in the frame
+            var fit = 0f;
+            for (var i = 0; i < centres.Count; i++)
+            {
+                for (var corner = 0; corner < 8; corner++)
+                {
+                    var cornerPoint = new Vector3(
+                        (corner & 1) == 0 ? mins[i].x : maxs[i].x,
+                        (corner & 2) == 0 ? mins[i].y : maxs[i].y,
+                        (corner & 4) == 0 ? mins[i].z : maxs[i].z);
+                    var offset = cornerPoint - focus;
+                    var k = offset.y * Mathf.Sin(pitch) + offset.z * Mathf.Cos(pitch);
+                    var side = Mathf.Abs(offset.x);
+                    var up = Mathf.Abs(offset.y * -Mathf.Cos(pitch) + offset.z * Mathf.Sin(pitch));
+                    fit = Mathf.Max(fit, k + side / tanHorizontal);
+                    fit = Mathf.Max(fit, k + up / tanVertical);
+                }
+            }
+
+            if (fit <= 0.1f)
+            {
+                return 0f;
+            }
+
+            // every performer's share of the frame height at that distance
+            var fractions = new List<float>();
+            var lens = focus + new Vector3(0f, Mathf.Sin(pitch), Mathf.Cos(pitch)) * fit;
+            for (var i = 0; i < centres.Count; i++)
+            {
+                var mid = (mins[i] + maxs[i]) * 0.5f;
+                var top = ProjectedUp(lens, new Vector3(mid.x, maxs[i].y, mid.z), pitch, tanVertical);
+                var bottom = ProjectedUp(lens, new Vector3(mid.x, mins[i].y, mid.z), pitch, tanVertical);
+                fractions.Add(Mathf.Abs(top - bottom) * 0.5f);
+            }
+
+            fractions.Sort();
+
+            // the score is the middle performer's share of the frame height.
+            // a performer who fills more than the ceiling is held back by the
+            // shot itself, which moves the lens out until she fits, so the
+            // angle is not rejected here.
+            return fractions[fractions.Count / 2];
         }
 
         /// <summary>
@@ -1302,16 +1595,34 @@ namespace DanceLab.Runtime
             float tanVertical,
             float tanHorizontal)
         {
-            var focusX = 0f;
-            var focusZ = 0f;
-            for (var i = 0; i < places.Count; i++)
+            // the angle is chosen against the same containment rule the fit
+            // solver uses, so the two agree on which performers are in the
+            // shot. the body extent is read from the live performers, so an
+            // angle that looks right for the places can still crop a wide
+            // performer's shoulders.
+            var mins = new List<Vector3>();
+            var maxs = new List<Vector3>();
+            var centres = new List<Vector3>();
+            CollectLiveBounds(mins, maxs, centres);
+            if (centres.Count == 0)
             {
-                focusX += places[i].x;
-                focusZ += places[i].z;
+                return 0f;
             }
 
-            focusX /= places.Count;
-            focusZ /= places.Count;
+            // the aim point is the middle of the bodies themselves, which is
+            // the same point the fit solver measures from. taking it from
+            // the places instead put the two solvers on different axes and
+            // the angle was chosen for a framing the shot never used.
+            var focusX = 0f;
+            var focusZ = 0f;
+            for (var i = 0; i < centres.Count; i++)
+            {
+                focusX += centres[i].x;
+                focusZ += centres[i].z;
+            }
+
+            focusX /= centres.Count;
+            focusZ /= centres.Count;
 
             // the scan runs over the whole range and keeps the closest distance
             // at which every performer is inside the frame. the constraint is
@@ -1324,9 +1635,9 @@ namespace DanceLab.Runtime
                 var distance = step * 0.25f;
                 var holds = true;
                 var fraction = float.MaxValue;
-                for (var i = 0; i < places.Count; i++)
+                for (var i = 0; i < centres.Count; i++)
                 {
-                    var offset = places[i] - new Vector3(focusX, dynamicAimHeight, focusZ);
+                    var offset = centres[i] - new Vector3(focusX, dynamicAimHeight, focusZ);
                     var k = offset.y * Mathf.Sin(pitch) + offset.z * Mathf.Cos(pitch);
                     var depth = distance - k;
                     if (depth <= 0.1f)
@@ -1335,8 +1646,20 @@ namespace DanceLab.Runtime
                         break;
                     }
 
-                    var side = Mathf.Abs(offset.x);
-                    var up = Mathf.Abs(offset.y * -Mathf.Cos(pitch) + offset.z * Mathf.Sin(pitch));
+                    var side = 0f;
+                    var up = 0f;
+                    for (var corner = 0; corner < 8; corner++)
+                    {
+                        var cornerPoint = new Vector3(
+                            (corner & 1) == 0 ? mins[i].x : maxs[i].x,
+                            (corner & 2) == 0 ? mins[i].y : maxs[i].y,
+                            (corner & 4) == 0 ? mins[i].z : maxs[i].z);
+                        var cornerOffset = cornerPoint - new Vector3(focusX, dynamicAimHeight, focusZ);
+                        side = Mathf.Max(side, Mathf.Abs(cornerOffset.x));
+                        up = Mathf.Max(up, Mathf.Abs(cornerOffset.y * -Mathf.Cos(pitch) +
+                                                    cornerOffset.z * Mathf.Sin(pitch)));
+                    }
+
                     if (side > depth * tanHorizontal || up > depth * tanVertical)
                     {
                         holds = false;
@@ -1360,17 +1683,193 @@ namespace DanceLab.Runtime
             return smallest;
         }
 
-        private float FitDynamicDistance(float focusX, float focusZ, Vector3 min, Vector3 max, float bodyHeight)
+        /// <summary>
+        /// The share of the frame height a standing body fills when the lens
+        /// sits a given distance back from the aim point.
+        ///
+        /// the body is projected from its two ends rather than scaled by the
+        /// cosine of the pitch. the ends sit at different depths, so the
+        /// cosine alone puts the body a third too small in the picture and
+        /// the camera pulled back further than the framing asked for.
+        ///
+        /// the body stands at its own place in the room, so the geometry is
+        /// solved in world space and the lens distance is the only thing that
+        /// moves.
+        ///
+        /// the share is of the whole frame height, so a body filling a third
+        /// of the picture comes out at a third.
+        /// </summary>
+        private float ProjectedBodyFraction(
+            float lensDistance,
+            float pitch,
+            float bodyHeight,
+            Vector3 bodyPlace,
+            Vector3 aim)
         {
-            var top = bodyHeight > 0f ? bodyHeight : 1.8f;
-            var ray = new Vector3(0f, Mathf.Sin(dynamicCameraPitch), Mathf.Cos(dynamicCameraPitch));
-            var focus = new Vector3(focusX, dynamicAimHeight, focusZ);
-            var forward = -ray;
-            var right = Vector3.Cross(Vector3.up, forward).normalized;
+            if (bodyHeight <= 0f)
+            {
+                return 0f;
+            }
+
+            var tanVertical = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
+            var lens = aim + new Vector3(0f, Mathf.Sin(pitch), Mathf.Cos(pitch)) * lensDistance;
+
+            // the body is measured from the live bones rather than from a
+            // standing height at the root, because the dancer is bent and
+            // turned by the dance and the root sits well below the middle of
+            // the body. measuring from the root put the model's feet below
+            // the real feet and the model's head below the real head, so the
+            // solver aimed the lens for a body that was never in the shot.
+            var bodyMin = Vector3.zero;
+            var bodyMax = Vector3.zero;
+            if (!TryMeasureBodyAt(bodyPlace, out bodyMin, out bodyMax))
+            {
+                return 0f;
+            }
+
+            var mid = (bodyMin + bodyMax) * 0.5f;
+            var top = ProjectedUp(lens, new Vector3(mid.x, bodyMax.y, mid.z), pitch, tanVertical);
+            var bottom = ProjectedUp(lens, new Vector3(mid.x, bodyMin.y, mid.z), pitch, tanVertical);
+            return Mathf.Abs(top - bottom) * 0.5f;
+        }
+
+        /// <summary>
+        /// Finds the live body that stands at the given place and measures its
+        /// bones.
+        /// </summary>
+        private bool TryMeasureBodyAt(Vector3 place, out Vector3 min, out Vector3 max)
+        {
+            min = Vector3.zero;
+            max = Vector3.zero;
+            var found = false;
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member?.Instance == null || !slot.concertVisible)
+                {
+                    continue;
+                }
+
+                if ((slot.member.WorldSpot - place).sqrMagnitude > 0.04f)
+                {
+                    continue;
+                }
+
+                slot.member.MeasureLiveBody(out min, out max);
+                return max != min;
+            }
+
+            return found;
+        }
+
+        /// <summary>
+        /// The share of the frame height the target body actually occupies,
+        /// measured the same way the framing reading is measured.
+        /// </summary>
+        private float TargetMeasuredFraction(Vector3 bodyPlace)
+        {
+            var best = 0f;
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member?.Instance == null || !slot.concertVisible)
+                {
+                    continue;
+                }
+
+                var place = slot.member.WorldSpot;
+                if ((place - bodyPlace).sqrMagnitude > 0.04f)
+                {
+                    continue;
+                }
+
+                slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                if (bodyMax == bodyMin)
+                {
+                    continue;
+                }
+
+                var mid = (bodyMin + bodyMax) * 0.5f;
+                var top = labCamera.WorldToViewportPoint(new Vector3(mid.x, bodyMax.y, mid.z));
+                var bottom = labCamera.WorldToViewportPoint(new Vector3(mid.x, bodyMin.y, mid.z));
+                best = Mathf.Max(best, Mathf.Abs(top.y - bottom.y));
+            }
+
+            return best;
+        }
+
+        private static float ProjectedUp(Vector3 lens, Vector3 point, float pitch, float tanVertical)
+        {
+            var offset = point - lens;
+            var forward = -new Vector3(0f, Mathf.Sin(pitch), Mathf.Cos(pitch));
+            var up = new Vector3(0f, Mathf.Cos(pitch), -Mathf.Sin(pitch));
+            var depth = Vector3.Dot(offset, forward);
+            if (depth <= 0.1f)
+            {
+                return 0f;
+            }
+
+            return Vector3.Dot(offset, up) / (depth * tanVertical);
+        }
+
+        /// <summary>
+        /// The distance at which a standing body fills the target share of
+        /// the frame at the current pitch. the share shrinks as the lens
+        /// backs away, so the distance is found by walking out from the aim
+        /// point until the body reaches the target.
+        ///
+        /// the body is measured at the depth it actually sits at, which is
+        /// the lens distance less how far the dancer stands along the lens
+        /// from the aim point. a body that stands further from the lens than
+        /// the aim point is further away and reads smaller.
+        /// </summary>
+        private float DistanceForBodyFraction(
+            float pitch,
+            float bodyHeight,
+            float target,
+            Vector3 bodyPlace,
+            Vector3 aim)
+        {
+            if (bodyHeight <= 0f || target <= 0.001f)
+            {
+                return 0f;
+            }
+
+            // the body fills less of the frame as the lens backs away, and
+            // more of it as the lens comes in, so the distance is bracketed
+            // by a walk out from close to the aim point.
+            var low = 0.5f;
+            var high = 200f;
+            for (var step = 0; step < 40; step++)
+            {
+                var mid = (low + high) * 0.5f;
+                if (ProjectedBodyFraction(mid, pitch, bodyHeight, bodyPlace, aim) > target)
+                {
+                    low = mid;
+                }
+                else
+                {
+                    high = mid;
+                }
+            }
+
+            return (low + high) * 0.5f;
+        }
+
+        private float FitDynamicDistance(float focusX, float focusZ, float bodyHeight)
+        {
+            var mins = new List<Vector3>();
+            var maxs = new List<Vector3>();
+            var centres = new List<Vector3>();
+            CollectLiveBounds(mins, maxs, centres);
+            if (centres.Count == 0)
+            {
+                return 0f;
+            }
 
             var tanVertical = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
             var aspect = labCamera.aspect > 0.1f ? labCamera.aspect : 16f / 9f;
             var tanHorizontal = tanVertical * aspect;
+            var widthFill = Mathf.Clamp(dynamicCastWidthFraction, 0.3f, 1f);
+            var heightFill = Mathf.Clamp(dynamicCastHeightFraction, 0.3f, 1f);
 
             // the distance at which the whole cast is inside the frame is
             // solved from the projection itself rather than from the group's
@@ -1383,48 +1882,126 @@ namespace DanceLab.Runtime
             // from the aim point along the ray. his sideways offset has to fit
             // inside the frame's half width at that depth, which gives the
             // distance he needs.
-            var horizontalReach = (2f * dynamicCastWidthFraction - 1f) * tanHorizontal;
-            var verticalReach = (2f * dynamicCastHeightFraction - 1f) * tanVertical;
+            //
+            // the offsets carry the body's own half width and half height, so
+            // the constraint holds a whole performer inside the frame rather
+            // than only her centre point.
+            var focus = new Vector3(focusX, dynamicAimHeight, focusZ);
             var required = 0f;
 
-            foreach (var slot in driver.ensemble)
+            for (var i = 0; i < centres.Count; i++)
             {
-                var instance = slot.member?.Instance;
-                if (instance == null || !slot.concertVisible)
+                // the body's own corners are projected onto the camera's
+                // axes, so the solver holds what the dancer actually occupies
+                // inside the frame.
+                //
+                // each corner is solved on its own. a corner that sits both
+                // deep and far to the side needs the distance that covers
+                // both at once, and taking the deepest corner for the depth
+                // and the widest for the side and adding them together asked
+                // for more room than the picture has.
+                for (var corner = 0; corner < 8; corner++)
                 {
-                    continue;
-                }
+                    var cornerPoint = new Vector3(
+                        (corner & 1) == 0 ? mins[i].x : maxs[i].x,
+                        (corner & 2) == 0 ? mins[i].y : maxs[i].y,
+                        (corner & 4) == 0 ? mins[i].z : maxs[i].z);
+                    var offset = cornerPoint - focus;
+                    var cornerK = offset.y * Mathf.Sin(dynamicCameraPitch) +
+                                  offset.z * Mathf.Cos(dynamicCameraPitch);
+                    var cornerSide = Mathf.Abs(offset.x);
+                    var cornerUp = Mathf.Abs(offset.y * -Mathf.Cos(dynamicCameraPitch) +
+                                             offset.z * Mathf.Sin(dynamicCameraPitch));
 
-                var renderer = instance.GetComponentInChildren<SkinnedMeshRenderer>();
-                if (renderer == null)
-                {
-                    continue;
-                }
-
-                var centre = renderer.bounds.center;
-                var offset = centre - new Vector3(focusX, dynamicAimHeight, focusZ);
-                var k = offset.y * Mathf.Sin(dynamicCameraPitch) +
-                        offset.z * Mathf.Cos(dynamicCameraPitch);
-                var side = Mathf.Abs(offset.x);
-                var up = Mathf.Abs(offset.y * -Mathf.Cos(dynamicCameraPitch) +
-                                   offset.z * Mathf.Sin(dynamicCameraPitch));
-
-                if (horizontalReach > 0.001f)
-                {
-                    required = Mathf.Max(required, side / horizontalReach + k);
-                }
-
-                if (verticalReach > 0.001f)
-                {
-                    var need = up / verticalReach + k;
-                    if (need > required)
+                    if (tanHorizontal > 0.001f)
                     {
-                        required = need;
+                        required = Mathf.Max(required, cornerK + cornerSide / (tanHorizontal * widthFill));
+                    }
+
+                    if (tanVertical > 0.001f)
+                    {
+                        required = Mathf.Max(required, cornerK + cornerUp / (tanVertical * heightFill));
                     }
                 }
             }
 
             return required;
+        }
+
+        /// <summary>
+        /// The bodies of the performers the concert is showing. the framing
+        /// holds whole bodies inside the frame, so it needs where each body
+        /// actually reaches and not just the place she stands on.
+        ///
+        /// the width comes from the body itself rather than from the mesh
+        /// bounds. the skinned mesh's box is the whole animation envelope, so
+        /// it is as wide as an outstretched arm and it grows as the dance
+        /// reaches out. framing against it pushed the lens far back and the
+        /// performers came out tiny.
+        ///
+        /// the top and the bottom are the body's own reaches, so the solver
+        /// measures the head and the feet rather than the middle of the mesh
+        /// box. the middle of the box sits at the waist, and adding a half
+        /// stature to it counted the body twice over.
+        /// </summary>
+        private void CollectLiveBounds(
+            List<Vector3> mins,
+            List<Vector3> maxs,
+            List<Vector3> centres)
+        {
+            mins.Clear();
+            maxs.Clear();
+            centres.Clear();
+
+            var shown = 0;
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member?.Instance == null)
+                {
+                    continue;
+                }
+
+                if (!slot.concertVisible)
+                {
+                    continue;
+                }
+
+                slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                if (bodyMax == bodyMin)
+                {
+                    continue;
+                }
+
+                mins.Add(bodyMin);
+                maxs.Add(bodyMax);
+                centres.Add((bodyMin + bodyMax) * 0.5f);
+                shown++;
+            }
+
+            // when the concert shows nobody the whole cast is framed, so the
+            // room is never empty.
+            if (shown > 0)
+            {
+                return;
+            }
+
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member?.Instance == null)
+                {
+                    continue;
+                }
+
+                slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                if (bodyMax == bodyMin)
+                {
+                    continue;
+                }
+
+                mins.Add(bodyMin);
+                maxs.Add(bodyMax);
+                centres.Add((bodyMin + bodyMax) * 0.5f);
+            }
         }
 
         private float dynamicCameraX;
@@ -1436,6 +2013,10 @@ namespace DanceLab.Runtime
         private float dynamicCameraZ;
         private float dynamicCameraDistance;
         private float dynamicCameraPitch;
+
+        // the locked angle is settled once the cast has assembled, and it
+        // holds for the rest of the concert
+        private bool dynamicPitchLocked;
         private bool dynamicCameraSeeded;
 
         /// <summary>The lens the dynamic camera frames the cast with.</summary>
@@ -1446,7 +2027,7 @@ namespace DanceLab.Runtime
         /// view. the camera solves its distance from the cast's live places, so
         /// this is a bound on the shot rather than the target.
         /// </summary>
-        private static float dynamicCastHeightFraction = EnvFloat("DANCE_CAM_HEIGHT_FRACTION", 0.92f);
+        private static float dynamicCastHeightFraction = EnvFloat("DANCE_CAM_HEIGHT_FRACTION", 0.9f);
 
         /// <summary>
         /// The fraction of the frame height one body fills in the dynamic view.
@@ -1462,7 +2043,21 @@ namespace DanceLab.Runtime
         /// body still fills a third of its height, so the spread is allowed
         /// past the frame edge rather than pulling the lens back.
         /// </summary>
-        private static float dynamicCastWidthFraction = EnvFloat("DANCE_CAM_WIDTH_FRACTION", 1.1f);
+        private static float dynamicCastWidthFraction = EnvFloat("DANCE_CAM_WIDTH_FRACTION", 0.94f);
+
+        /// <summary>
+        /// How wide a performer's body is, as a share of her standing height.
+        /// a body is about a fifth as wide as it is tall, and the mesh's own
+        /// box is much wider because it carries the whole animation.
+        /// </summary>
+        private static float dynamicBodyWidthShare = EnvFloat("DANCE_CAM_BODY_WIDTH_SHARE", 0.2f);
+
+        /// <summary>
+        /// How far into the cast's depth the camera aims. zero aims at the
+        /// far edge, one aims at the near edge, and a half aims at the
+        /// middle of the group.
+        /// </summary>
+        private static float dynamicAimDepthFraction = EnvFloat("DANCE_CAM_AIM_DEPTH", 0.5f);
 
         /// <summary>
         /// How far in front of the nearest dancer the lens stays, in metres.
@@ -1473,7 +2068,7 @@ namespace DanceLab.Runtime
         /// The shallowest angle the locked camera may take. below this the shot
         /// reads as the floor rather than as the performers.
         /// </summary>
-        private static float dynamicMinCameraPitch = EnvFloat("DANCE_CAM_MIN_PITCH", 26f);
+        private static float dynamicMinCameraPitch = EnvFloat("DANCE_CAM_MIN_PITCH", 8f);
 
         /// <summary>
         /// The steepest angle the locked camera may take. above this the shot
@@ -1497,6 +2092,9 @@ namespace DanceLab.Runtime
         /// band and the group is never framed from the inside.
         /// </summary>
         private static float dynamicMaxBodyHeightFraction = EnvFloat("DANCE_CAM_MAX_BODY_FRACTION", 0.45f);
+
+        // how far the cast has to spread before the locked angle is settled
+        private static float dynamicPitchLockSpread = EnvFloat("DANCE_CAM_PITCH_LOCK_SPREAD", 2.5f);
 
         /// <summary>The height the locked camera ray points at.</summary>
         private static float dynamicAimHeight = EnvFloat("DANCE_CAM_AIM_HEIGHT", 0.9f);
@@ -1522,6 +2120,22 @@ namespace DanceLab.Runtime
 
             if (float.TryParse(raw, System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out var value))
+            {
+                return value;
+            }
+
+            return fallback;
+        }
+
+        private static int EnvInt(string name, int fallback)
+        {
+            var raw = System.Environment.GetEnvironmentVariable(name);
+            if (string.IsNullOrEmpty(raw))
+            {
+                return fallback;
+            }
+
+            if (int.TryParse(raw, out var value))
             {
                 return value;
             }

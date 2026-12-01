@@ -1430,8 +1430,77 @@ namespace DanceLab.Runtime
         /// </summary>
         public float stature { get; private set; }
 
+        /// <summary>
+        /// The live body of the dancer, measured from her own bones. the
+        /// skinned mesh's box is the whole animation envelope, so it is as
+        /// wide as an outstretched arm and it reaches far past the dancer.
+        /// the bones are the body itself, so the camera frames what the
+        /// dancer actually occupies.
+        /// </summary>
+        public void MeasureLiveBody(out Vector3 min, out Vector3 max)
+        {
+            min = Vector3.zero;
+            max = Vector3.zero;
+            var found = false;
+
+            foreach (var bone in bodyBones)
+            {
+                if (bone == null)
+                {
+                    continue;
+                }
+
+                var p = bone.position;
+                if (!found)
+                {
+                    min = p;
+                    max = p;
+                    found = true;
+                }
+                else
+                {
+                    min = Vector3.Min(min, p);
+                    max = Vector3.Max(max, p);
+                }
+            }
+
+            if (!found)
+            {
+                min = Vector3.zero;
+                max = Vector3.zero;
+            }
+        }
+
+        /// <summary>
+        /// The bones that bound the dancer's body: the head, the shoulders,
+        /// the hands and the feet. the hips are inside the body already.
+        /// </summary>
+        private Transform[] bodyBones;
+
+        private void CacheBodyBones()
+        {
+            bodyBones = new[]
+            {
+                FindBoneTransform("Head"),
+                FindBoneTransform("Neck"),
+                FindBoneTransform("Shoulder_L"),
+                FindBoneTransform("Shoulder_R"),
+                FindBoneTransform("Elbow_L"),
+                FindBoneTransform("Elbow_R"),
+                FindBoneTransform("Wrist_L"),
+                FindBoneTransform("Wrist_R"),
+                FindBoneTransform("Hip"),
+                FindBoneTransform("Knee_L"),
+                FindBoneTransform("Knee_R"),
+                FindBoneTransform("Ankle_L"),
+                FindBoneTransform("Ankle_R"),
+            };
+        }
+
         private void CacheStature()
         {
+            CacheBodyBones();
+
             // the mesh's local box is the whole animation envelope, which is
             // much bigger than the body. the skeleton's own rest pose is the
             // stable measure: the head's rest position above the hip, plus the

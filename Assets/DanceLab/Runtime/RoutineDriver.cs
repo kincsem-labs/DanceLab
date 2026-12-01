@@ -1846,7 +1846,13 @@ namespace DanceLab.Runtime
             // under the instance, so the host carries the stage spot and the
             // clip's root travel rides on top: world = formation(t) + root(t),
             // which is the composition rule measured against the camera track's
-            // charaPos ground truth
+            // charaPos ground truth.
+            //
+            // the clip's root is written absolutely, so the formation offset
+            // has to be put back on top of it. without that the concert's own
+            // staging was thrown away and the cast stood wherever the clip's
+            // root happened to point, which spread the cast far wider than the
+            // concert ever staged it.
             var stagePosition = formPos;
             slot.member.transform.position = stagePosition;
             slot.member.MoveSlot(stagePosition);
