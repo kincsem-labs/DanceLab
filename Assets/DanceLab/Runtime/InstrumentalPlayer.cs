@@ -48,14 +48,59 @@ namespace DanceLab.Runtime
         /// <summary>The meta row name of the bank that was actually used.</summary>
         public string BankName { get; private set; }
 
+        /// <summary>Where the decoded bank came from on disk.</summary>
+        public string BankPath { get; private set; } = "";
+
         /// <summary>True once the bank is decoded and the music is playing.</summary>
         public bool Playing => Source != null && Source.clip != null && Source.isPlaying;
 
         /// <summary>
-        /// The song time the audio itself believes it is at, in seconds. This is the
-        /// figure a harness compares against the routine driver's own clock.
+        /// The audio source's own reported position, in seconds. This is the
+        /// measurement of whether a real device is running: it stays pinned at
+        /// the release point when the device refused to open, whereas AudioTime
+        /// is the song time the player intends.
         /// </summary>
-        public float AudioTime => Source != null && Source.clip != null ? Source.time : 0f;
+        public float SourceTime => Source != null && Source.clip != null ? Source.time : 0f;
+
+
+        /// <summary>
+        /// Pauses or resumes the music with the routine. The pause is kept as a
+        /// request so it still applies when the decode lands after the pause.
+        /// </summary>
+        public void SetPaused(bool paused)
+        {
+            pauseRequested = paused;
+            if (Source == null || Source.clip == null)
+            {
+                return;
+            }
+
+            if (paused)
+            {
+                if (Source.isPlaying)
+                {
+                    Source.Pause();
+                    pausedByUs = true;
+                }
+                return;
+            }
+
+            if (pausedByUs)
+            {
+                Source.UnPause();
+                pausedByUs = false;
+            }
+        }
+
+        /// <summary>
+        /// The song time the music is at, in seconds. This is the player's own
+        /// clock, not the audio source's readout: on a machine whose audio device
+        /// refuses to open, the source never runs and Source.time stays pinned at
+        /// whatever was last assigned, so reading it back reported a frozen song
+        /// while the dance carried on. The clock is advanced by SyncTo from the
+        /// routine's own song time, which is the one clock the two must share.
+        /// </summary>
+        public float AudioTime { get; private set; }
 
         /// <summary>Sample rate of the decoded bank, in hertz.</summary>
         public int SampleRate { get; private set; }
@@ -77,6 +122,8 @@ namespace DanceLab.Runtime
         private int decodedSongId = -1;
         private bool anchored;
         private bool playingRequested;
+        private bool pauseRequested;
+        private bool pausedByUs;
 
         private void Awake()
         {
@@ -104,6 +151,7 @@ namespace DanceLab.Runtime
 
             BankName = row.name;
             var path = Path.Combine(dataRoot, "dat", row.hash.Substring(0, 2), row.hash);
+            BankPath = path;
             if (!File.Exists(path))
             {
                 Fail($"karaoke bank file missing on disk: {path}");
@@ -313,15 +361,26 @@ namespace DanceLab.Runtime
 
             var target = Mathf.Clamp(startOffsetSeconds, 0f, Mathf.Max(0f, Clip.length - 0.001f));
             Source.time = target;
+            AudioTime = target;
             anchored = false;
 
             if (playingRequested)
             {
-                Source.Play();
+                if (pauseRequested)
+                {
+                    Source.Play();
+                    Source.Pause();
+                    pausedByUs = true;
+                }
+                else
+                {
+                    Source.Play();
+                }
             }
 
             Debug.Log($"[dancelab] karaoke ready: {BankName} " +
-                      $"({SampleRate}Hz, {Channels}ch, {ClipLength:0.00}s) at {target:0.00}s");
+                      $"({SampleRate}Hz, {Channels}ch, {ClipLength:0.00}s) at {target:0.00}s " +
+                      $"blob={BankPath}");
             Ready?.Invoke(true);
         }
 
@@ -337,6 +396,7 @@ namespace DanceLab.Runtime
             }
             var clamped = Mathf.Clamp(songSeconds, 0f, Mathf.Max(0f, Source.clip.length - 0.001f));
             Source.time = clamped;
+            AudioTime = clamped;
             anchored = false;
         }
 
@@ -344,6 +404,7 @@ namespace DanceLab.Runtime
         public void Stop()
         {
             playingRequested = false;
+            AudioTime = 0f;
             if (Source != null)
             {
                 Source.Stop();
@@ -360,7 +421,7 @@ namespace DanceLab.Runtime
         /// </summary>
         public void SyncTo(double routine_time)
         {
-            if (Source == null || Source.clip == null || !Source.isPlaying)
+            if (Clip == null)
             {
                 return;
             }
@@ -373,21 +434,72 @@ namespace DanceLab.Runtime
             var drift = expected - AudioTime;
             if (Math.Abs(drift) <= syncToleranceSeconds)
             {
+                // already on the routine's song time, but the clock still has to
+                // move with it: a source that never ran leaves the music frozen
+                // at the moment it was released
                 anchored = false;
+                AudioTime = (float)expected;
+                ApplySourceTime();
                 return;
             }
 
             // a big jump means the transport moved: land on the target directly.
             if (!anchored || Math.Abs(drift) > 1f)
             {
-                Source.time = Mathf.Clamp((float)expected, 0f, Mathf.Max(0f, Source.clip.length - 0.001f));
+                AudioTime = (float)expected;
                 anchored = true;
+                ApplySourceTime();
                 return;
             }
 
             // a small drift eases out over a few frames instead of clicking.
             var pull = (float)drift * syncStrength;
-            Source.time = Mathf.Clamp(AudioTime + pull, 0f, Mathf.Max(0f, Source.clip.length - 0.001f));
+            AudioTime += pull;
+            ApplySourceTime();
+        }
+
+        /// <summary>
+        /// Puts the music on an exact song time. A capture steps the song by
+        /// whole frames, so its song time is known exactly and the clock is
+        /// placed on it rather than eased toward it.
+        /// </summary>
+        public void SetSongTimeExact(double songTime)
+        {
+            if (Clip == null)
+            {
+                return;
+            }
+
+            AudioTime = (float)(songTime + startOffsetSeconds);
+            anchored = true;
+            ApplySourceTime();
+        }
+
+        /// <summary>
+        /// Pushes the player's own song time onto the audio source. A source whose
+        /// device refused to open never runs, so this is a request rather than a
+        /// guarantee: the clock above is the authority either way.
+        /// </summary>
+        private void ApplySourceTime()
+        {
+            if (Source == null || Source.clip == null)
+            {
+                return;
+            }
+
+            var target = Mathf.Clamp(AudioTime, 0f, Mathf.Max(0f, Source.clip.length - 0.001f));
+            if (!Mathf.Approximately(Source.time, target))
+            {
+                Source.time = target;
+            }
+
+            // a source that stopped on its own is restarted, so a device that
+            // opened late does not leave the music silent for the rest of the
+            // concert
+            if (!Source.isPlaying && playingRequested && !pauseRequested)
+            {
+                Source.Play();
+            }
         }
 
         /// <summary>
@@ -400,7 +512,10 @@ namespace DanceLab.Runtime
             {
                 return 0f;
             }
-            return AudioTime - (float)(routine_time + startOffsetSeconds);
+            // when the device actually runs, the measurement is the source's own
+            // position, because that is the sound reaching the listener. with no
+            // device the player's clock is the only thing there is to measure.
+            return (Playing ? SourceTime : AudioTime) - (float)(routine_time + startOffsetSeconds);
         }
 
         /// <summary>

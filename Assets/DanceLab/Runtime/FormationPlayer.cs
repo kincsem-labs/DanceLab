@@ -27,14 +27,25 @@ namespace DanceLab.Runtime
         /// position here", and a key above the jump ceiling or below the floor
         /// is not a place a dancer can be.
         /// </summary>
-        public bool IsUsable(float sentinelDistance, float jumpCeiling)
+        public bool IsUsable(float sentinelDistance, float jumpCeiling, float stageBase)
         {
             if (Mathf.Abs(x) > sentinelDistance || Mathf.Abs(z) > sentinelDistance)
             {
                 return false;
             }
 
-            return y <= jumpCeiling && y >= 0f;
+            // a concert's track carries both conventions: early keys are in
+            // the game's stage space, where the stage base is still on the
+            // height, and later keys have the base already taken off. a key
+            // that sits on the floor in either convention is a place on the
+            // floor.
+            if (y == 0f)
+            {
+                return true;
+            }
+
+            var height = y - stageBase;
+            return height <= jumpCeiling && height >= 0f;
         }
     }
 
@@ -131,6 +142,14 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
+                for (var di = 0; di < source.Count && di < 24; di++)
+                {
+                    var dk = source[di];
+                    Debug.Log($"[dancelab] FKEY {groups[slot]} f={dk.frame} t={(dk.frame / timelineHz):F3} " +
+                              $"x={dk.position.x:F3} y={dk.position.y:F3} z={dk.position.z:F3} " +
+                              $"vis={dk.visible} rotY={dk.rotationY:F2}");
+                }
+
                 var keys = new List<FormationKey>(source.Count);
                 foreach (var offset in source)
                 {
@@ -153,6 +172,14 @@ namespace DanceLab.Runtime
                 tracks[groups[slot]] = keys;
             }
         }
+
+        /// <summary>
+        /// The concert's stage base height in the game's world. The lab floor
+        /// sits at y=0, so a formation's height is measured from the stage it
+        /// was authored against. A concert whose stage is 34.26 m up carries
+        /// every formation key at that height.
+        /// </summary>
+        public float stageBaseHeight;
 
         /// <summary>
         /// Distance beyond which a formation offset is the game's placeholder
@@ -193,7 +220,7 @@ namespace DanceLab.Runtime
 
             // an unusable key is skipped, and the search walks back to the last
             // key the dancer could stand at
-            while (index >= 0 && !keys[index].IsUsable(SentinelDistance, JumpCeiling))
+            while (index >= 0 && !keys[index].IsUsable(SentinelDistance, JumpCeiling, stageBaseHeight))
             {
                 index--;
             }
@@ -213,6 +240,15 @@ namespace DanceLab.Runtime
             {
                 position = Vector3.Lerp(position, next.Position(), blend);
                 rotationY = Mathf.Lerp(rotationY, next.rotY, blend);
+            }
+
+            // the stage the concert was authored against sits above the lab
+            // floor, so the height comes down to the floor the dancer stands on.
+            // a key that is already on the floor carries no stage height, so
+            // nothing comes off it.
+            if (position.y != 0f)
+            {
+                position.y -= stageBaseHeight;
             }
 
             visible = current.visible != 0;
@@ -254,7 +290,7 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
-                if (!current.IsUsable(SentinelDistance, JumpCeiling))
+                if (!current.IsUsable(SentinelDistance, JumpCeiling, stageBaseHeight))
                 {
                     continue;
                 }

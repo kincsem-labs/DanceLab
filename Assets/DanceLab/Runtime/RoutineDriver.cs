@@ -101,6 +101,13 @@ namespace DanceLab.Runtime
         [Header("Transport")]
         public bool mirror;
         public bool paused;
+
+        /// <summary>
+        /// Holds the routine clock at its current time until the music bank has
+        /// finished decoding, so the first dance step lands on the first audio
+        /// sample instead of running ahead of a bank that is still loading.
+        /// </summary>
+        public bool holdForMusic;
         [Range(0.1f, 2f)] public float rate = 1f;
         public float seekSeconds;
 
@@ -172,27 +179,18 @@ namespace DanceLab.Runtime
             }
 
             // the room is the practice room's own measured size, centred on the
-            // point the camera frames. it is a physical space, not the camera's
+            // point the cast starts at. it is a physical space, not the camera's
             // frustum: clamping a dancer to the frustum instead would squash
             // the concert's own formation into whatever the lens happens to
             // cover, which is the opposite of what the room is for.
             var halfWidth = roomHalfWidth;
             var halfDepth = roomHalfDepth;
 
-            // when the concert's own camera track drives the view, the room clamp
-            // is off entirely: the real camera is what frames the dancers, and a
-            // world-space clamp against a stale frustum pins them to an edge the
-            // camera is not looking at, which reads as sliding
-            if (cameraTrack != null && cameraTrack.HasData)
-            {
-                danceRoomMin = new Vector3(-Mathf.Infinity, -Mathf.Infinity, -Mathf.Infinity);
-                danceRoomMax = new Vector3(Mathf.Infinity, Mathf.Infinity, Mathf.Infinity);
-            }
-            else
-            {
-                danceRoomMin = new Vector3(roomFocus.x - halfWidth, -Mathf.Infinity, roomFocus.z - halfDepth);
-                danceRoomMax = new Vector3(roomFocus.x + halfWidth, Mathf.Infinity, roomFocus.z + halfDepth);
-            }
+            // the clamp always runs. the concert's own camera track used to
+            // switch it off, but that track no longer frames anything: the
+            // camera is ours, so the room is the only boundary the cast has.
+            danceRoomMin = new Vector3(roomFocus.x - halfWidth, -Mathf.Infinity, roomFocus.z - halfDepth);
+            danceRoomMax = new Vector3(roomFocus.x + halfWidth, Mathf.Infinity, roomFocus.z + halfDepth);
             danceRoomBoundsDirty = false;
 
             Debug.Log($"[dancelab] ROOM halfWidth={halfWidth:F3} halfDepth={halfDepth:F3} " +
@@ -290,6 +288,206 @@ namespace DanceLab.Runtime
 
         public double RoutineTime => routineTime;
 
+        /// <summary>
+        /// True once a pose has been written, so the room can be anchored to the
+        /// cast's opening position instead of the cast's spawn marks.
+        /// </summary>
+        public bool HasAppliedPose => lastAppliedRoutineTime >= 0.0;
+
+        /// <summary>
+        /// How many poses have been written. The room anchors on the first pose
+        /// of the final placement mode, because the startup pose is written in
+        /// the default lane layout before the requested mode is applied.
+        /// </summary>
+        public int PoseCount { get; private set; }
+
+        /// <summary>
+        /// Works out the shift that puts the concert's opening arrangement at
+        /// the room's own centre. The arrangement comes from the concert's own
+        /// formation track, so the rule holds for every concert without one
+        /// number per concert.
+        ///
+        /// the shift is measured from the formation alone, because the clip's
+        /// own travel is the concert's staging and it moves with the formation
+        /// as the song plays.
+        /// </summary>
+        public void ComputeRoomCentringOffset()
+        {
+            openingArrangementCentre = Vector3.zero;
+            if (placementMode != PlacementMode.AuthoredTrack || formation == null)
+            {
+                return;
+            }
+
+            // the room's own marks are where a dancer stands when the concert
+            // has not placed her yet, so they have to exist before the opening
+            // arrangement is measured
+            if (!ensemble.Exists(slot => slot.hasLaneMark))
+            {
+                LayoutLanes();
+            }
+
+            var places = new List<Vector3>();
+            foreach (var slot in ensemble)
+            {
+                if (slot.member?.Instance == null || string.IsNullOrEmpty(slot.slotGroup))
+                {
+                    continue;
+                }
+
+                Vector3 pos;
+                float rotY;
+                bool visible;
+                if (!formation.Evaluate(slot.slotGroup, 0f, out pos, out rotY, out visible))
+                {
+                    continue;
+                }
+
+                if (!visible)
+                {
+                    // a hidden key's position is often the game's shared
+                    // off-stage marker, so it does not describe a place. the
+                    // dancer stands on the room's own mark until the concert
+                    // puts her somewhere, and that mark is measured from the
+                    // arrangement the visible dancers make.
+                    continue;
+                }
+
+                places.Add(new Vector3(pos.x, 0f, pos.z));
+            }
+
+            if (places.Count == 0)
+            {
+                return;
+            }
+
+            var sum = Vector3.zero;
+            for (var i = 0; i < places.Count; i++)
+            {
+                sum += places[i];
+            }
+
+            openingArrangementCentre = sum / places.Count;
+            Debug.Log($"[dancelab] ROOM_SHIFT centre=({openingArrangementCentre.x:F3},{openingArrangementCentre.z:F3}) " +
+                      $"from {places.Count} places");
+        }
+
+        /// <summary>
+        /// The cast's opening arrangement, centred on the point the room is
+        /// anchored to. The opening positions are the composed world spots the
+        /// cast actually stands at when the song starts, so the room's centre
+        /// and the cast's centre are the same point.
+        /// </summary>
+        public Vector3 OpeningFormationCentre()
+        {
+            var places = new List<Vector3>();
+            CollectOpeningPlaces(places);
+            if (places.Count == 0)
+            {
+                return Vector3.zero;
+            }
+
+            var sum = Vector3.zero;
+            for (var i = 0; i < places.Count; i++)
+            {
+                sum += places[i];
+            }
+
+            return sum / places.Count;
+        }
+
+        /// <summary>
+        /// Each member's opening spot, measured where she actually stands when
+        /// the song opens. The room anchors on these, so the cast starts
+        /// centred in the room and then performs its formation inside it.
+        ///
+        /// the host transform carries the composed world spot: the authored
+        /// formation offset plus the travel her own clip made. reading the
+        /// formation offset alone misses the clip's travel, which is where a
+        /// concert's opening arrangement really sits.
+        /// </summary>
+        public void CollectOpeningPlaces(List<Vector3> places)
+        {
+            if (places == null)
+            {
+                return;
+            }
+
+            places.Clear();
+            foreach (var slot in ensemble)
+            {
+                if (slot.member?.Instance == null)
+                {
+                    continue;
+                }
+
+                // the opening spot is the concert's own authored place for this
+                // dancer, which is where the cast starts before it forms up
+                var spot = slot.member.CurrentSlot;
+                places.Add(new Vector3(spot.x, 0f, spot.z));
+            }
+        }
+
+        /// <summary>
+        /// The tallest rendered body in the cast, in metres. The dynamic camera
+        /// solves its distance from this, so the framing target is a fraction of
+        /// a body rather than a guessed pull-back.
+        /// </summary>
+        public float CastBodyHeight()
+        {
+            var tallest = 0f;
+            foreach (var slot in ensemble)
+            {
+                if (slot.member?.Instance == null)
+                {
+                    continue;
+                }
+
+                var smr = slot.member.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+                if (smr == null)
+                {
+                    continue;
+                }
+
+                tallest = Mathf.Max(tallest, smr.bounds.size.y);
+            }
+
+            return tallest;
+        }
+
+        /// <summary>
+        /// The middle dancer's height, which is the height the camera frames
+        /// against. the tallest dancer is a poor yardstick: framing to her
+        /// makes everyone else smaller than the target fraction.
+        /// </summary>
+        public float CastMedianBodyHeight()
+        {
+            // the whole cast, not just the performers in the shot. the set in
+            // the shot changes as the concert brings people in and out, and a
+            // median over a changing set jumps, which moved the camera.
+            var heights = new List<float>();
+            foreach (var slot in ensemble)
+            {
+                if (slot.member?.Instance == null)
+                {
+                    continue;
+                }
+
+                // the character's standing height is measured once at load,
+                // so it does not move when the dancer crouches or jumps
+                heights.Add(slot.member.stature);
+            }
+
+            heights.RemoveAll(h => h <= 0.01f);
+            if (heights.Count == 0)
+            {
+                return CastBodyHeight();
+            }
+
+            heights.Sort();
+            return heights[heights.Count / 2];
+        }
+
         /// <summary>The baked rig this driver writes into.</summary>
         public Transform[] Rig => rig;
 
@@ -308,6 +506,11 @@ namespace DanceLab.Runtime
         // the stage's base height in the game's world, taken from the camera
         // track's tracked character so dancers and camera share one floor
         public float stageHeightOffset;
+
+        // the point the cast's opening arrangement sits at, which is where the
+        // room's own centre goes. it comes from the arrangement the concert
+        // authored, so no concert needs its own number.
+        public Vector3 openingArrangementCentre = Vector3.zero;
 
         /// <summary>
         /// The groups whose cuts have already been logged, so the log stays a
@@ -335,6 +538,14 @@ namespace DanceLab.Runtime
 
             /// <summary>Whether the concert hides this member at the current moment.</summary>
             public bool visible = true;
+
+            /// <summary>
+            /// Whether the concert has this performer in its shot right now.
+            /// The practice room keeps everyone visible, but a performer the
+            /// concert has walked off camera does not set the camera's framing.
+            /// </summary>
+            public bool concertVisible = true;
+
 
             /// <summary>Last stage spot where the concert showed this member.</summary>
             public Vector3 lastShown;
@@ -478,6 +689,7 @@ namespace DanceLab.Runtime
                     continue;
                 }
                 slot.member.keepTravelFromStart = false;
+                slot.member.keepClipTravel = false;
                 slot.member.ClearTravelOrigin();
                 // a new routine starts a new walk, so the first scheduled
                 // segment re-anchors it instead of carrying the previous one
@@ -524,7 +736,7 @@ namespace DanceLab.Runtime
 
         private void LateUpdate()
         {
-            if (!paused && routine != null && routine.segments.Count > 0)
+            if (!paused && !holdForMusic && routine != null && routine.segments.Count > 0)
             {
                 accumulator += (float)(Time.deltaTime * rate);
                 var stepped = false;
@@ -790,6 +1002,18 @@ namespace DanceLab.Runtime
                         continue;
                     }
 
+                    if (placementMode == PlacementMode.AuthoredTrack)
+                    {
+                        // the composition rule is the dancer's world spot is
+                        // the clip's own root plus the concert's formation, so
+                        // the clip's root track has to stay alive and the
+                        // formation is the slot it rides on
+                        slot.member.keepClipTravel = true;
+                        PlaceOnAuthoredSpot(slot, (float)routineTime);
+                        PoseMemberFromSchedule(slot, clips, ci);
+                        continue;
+                    }
+
                     if (placementMode == PlacementMode.FixedLane)
                     {
                         // the dancer's own walk is kept, measured from where she
@@ -819,16 +1043,23 @@ namespace DanceLab.Runtime
                     }
                 }
 
+                // the feet are planted in every placement mode. the concert
+                // clips carry their own height on the root node, so without
+                // the plant the performers float above the floor, which puts
+                // them at the top of the frame and crops them.
+                PlantFeetAndFacing();
+
+                // the line's own marks can bring two performers onto the same
+                // spot, so they are spread apart. the concert's authored
+                // places are not touched, because they are the concert's own
+                // staging and moving them breaks it.
                 if (placementMode == PlacementMode.FixedLane)
-                {
-                    PlantFeetAndFacing();
-                }
-                else
                 {
                     RelaxOverlaps();
                 }
 
                 lastAppliedRoutineTime = routineTime;
+                PoseCount++;
                 dirty = false;
                 return;
             }
@@ -1193,6 +1424,8 @@ namespace DanceLab.Runtime
             }
 
             places.Clear();
+            var offCamera = new List<Vector3>();
+            var shown = 0;
             foreach (var slot in ensemble)
             {
                 if (slot.member?.Instance == null)
@@ -1200,10 +1433,27 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
+                // a performer the concert has walked off camera is still in the
+                // room, but she does not set the shot. when the concert shows
+                // nobody the whole cast is framed, so the room is never empty.
                 var inLane = placementMode == PlacementMode.FixedLane && slot.hasLaneMark;
-                places.Add(inLane
+                var place = inLane
                     ? slot.laneMark + slot.member.TravelFromStart
-                    : slot.member.WorldSpot);
+                    : slot.member.WorldSpot;
+                if (slot.concertVisible)
+                {
+                    places.Add(place);
+                    shown++;
+                }
+                else
+                {
+                    offCamera.Add(place);
+                }
+            }
+
+            if (shown == 0)
+            {
+                places.AddRange(offCamera);
             }
         }
 
@@ -1333,7 +1583,18 @@ namespace DanceLab.Runtime
                 // dancer's own walk is on the skeleton's root node, so the snap
                 // target carries it and the drawn body lands on the mark plus
                 // the walk she has made since she started.
-                member.SnapToFloorMark(slot.laneMark + member.TravelFromStart, floorHeight);
+                //
+                // outside the line the concert's own spot is the mark, so the
+                // snap must land on the authored place rather than the lane
+                var inLane = placementMode == PlacementMode.FixedLane && slot.hasLaneMark;
+                var mark = inLane
+                    ? slot.laneMark + member.TravelFromStart
+                    : member.CurrentSlot;
+
+                // the concert's authored place already sets where the dancer
+                // stands, so only her height is corrected here. snapping her
+                // sideways as well moved her off the concert's own place.
+                member.SnapToFloor(mark, floorHeight, inLane);
             }
         }
 
@@ -1371,22 +1632,38 @@ namespace DanceLab.Runtime
             }
             else if (found)
             {
-                // the concert's "hidden" flag means off the camera's perspective, not
-                // off stage: hold the last spot she was seen at instead of the
-                // origin the hidden keys collapse to
+                // the concert's "hidden" flag means off the camera's perspective,
+                // not off stage. a hidden key's position is often the game's
+                // shared off-stage marker rather than a place, so the dancer
+                // holds the last place she was seen at. before she has been
+                // seen at all she holds the room's own mark for her slot, which
+                // is where the concert put her in the first place.
                 if (slot.hasLastShown)
                 {
                     target = slot.lastShown;
+                }
+                else
+                {
+                    // the room's own mark for her slot, measured from the
+                    // arrangement the visible dancers make, so she stands where
+                    // the room's line is while the concert has not placed her
+                    target = slot.hasLaneMark
+                        ? openingArrangementCentre + new Vector3(slot.laneMark.x, 0f, slot.laneMark.z)
+                        : target;
                 }
             }
 
             // nobody is ever hidden in the practice room
             slot.visible = true;
+            slot.concertVisible = !found || visible;
 
-            // the slot follows the concert's authored spot, so the clip's own baked
-            // travel is subtracted out of the body while the feet stay planted
+            // the prefab carries its own offset inside the member's wrapper,
+            // which is not part of the clip's root track. the wrapper is put
+            // back by that offset, so the composed world spot is the authored
+            // place plus the clip's own root, which is the concert's rule.
+            var local = member.Instance.transform.localPosition;
             member.MoveSlot(target);
-            host.position = target;
+            host.position = new Vector3(target.x - local.x, target.y, target.z - local.z);
             host.rotation = Quaternion.Euler(0f, rotY, 0f);
 
             // the concert hides a performer outright when she leaves the shot, and

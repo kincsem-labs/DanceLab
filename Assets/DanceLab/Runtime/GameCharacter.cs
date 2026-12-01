@@ -217,6 +217,7 @@ namespace DanceLab.Runtime
             IndexBoundNodes(BindRoot);
             ReportSkinStructure();
             CacheLegBoneRests();
+            CacheStature();
 
             // the game prefab faces +Z natively, the same convention the concert
             // formation track assumes, so no compensating spin is applied here
@@ -1211,6 +1212,17 @@ namespace DanceLab.Runtime
         /// </summary>
         public bool SnapToFloorMark(Vector3 mark, float floorY)
         {
+            return SnapToFloor(mark, floorY, true);
+        }
+
+        /// <summary>
+        /// Snaps the rendered body's height onto the floor. the sideways part
+        /// is only done where the mark is the dancer's own place; where the
+        /// concert has already placed her, moving her sideways would take her
+        /// off the concert's own spot.
+        /// </summary>
+        public bool SnapToFloor(Vector3 mark, float floorY, bool snapSideways)
+        {
             if (Instance == null)
             {
                 return false;
@@ -1222,14 +1234,17 @@ namespace DanceLab.Runtime
                 return false;
             }
 
-            var bounds = renderer.bounds;
-            var world = Instance.transform.position;
-            var dx = mark.x - bounds.center.x;
-            var dz = mark.z - bounds.center.z;
-            if (Mathf.Abs(dx) > 0.0005f || Mathf.Abs(dz) > 0.0005f)
+            if (snapSideways)
             {
-                Instance.transform.position =
-                    new Vector3(world.x + dx, world.y, world.z + dz);
+                var bounds = renderer.bounds;
+                var world = Instance.transform.position;
+                var dx = mark.x - bounds.center.x;
+                var dz = mark.z - bounds.center.z;
+                if (Mathf.Abs(dx) > 0.0005f || Mathf.Abs(dz) > 0.0005f)
+                {
+                    Instance.transform.position =
+                        new Vector3(world.x + dx, world.y, world.z + dz);
+                }
             }
 
             var footY = LowestFootY();
@@ -1241,9 +1256,9 @@ namespace DanceLab.Runtime
             var dy = floorY - footY;
             if (Mathf.Abs(dy) > 0.0005f)
             {
-                world = Instance.transform.position;
+                var height = Instance.transform.position;
                 Instance.transform.position =
-                    new Vector3(world.x, world.y + dy, world.z);
+                    new Vector3(height.x, height.y + dy, height.z);
             }
 
             return true;
@@ -1406,6 +1421,88 @@ namespace DanceLab.Runtime
         {
             public Transform node;
             public Vector3 localPos;
+        }
+
+        /// <summary>
+        /// The character's standing height, measured once from the mesh's own
+        /// rest-pose box. the live bounds move as the dancer crouches and
+        /// jumps, and framing against them made the camera pump.
+        /// </summary>
+        public float stature { get; private set; }
+
+        private void CacheStature()
+        {
+            // the mesh's local box is the whole animation envelope, which is
+            // much bigger than the body. the skeleton's own rest pose is the
+            // stable measure: the head's rest position above the hip, plus the
+            // hip's height above the floor, never changes as the dance plays.
+            stature = 0f;
+
+            var hip = FindBoneTransform("Hip");
+            if (hip != null)
+            {
+                var headY = BoneHeightAbove(hip, "Head");
+                var hipY = hip.localPosition.y;
+                var headAboveHip = headY;
+                if (headAboveHip > 0.1f)
+                {
+                    // the hip's own height is the standing leg length, and the
+                    // head sits above it by the length of the torso and neck.
+                    // a little is added for the head's own height.
+                    stature = hipY + headAboveHip + 0.22f;
+                }
+            }
+
+            if (stature <= 0.1f)
+            {
+                var tallest = 0f;
+                foreach (var skinned in Instance.GetComponentsInChildren<SkinnedMeshRenderer>())
+                {
+                    var local = skinned.localBounds.size.y;
+                    if (local > 0.01f)
+                    {
+                        tallest = Mathf.Max(tallest, local);
+                    }
+                }
+
+                stature = tallest;
+            }
+
+            Debug.Log($"[dancelab] STATURE {bodyBundleName}={stature:F3}");
+        }
+
+        private Transform FindBoneTransform(string name)
+        {
+            foreach (var t in Instance.GetComponentsInChildren<Transform>(true))
+            {
+                if (t.name == name)
+                {
+                    return t;
+                }
+            }
+
+            return null;
+        }
+
+        private float BoneHeightAbove(Transform root, string name)
+        {
+            // the head's height above the hip is the sum of the rest offsets
+            // along the bone chain, which is the torso's length
+            var target = FindBoneTransform(name);
+            if (target == null)
+            {
+                return 0f;
+            }
+
+            var total = 0f;
+            var node = target;
+            while (node != null && node != root)
+            {
+                total += node.localPosition.y;
+                node = node.parent;
+            }
+
+            return node == root ? total : 0f;
         }
 
         private BoneRest? hipRest;

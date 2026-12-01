@@ -96,11 +96,16 @@ namespace DanceLab.Runtime
             {
                 var songTime = startTime + i / (double)framesPerSecond;
                 driver.StepTo(songTime);
+                // the capture drives the routine by hand while the routine itself
+                // is paused, so the music is synced here rather than from the
+                // runtime update path, which a paused routine never reaches
+                bootstrap.SyncMusicTo(songTime);
                 // the routine was stepped after the frame's own late update, so
                 // the camera is re-aimed here for the exact frame being written
                 bootstrap.RefreshCameraFraming();
                 yield return new WaitForEndOfFrame();
 
+                Debug.Log(bootstrap.CaptureSyncLine(songTime));
                 var path = Path.Combine(outputDir, $"{tag}_{i:D5}.jpg");
                 if (!recorder.WriteFrame(path))
                 {
