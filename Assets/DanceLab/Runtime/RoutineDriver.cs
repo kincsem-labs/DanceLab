@@ -970,8 +970,51 @@ namespace DanceLab.Runtime
             }
         }
 
-        /// <summary>A formation discontinuity that the camera may reseed on.</summary>
+        /// <summary>
+        /// A discontinuity in the concert's own staging that the camera may cut
+        /// on. the concert asked for it: a formation key it marked as a hold, a
+        /// performer it took out of its shot or put into it, or a switch to a
+        /// different motion. ordinary dance movement is not one of these.
+        /// </summary>
         public bool PoseHasFormationCut { get; private set; }
+
+        /// <summary>
+        /// Why the concert's staging cut on this pose: a held formation key, a
+        /// performer entering or leaving the concert's shot, or a switch to a
+        /// different motion. it names the concert's own data, never a
+        /// distance of our own.
+        ///
+        /// more than one cause can land on the same pose, so every cause is
+        /// kept and the reasons are joined. the first cause to land is the
+        /// one that led, so it is first in the list.
+        /// </summary>
+        public string PoseCutReason { get; private set; } = string.Empty;
+
+        private readonly List<string> poseCutReasons = new List<string>();
+
+        /// <summary>
+        /// Records that the concert's staging cut on this pose, and why. a
+        /// reason already recorded for this pose is not recorded twice.
+        /// </summary>
+        private void NoteFormationCut(string reason)
+        {
+            if (!poseCutReasons.Contains(reason))
+            {
+                poseCutReasons.Add(reason);
+            }
+
+            PoseHasFormationCut = true;
+            PoseCutReason = string.Join("+", poseCutReasons);
+        }
+
+        /// <summary>
+        /// Takes the cut, so the camera acts on it once. the reason stays
+        /// readable after the take, so the camera can log what it acted on.
+        /// </summary>
+        public void ConsumeFormationCut()
+        {
+            PoseHasFormationCut = false;
+        }
 
         public void ApplyPose()
         {
@@ -981,6 +1024,8 @@ namespace DanceLab.Runtime
             }
 
             PoseHasFormationCut = false;
+            PoseCutReason = string.Empty;
+            poseCutReasons.Clear();
 
             // an ensemble cast splits the single timeline across its own clips
             if (ensemble.Count > 0)
@@ -1008,7 +1053,7 @@ namespace DanceLab.Runtime
                     // the concert cut on.
                     if (FormationCutLandsNow(slot))
                     {
-                        PoseHasFormationCut = true;
+                        NoteFormationCut("held-key");
                     }
 
                     LogFormationCuts(slot);
@@ -1691,7 +1736,16 @@ namespace DanceLab.Runtime
 
             // nobody is ever hidden in the practice room
             slot.visible = true;
-            slot.concertVisible = !found || visible;
+            var nowVisible = !found || visible;
+            if (nowVisible != slot.concertVisible)
+            {
+                // the concert put this performer into or took her out of its
+                // shot, so the cast in the picture changed in one frame. that
+                // is a cut the concert asked for, not ordinary choreography.
+                NoteFormationCut("shot-change");
+            }
+
+            slot.concertVisible = nowVisible;
 
             // the prefab carries its own offset inside the member's wrapper,
             // which is not part of the clip's root track. the wrapper is put
@@ -1787,6 +1841,15 @@ namespace DanceLab.Runtime
                         // a new clip starts a new root track, so the previous clip's
                         // snap repair must not ride onto it
                         slot.member.ResetRootTracking();
+                        // the new clip's root track starts the performer at her
+                        // own place in it, so she changes place in one frame.
+                        // that is the concert switching her motion, so the
+                        // camera cuts with it instead of gliding across the
+                        // room to find her.
+                        if (slot.hasLastShown || slot.hasPrevAuthoredFormation)
+                        {
+                            NoteFormationCut("motion-switch");
+                        }
                     }
                     if (isNewSegment || discontinuous)
                     {

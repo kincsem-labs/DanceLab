@@ -1069,12 +1069,23 @@ namespace DanceLab.Runtime
             // own follower absorbs it, so the camera's acceleration stays
             // continuous even when the cast changes size.
             //
-            // only the concert's own data cuts the camera here. a held
-            // formation key is a cut the concert asked for; a change in
-            // spread also happens when a performer walks, enters or leaves
-            // the shot, and treating that as a cut makes the lens jump
-            // through ordinary choreography.
-            if (driver.PoseHasFormationCut && VisiblePerformers(driver) > 0)
+            // only the concert's own data cuts the camera here. the concert
+            // asks for a cut when it holds a formation key, takes a performer
+            // out of its shot or puts one in, or switches a performer's
+            // motion. a change in spread also happens when a performer walks,
+            // and treating that as a cut makes the lens jump through ordinary
+            // choreography.
+            // the camera is asked to aim twice for some frames, once from
+            // the late update and once from the capture's own step. the cut
+            // is consumed on the first call, so the camera reseeds once per
+            // cut instead of once per call.
+            var concertCut = driver.PoseHasFormationCut && VisiblePerformers(driver) > 0;
+            if (concertCut)
+            {
+                driver.ConsumeFormationCut();
+            }
+
+            if (concertCut)
             {
                 // a genuine discontinuity reseeds the whole camera, because the
                 // concert cut and the camera cuts with it. the aim point, the
@@ -1092,7 +1103,16 @@ namespace DanceLab.Runtime
                     (rawMin.x + rawMax.x) * 0.5f, 0f,
                     rawMax.z - (rawMax.z - rawMin.z) * dynamicAimDepthFraction));
                 distanceFollower.Reset();
+                // the clearance was measured against the cast the concert was
+                // showing before the cut. the cast in the picture has changed,
+                // so the old clearance belongs to a shot that is not on screen.
+                clearanceFollower.Reset();
+                dynamicClearanceSeeded = false;
                 dynamicCutPending = true;
+                if (dynamicCameraTrace)
+                {
+                    Debug.Log($"[dancelab] CAMCUT t={driver.RoutineTime:F3} reason={driver.PoseCutReason}");
+                }
             }
 
             boxFollower.Step(rawMin, rawMax, cameraFollowStep);
