@@ -262,6 +262,7 @@ namespace DanceLab.Runtime
         public struct FormationCut
         {
             public float frame;
+            public float time;
             public Vector3 from;
             public Vector3 to;
             public float distance;
@@ -273,6 +274,16 @@ namespace DanceLab.Runtime
         /// place in one frame rather than travelling.
         /// </summary>
         public List<FormationCut> Cuts(string group)
+        {
+            return CutsIn(group, 0f, float.MaxValue);
+        }
+
+        /// <summary>
+        /// The cuts the concert asked for in one group, within a time window.
+        /// The camera needs the cut that lands on a given moment, not every cut
+        /// in the concert, so the window is the song time the camera is at.
+        /// </summary>
+        public List<FormationCut> CutsIn(string group, float fromTime, float toTime)
         {
             var cuts = new List<FormationCut>();
             List<FormationKey> keys;
@@ -286,6 +297,11 @@ namespace DanceLab.Runtime
                 var previous = keys[i - 1];
                 var current = keys[i];
                 if (current.interp != 0)
+                {
+                    continue;
+                }
+
+                if (current.time < fromTime || current.time > toTime)
                 {
                     continue;
                 }
@@ -314,6 +330,7 @@ namespace DanceLab.Runtime
                 cuts.Add(new FormationCut
                 {
                     frame = current.frame,
+                    time = current.time,
                     from = from,
                     to = to,
                     distance = distance

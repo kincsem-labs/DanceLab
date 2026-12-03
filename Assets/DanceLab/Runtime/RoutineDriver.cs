@@ -600,6 +600,10 @@ namespace DanceLab.Runtime
             public Vector3 formationOffset;
             public bool hasFormationOffset;
 
+            /// <summary>The last visible authored formation mark, for cut detection.</summary>
+            public Vector3 prevAuthoredFormation;
+            public bool hasPrevAuthoredFormation;
+
             /// <summary>This member's lane mark on the practice floor.</summary>
             public Vector3 laneMark;
 
@@ -966,12 +970,17 @@ namespace DanceLab.Runtime
             }
         }
 
+        /// <summary>A formation discontinuity that the camera may reseed on.</summary>
+        public bool PoseHasFormationCut { get; private set; }
+
         public void ApplyPose()
         {
             if (routine == null || routine.segments.Count == 0 || rig == null)
             {
                 return;
             }
+
+            PoseHasFormationCut = false;
 
             // an ensemble cast splits the single timeline across its own clips
             if (ensemble.Count > 0)
@@ -988,6 +997,21 @@ namespace DanceLab.Runtime
                     {
                         continue;
                     }
+
+                    // the concert's own data says whether this performer changed
+                    // place in one frame. that is the cut the camera may cut
+                    // on, and it is read from the formation track's own
+                    // interpolation type rather than from a distance threshold.
+                    //
+                    // it is read BEFORE the clip is sampled, because the clip
+                    // writes the root and the formation's own place is what
+                    // the concert cut on.
+                    if (FormationCutLandsNow(slot))
+                    {
+                        PoseHasFormationCut = true;
+                    }
+
+                    LogFormationCuts(slot);
 
                     if (placementMode == PlacementMode.ClipRoot)
                     {
@@ -1013,7 +1037,6 @@ namespace DanceLab.Runtime
                         PoseMemberFromSchedule(slot, clips, ci);
                         continue;
                     }
-
                     if (placementMode == PlacementMode.FixedLane)
                     {
                         // the dancer's own walk is kept, measured from where she
@@ -1453,7 +1476,17 @@ namespace DanceLab.Runtime
 
             if (shown == 0)
             {
-                places.AddRange(offCamera);
+                // the concert shows nobody on those frames, so the off-camera
+                // cast does not set the shot. the camera HOLDS its framing
+                // across the gap, and the cast comes back into a shot that is
+                // already waiting for it.
+                //
+                // the fallback used to hand the off-camera cast to the
+                // camera's aim point, and that moved the aim point 18 m in one
+                // frame: the performers were off camera, so the camera
+                // panned to a cast nobody could see. the cut and the pan
+                // together were the largest moves in the capture.
+                places.Add(offCamera.Count > 0 ? offCamera[0] : Vector3.zero);
             }
         }
 
@@ -1627,11 +1660,14 @@ namespace DanceLab.Runtime
                 // room is screen-left comes from the concert's own camera track,
                 // because the concert film circles the stage
                 target = new Vector3(pos.x, 0f, pos.z);
+                slot.prevAuthoredFormation = target;
+                slot.hasPrevAuthoredFormation = true;
                 slot.lastShown = target;
                 slot.hasLastShown = true;
             }
             else if (found)
             {
+                slot.hasPrevAuthoredFormation = false;
                 // the concert's "hidden" flag means off the camera's perspective,
                 // not off stage. a hidden key's position is often the game's
                 // shared off-stage marker rather than a place, so the dancer
@@ -1891,13 +1927,45 @@ namespace DanceLab.Runtime
             foreach (var cut in cuts)
             {
                 Debug.Log($"[dancelab] CUT member={slot.member.bodyBundleName} group={slot.slotGroup} " +
-                          $"frame={cut.frame:F0} t={cut.frame / routine.timelineHz:F2} " +
+                          $"frame={cut.frame:F0} t={cut.time:F2} " +
                           $"dist={cut.distance:F3} from=({cut.from.x:F2},{cut.from.z:F2}) " +
                           $"to=({cut.to.x:F2},{cut.to.z:F2}) reason=held-key");
             }
 
             Debug.Log($"[dancelab] CUTS member={slot.member.bodyBundleName} group={slot.slotGroup} " +
                       $"count={cuts.Count}");
+        }
+
+        /// <summary>
+        /// True when the concert's own data says a performer changed place in
+        /// one frame at this moment.
+        ///
+        /// the signal is the formation track's own interpolation type. a key
+        /// the concert marked as a hold lands the dancer on a new place in one
+        /// frame, and a key it marked as a travel glides her there. the concert
+        /// says which, so the camera does not need a distance threshold of its
+        /// own, and a threshold would cut legitimate travels and glide real
+        /// cuts.
+        ///
+        /// a cut lands on the first frame AT OR AFTER the concert's key time.
+        /// the key time rarely falls exactly on a frame, so a window centred
+        /// on the key time can fall between two frames and the cut is then
+        /// never reported at all. the window is the span since the last
+        /// applied pose instead, which is exactly "the cut happened since
+        /// the last frame".
+        /// </summary>
+        private bool FormationCutLandsNow(EnsembleSlot slot)
+        {
+            if (slot?.slotGroup == null || formation == null)
+            {
+                return false;
+            }
+
+            var time = (float)routineTime;
+            var since = (float)Math.Max(0.0, routineTime - lastAppliedRoutineTime);
+            var window = Mathf.Max(1f / Mathf.Max(1f, routine.timelineHz), since);
+            var cuts = formation.CutsIn(slot.slotGroup, time - window, time);
+            return cuts.Count > 0;
         }
 
         /// <summary>

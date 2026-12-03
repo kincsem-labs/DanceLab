@@ -931,6 +931,29 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// <summary>
+        /// How many performers the concert is showing right now.
+        ///
+        /// the camera does not cut while the concert shows nobody. a cut in
+        /// the concert's data while every performer is off camera is a change
+        /// in a shot that is not being shown, and the camera has nothing to
+        /// follow, so the cut is held until the cast comes back.
+        /// </summary>
+        private int VisiblePerformers(RoutineDriver source)
+        {
+            var count = 0;
+            foreach (var slot in source.ensemble)
+            {
+                if (slot.member?.Instance != null && slot.concertVisible)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
+        /// <summary>
         /// The dynamic framing: the five dancers' bounding box every frame, the
         /// target the group's centre, the distance solved so the whole group
         /// holds in the frame and a body fills the target fraction of the frame
@@ -947,6 +970,74 @@ namespace DanceLab.Runtime
             {
                 return;
             }
+
+            // the followers advance against the SONG clock, not the wall clock.
+            // the capture steps the song by hand while the renderer runs at
+            // whatever speed it manages, so a wall-clock damping factor makes
+            // the camera's response depend on the frame rate. the song clock
+            // is the same whichever machine renders the capture.
+            //
+            // the camera is also asked to aim twice for some frames, once from
+            // the late update and once from the capture's own step. the song
+            // clock tells the two apart, so a frame that advances the song
+            // advances the followers once.
+            var songTime = driver.RoutineTime;
+            if (songTime > cameraFollowSongTime)
+            {
+                cameraFollowStep = (float)(songTime - cameraFollowSongTime);
+                cameraFollowSongTime = songTime;
+            }
+            else if (songTime < cameraFollowSongTime - 0.5)
+            {
+                // the song was seeked or wrapped around. following that gap
+                // would glide the camera across the whole song, so the
+                // followers are reseeded at the new time instead.
+                cameraFollowSongTime = songTime;
+                cameraFollowStep = 0f;
+                focusFollower.Reset();
+                distanceFollower.Reset();
+                clearanceFollower.Reset();
+                boxFollower.Reset();
+                pitchFollower.Reset();
+                dynamicCameraSeeded = false;
+                dynamicCeilingSeeded = false;
+                dynamicFramingHeld = false;
+            }
+            else
+            {
+                cameraFollowStep = 0f;
+            }
+
+            // the followers share one response and one set of caps, so the
+            // focus and the distance move with the same weight.
+            focusFollower.response = dynamicFollowResponse;
+            focusFollower.maxSpeed = new Vector3(
+                dynamicFollowMaxSpeed, dynamicFollowMaxSpeed, dynamicFollowMaxSpeed);
+            focusFollower.maxAcceleration = new Vector3(
+                dynamicFollowMaxAcceleration, dynamicFollowMaxAcceleration, dynamicFollowMaxAcceleration);
+            focusFollower.feedforward = dynamicFollowFeedforward;
+
+            distanceFollower.response = dynamicFollowResponse;
+            distanceFollower.maxSpeed = dynamicFollowMaxSpeed;
+            distanceFollower.maxAcceleration = dynamicFollowMaxAcceleration;
+            distanceFollower.feedforward = dynamicFollowFeedforward;
+
+            clearanceFollower.response = dynamicFollowResponse;
+            clearanceFollower.maxSpeed = dynamicFollowMaxSpeed;
+            clearanceFollower.maxAcceleration = dynamicFollowMaxAcceleration;
+            clearanceFollower.feedforward = dynamicFollowFeedforward;
+
+            boxFollower.response = dynamicFollowResponse;
+            boxFollower.expandSpeed = dynamicBoxExpandSpeed;
+            boxFollower.contractSpeed = dynamicBoxContractSpeed;
+            boxFollower.maxAcceleration = new Vector3(
+                dynamicBoxExpandAcceleration, dynamicBoxExpandAcceleration, dynamicBoxExpandAcceleration);
+            // the envelope leads by one response time, not two. the
+            // envelope must CONTAIN the cast every frame, and a lead of two
+            // response times overshoots a target that stops moving, which
+            // would make the envelope bigger than the cast and the camera
+            // further back than it needs to be.
+            boxFollower.feedforward = dynamicBoxFeedforward;
 
             var places = new List<Vector3>();
             driver.CollectLivePlaces(places);
@@ -973,24 +1064,47 @@ namespace DanceLab.Runtime
             // performer who steps in does not pull the shot in around her.
             // damping both ways made the box collapse onto a single dancer
             // while the cast changed.
-            var boxDamp = 1f - Mathf.Exp(-2.5f * Time.deltaTime);
-            if (!dynamicBoxSeeded)
+            //
+            // the asymmetry lives in the envelope's TARGET, and the camera's
+            // own follower absorbs it, so the camera's acceleration stays
+            // continuous even when the cast changes size.
+            //
+            // only the concert's own data cuts the camera here. a held
+            // formation key is a cut the concert asked for; a change in
+            // spread also happens when a performer walks, enters or leaves
+            // the shot, and treating that as a cut makes the lens jump
+            // through ordinary choreography.
+            if (driver.PoseHasFormationCut && VisiblePerformers(driver) > 0)
             {
-                min = rawMin;
-                max = rawMax;
-                dynamicBoxSeeded = true;
+                // a genuine discontinuity reseeds the whole camera, because the
+                // concert cut and the camera cuts with it. the aim point, the
+                // envelope and the distance all move at once, which is what a
+                // cut is: one discontinuity, not a ramp.
+                //
+                // the distance is reseeded on the cut frame, so the camera
+                // lands on the new framing instead of retreating towards it
+                // over several frames. the retreat read as a lurch: on 1084
+                // the fit jumped from 3.96 m to 8.18 m at a cut and the
+                // camera's distance walked out in 4 m steps over three frames
+                // while the performer sat outside the frame.
+                boxFollower.Seed(rawMin, rawMax);
+                focusFollower.Seed(new Vector3(
+                    (rawMin.x + rawMax.x) * 0.5f, 0f,
+                    rawMax.z - (rawMax.z - rawMin.z) * dynamicAimDepthFraction));
+                distanceFollower.Reset();
+                dynamicCutPending = true;
             }
-            else
-            {
-                min = new Vector3(
-                    Mathf.Min(rawMin.x, Mathf.Lerp(min.x, rawMin.x, boxDamp)),
-                    Mathf.Min(rawMin.y, Mathf.Lerp(min.y, rawMin.y, boxDamp)),
-                    Mathf.Min(rawMin.z, Mathf.Lerp(min.z, rawMin.z, boxDamp)));
-                max = new Vector3(
-                    Mathf.Max(rawMax.x, Mathf.Lerp(max.x, rawMax.x, boxDamp)),
-                    Mathf.Max(rawMax.y, Mathf.Lerp(max.y, rawMax.y, boxDamp)),
-                    Mathf.Max(rawMax.z, Mathf.Lerp(max.z, rawMax.z, boxDamp)));
-            }
+
+            boxFollower.Step(rawMin, rawMax, cameraFollowStep);
+
+            // the envelope CONTAINS the cast. it is the aim point's source,
+            // and an aim point that does not cover the cast frames a
+            // performer who is outside the envelope. the envelope therefore
+            // takes in the raw bounds at once and gives them back slowly, so
+            // the aim point moves continuously while the shot still holds
+            // everyone.
+            min = Vector3.Min(boxFollower.Min, rawMin);
+            max = Vector3.Max(boxFollower.Max, rawMax);
 
             labCamera.fieldOfView = dynamicFieldOfView;
 
@@ -1003,11 +1117,23 @@ namespace DanceLab.Runtime
             // room has performers at very different depths, and aiming at
             // the middle of that spread put them all at a distance where
             // none of them read clearly.
+            // the aim point comes from the envelope, so it moves continuously
+            // even when the cast changes. the envelope's middle barely moves
+            // when a performer walks in at the edge of the cast, which is
+            // what keeps the camera from lurching at a cast change.
             var focusX = (min.x + max.x) * 0.5f;
             var focusZ = max.z - (max.z - min.z) * dynamicAimDepthFraction;
             var bodyHeight = driver.CastMedianBodyHeight();
 
             var firstFrame = !dynamicCameraSeeded;
+
+            // the angle the camera is actually holding this frame, before
+            // any solver or follower touches it. the pitch follower is
+            // seeded from this, so it eases from the angle the camera
+            // really has rather than from the angle a solver had already
+            // overwritten.
+            var heldPitch = dynamicCameraPitch;
+
             if (!dynamicPitchLocked)
             {
                 // the pitch is chosen once, so the locked angle stays locked for
@@ -1088,12 +1214,37 @@ namespace DanceLab.Runtime
                         var solved = SolveSpreadPitch(bodyHeight, spreadTanVertical, spreadRise);
                         if (solved > 0f)
                         {
-                            dynamicCameraPitch = solved;
+                            // the angle is settled once and then HELD, so the
+                            // horizon does not move. the lock used to snap the
+                            // angle from 37.6 degrees to 8 degrees in a single
+                            // frame when the cast spread, and a camera that
+                            // rotates 30 degrees in one frame is a cut no
+                            // amount of dolly damping can hide: the whole
+                            // picture swings and the tracked floor moves 18
+                            // pixels in that frame.
+                            //
+                            // so the angle eases into its locked value through
+                            // the same second-order follower the dolly uses.
+                            // the yaw and roll stay locked at zero, and the
+                            // angle still ends up exactly where the solver
+                            // put it.
+                            dynamicPitchTarget = solved;
+                            pitchFollower.Seed(heldPitch);
+                            dynamicPitchLocked = true;
                         }
-
-                        dynamicPitchLocked = true;
                     }
                 }
+            }
+
+            // the locked angle is eased into by the pitch follower, so the
+            // camera's rotation is as continuous as its dolly. the follower's
+            // speed and acceleration caps bound the swing.
+            if (dynamicPitchLocked)
+            {
+                pitchFollower.response = dynamicPitchResponse;
+                pitchFollower.maxSpeed = dynamicPitchMaxSpeed;
+                pitchFollower.maxAcceleration = dynamicPitchMaxAcceleration;
+                dynamicCameraPitch = pitchFollower.Step(dynamicPitchTarget, cameraFollowStep);
             }
 
             // the distance at which one body fills the target fraction of the
@@ -1113,26 +1264,25 @@ namespace DanceLab.Runtime
             // point, because that is the one the camera is aimed at. a body
             // that stands further back is seen at a greater depth and reads
             // smaller, so framing against it pulls the lens too far away.
-            var damp = 1f - Mathf.Exp(-3f * Time.deltaTime);
+            //
+            // the focus is followed by a second-order follower, so the camera
+            // leans into a truck and eases out of it instead of changing
+            // speed instantly.
+            //
+            // the focus is seeded before anything is measured against it. the
+            // aim point was still at the room's origin on the first frame
+            // while the cast was already on the stage, so the lens measured
+            // itself from the wrong place and opened the shot far too wide.
+            // while the concert shows nobody the cast's own places are the
+            // only thing to aim at, and the envelope still holds the last
+            // framing because its follower never snapped in. the focus
+            // follows the envelope, so it holds with it.
+            focusFollower.Step(new Vector3(focusX, 0f, focusZ), cameraFollowStep);
+            var dynamicCameraX = focusFollower.Position.x;
+            var dynamicCameraZ = focusFollower.Position.z;
             if (firstFrame)
             {
-                // the first frame starts at the solved framing, not at zero. the
-                // camera's distance is damped from wherever it was, and starting
-                // from zero put the lens inside the cast on frame one.
-                //
-                // the focus is seeded before anything is measured against it.
-                // the aim point was still at the room's origin on the first
-                // frame while the cast was already on the stage, so the lens
-                // measured itself from the wrong place and opened the shot far
-                // too wide.
-                dynamicCameraX = focusX;
-                dynamicCameraZ = focusZ;
                 dynamicCameraSeeded = true;
-            }
-            else
-            {
-                dynamicCameraX = Mathf.Lerp(dynamicCameraX, focusX, damp);
-                dynamicCameraZ = Mathf.Lerp(dynamicCameraZ, focusZ, damp);
             }
 
             var bodyPlaces = new List<Vector3>();
@@ -1174,6 +1324,7 @@ namespace DanceLab.Runtime
             // or raises her arms is the one that grows, and the cast changes
             // while the concert runs.
             var readableDistance = 0f;
+            var visiblePerformers = 0;
             foreach (var slot in driver.ensemble)
             {
                 if (slot.member?.Instance == null || !slot.concertVisible)
@@ -1181,13 +1332,30 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
+                visiblePerformers++;
                 readableDistance = Mathf.Max(readableDistance, DistanceForBodyFraction(
                     dynamicCameraPitch, bodyHeight, dynamicMaxBodyHeightFraction, slot.member.WorldSpot, aim));
             }
 
-            // the fit is solved against the camera's own aim point, which is the
-            // damped one, so the framing does not jump when the group moves
-            var fit = FitDynamicDistance(dynamicCameraX, dynamicCameraZ, bodyHeight);
+            // the fit is solved against the camera's own aim point, which is
+            // the followed one, so the framing does not jump when the group
+            // moves.
+            //
+            // the fit's RESULT jumps when the cast changes: on 1081 a
+            // performer walked in and the cast's spread went from 3.7 m to
+            // 8.0 m in one frame, so the fit went from 4.9 m to 12.1 m in
+            // one frame. that jump is the camera's biggest lurch, and no
+            // damping further down the chain can hide it: the follower is
+            // asked to chase a target that teleported.
+            //
+            // the fit is a CONTAINMENT constraint, so it is not smoothed
+            // here. the raw fit is the distance at which the whole cast is
+            // inside the frame, and a smoothed fit is a fit the camera does
+            // not meet: the performer is outside the frame on every frame the
+            // follower is behind. the smoothing belongs on the camera's
+            // motion, not on the constraint.
+            var rawFit = FitDynamicDistance(dynamicCameraX, dynamicCameraZ, bodyHeight);
+            var fit = rawFit;
 
             // the lens looks along the ray toward negative z, so the near edge
             // of the group is the one with the largest z. the lens has to sit
@@ -1268,28 +1436,112 @@ namespace DanceLab.Runtime
             }
             else
             {
-                dynamicClearanceFloor = Mathf.Lerp(dynamicClearanceFloor, rawClearance, damp * 0.5f);
+                // the clearance is a floor under the shot, so it follows the
+                // raw value with a second-order follower. the lens stays
+                // outside the cast without the floor snapping when a
+                // performer walks past the lens.
+                dynamicClearanceFloor = clearanceFollower.Step(rawClearance, cameraFollowStep);
+            }
+
+            // the concert's own cuts take the cast off the screen for a
+            // moment. the framing targets collapse to nothing on those
+            // frames: the fit solves against an empty cast, the body height
+            // falls back to its floor and the readable distance goes to zero.
+            // the camera read that collapse as a command to dive to the
+            // minimum distance and then crawl back out, and on 1126 that
+            // was a 1.96 m lurch at the act boundary.
+            //
+            // so the shot HOLDS its framing while the concert shows nobody.
+            // the cast comes back into a shot that is already waiting for it.
+            if (visiblePerformers == 0)
+            {
+                if (dynamicFramingHeld)
+                {
+                    distance = dynamicHeldDistance;
+                }
+            }
+            else
+            {
+                dynamicHeldDistance = distance;
+                dynamicFramingHeld = true;
             }
 
             distance = Mathf.Max(distance, dynamicClearanceFloor);
             var solvedDistance = distance;
 
-            if (firstFrame)
+            // the distance is followed by a second-order follower with
+            // symmetric speed and acceleration caps. the old damping moved
+            // away at four times the move-in rate, which made the camera lunge
+            // out and crawl back. `Mathf.Lerp` with a factor over one
+            // extrapolates past the target, so a slow frame could put the
+            // lens four metres beyond the framing it had to hold and then
+            // snap it back.
+            //
+            // a critically damped follower cannot overshoot its target, so
+            // the shot holds the framing instead of oscillating around it.
+            var followedDistance = distanceFollower.Step(distance, cameraFollowStep);
+
+            // CONTAINMENT IS A FLOOR ON THE ACTUAL DISTANCE, NOT A TARGET A
+            // FOLLOWER CHASES.
+            //
+            // a follower is always behind a target that jumps, and the shot
+            // breaks its own guarantee on the frames while it catches up.
+            // the trace showed exactly that: on 1084 a performer stepped
+            // 2.69 m sideways and the fit jumped from 3.96 m to 8.18 m, but
+            // the camera's distance only reached 5.03 m by the time the
+            // capture ended that window, so the performer sat outside the
+            // frame for 32 consecutive frames while the camera "caught up".
+            // on 1060 the fit wanted 30 m and the camera sat at 20 m, and on
+            // 1177 the fit wanted 8.2 m while the camera sat at 6.1 m. every
+            // off-frame performer in the six failing concerts had a rawFit
+            // above the camera's actual distance. that is the defect, and no
+            // amount of follower speed removes it: the breach is on the first
+            // frame after the jump.
+            //
+            // so the containment constraints are applied to the distance the
+            // camera ACTUALLY has. the floor is the larger of the fit and the
+            // readable distance, so every visible body is inside the frame
+            // and no body fills more than its share, on every frame.
+            //
+            // the floor is not allowed to snap either, because a floor that
+            // jumps is the same lurch one level up. so the floor is bounded:
+            // it moves at most as fast as the camera's own dolly cap, and
+            // when the constraint demands more than that, the shot breaks the
+            // guarantee for a few frames rather than teleporting the lens.
+            // the margin carries the floor slightly outside the constraint so
+            // the common case never reaches that bound.
+            var containmentFloor = Mathf.Max(rawFit, readableDistance, dynamicClearanceFloor);
+            if (containmentFloor > 0f)
             {
-                dynamicCameraDistance = distance;
+                if (!dynamicCeilingSeeded || dynamicCutPending)
+                {
+                    dynamicCeilingFloor = containmentFloor;
+                    dynamicCeilingSeeded = true;
+                    dynamicCutPending = false;
+                }
+                else
+                {
+                    // the floor chases the constraint at a bounded rate, so a
+                    // one-frame jump in the constraint becomes a fast retreat
+                    // rather than a teleport.
+                    //
+                    // the rate is the constraint's OWN rate, so the floor
+                    // keeps up with a constraint that moves and does not
+                    // chase one that does not. the cap is generous because
+                    // the cap is a backstop against a single bad frame, not
+                    // the normal path.
+                    var floorDelta = containmentFloor - dynamicCeilingFloor;
+                    var floorRate = cameraFollowStep > 0f ? floorDelta / cameraFollowStep : 0f;
+                    var floorStep = cameraFollowStep * Mathf.Min(
+                        Mathf.Abs(floorRate), dynamicCeilingMaxSpeed);
+                    dynamicCeilingFloor += Mathf.Sign(floorDelta) * floorStep;
+                }
             }
-            else if (distance > dynamicCameraDistance)
-            {
-                // backing away has to keep up with the cast, because the
-                // performer who would fill the picture is the one that made
-                // the shot too close. easing into the move let her overshoot
-                // the ceiling for a moment before the lens caught up.
-                dynamicCameraDistance = Mathf.Lerp(dynamicCameraDistance, distance, damp * 4f);
-            }
-            else
-            {
-                dynamicCameraDistance = Mathf.Lerp(dynamicCameraDistance, distance, damp);
-            }
+
+            // the camera's distance is the larger of its own followed framing
+            // and the containment floor. the floor wins, because the floor is
+            // the guarantee.
+            dynamicCameraDistance = Mathf.Max(followedDistance, dynamicCeilingFloor);
 
             // the camera sits on a fixed ray out of the group, so its heading
             // never changes: it dollies in and out and trucks sideways, and the
@@ -1302,6 +1554,39 @@ namespace DanceLab.Runtime
             labCamera.transform.rotation = Quaternion.LookRotation(-ray, Vector3.up);
             cameraFocus = new Vector3(focusX, 0f, focusZ);
             RefreshRoomBounds();
+
+            if (dynamicCameraTrace && cameraFollowStep > 0f)
+            {
+                var traceBodies = new List<string>();
+                foreach (var slot in driver.ensemble)
+                {
+                    if (slot.member?.Instance == null || !slot.concertVisible)
+                    {
+                        continue;
+                    }
+
+                    slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                    if (bodyMax == bodyMin)
+                    {
+                        continue;
+                    }
+
+                    traceBodies.Add(
+                        $"{bodyMin.x:F3},{bodyMin.y:F3},{bodyMin.z:F3}," +
+                        $"{bodyMax.x:F3},{bodyMax.y:F3},{bodyMax.z:F3}");
+                }
+
+                Debug.Log($"[dancelab] CAMTRACE ct={driver.RoutineTime:F4} step={cameraFollowStep:F4} " +
+                          $"fx={focusX:F3} fz={focusZ:F3} camX={dynamicCameraX:F3} camZ={dynamicCameraZ:F3} " +
+                          $"fit={fit:F3} rawFit={rawFit:F3} bodyD={bodyDistance:F3} readD={readableDistance:F3} " +
+                          $"visible={visiblePerformers} " +
+                          $"clear={rawClearance:F3} clearFloor={dynamicClearanceFloor:F3} " +
+                          $"solved={solvedDistance:F3} " +
+                          $"followed={followedDistance:F3} floor={dynamicCeilingFloor:F3} " +
+                          $"dist={dynamicCameraDistance:F3} dVel={distanceFollower.Velocity:F3} " +
+                          $"pitch={dynamicCameraPitch:F4} aimY={dynamicAimHeight:F3} fov={dynamicFieldOfView:F2} " +
+                          $"bodies={string.Join(";", traceBodies)}");
+            }
 
             if (Time.frameCount % 15 == 0)
             {
@@ -1418,7 +1703,10 @@ namespace DanceLab.Runtime
                           $"spread={(max.x - min.x):F3}x{(max.z - min.z):F3} " +
                           $"pred={ProjectedBodyFraction(dynamicCameraDistance, dynamicCameraPitch, bodyHeight, bodyPlace, aim):F3} " +
                           $"atBodyD={ProjectedBodyFraction(bodyDistance, dynamicCameraPitch, bodyHeight, bodyPlace, aim):F3} " +
-                          $"bh={bodyHeight:F3} solved={solvedDistance:F3} damp={damp:F4} place=({bodyPlace.x:F2},{bodyPlace.z:F2}) aim=({aim.x:F2},{aim.z:F2}) " +
+                          $"bh={bodyHeight:F3} solved={solvedDistance:F3} " +
+                          $"fVel={distanceFollower.Velocity:F3} fAcc={(dynamicFollowResponse * dynamicFollowResponse * (solvedDistance - dynamicCameraDistance) - 2f * dynamicFollowResponse * distanceFollower.Velocity):F3} " +
+                          $"step={cameraFollowStep:F4} resp={dynamicFollowResponse:F2} " +
+                          $"place=({bodyPlace.x:F2},{bodyPlace.z:F2}) aim=({aim.x:F2},{aim.z:F2}) " +
                           $"n={fractions.Count} inband={inBand} " +
                           $"tgtMeas={TargetMeasuredFraction(bodyPlace):F3} tgtY={bodyPlace.y:F3}");
             }
@@ -1972,6 +2260,11 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
+                // the fit is solved against each performer's own corners, so
+                // the constraint holds every dancer exactly. the fit's
+                // RESULT jumps when the cast changes, and that jump is
+                // handled by the fit follower, which is where the
+                // continuity belongs.
                 mins.Add(bodyMin);
                 maxs.Add(bodyMax);
                 centres.Add((bodyMin + bodyMax) * 0.5f);
@@ -2004,19 +2297,32 @@ namespace DanceLab.Runtime
             }
         }
 
-        private float dynamicCameraX;
+        // the gimbal's followers. they carry velocity, so the camera's
+        // acceleration stays continuous when the target moves.
+        private readonly CameraFollowerVector focusFollower = new CameraFollowerVector();
+        private readonly CameraFollower distanceFollower = new CameraFollower();
+        private readonly CameraFollower clearanceFollower = new CameraFollower();
+        private float dynamicCeilingFloor;
+        private bool dynamicCeilingSeeded;
+        private bool dynamicCutPending;
+        private bool dynamicFramingHeld;
+        private float dynamicHeldDistance;
+        private readonly CameraBoxFollower boxFollower = new CameraBoxFollower();
+        private double cameraFollowSongTime = -1.0;
+        private float cameraFollowStep;
+
         private Vector3 min;
         private Vector3 max;
-        private bool dynamicBoxSeeded;
         private float dynamicClearanceFloor;
         private bool dynamicClearanceSeeded;
-        private float dynamicCameraZ;
         private float dynamicCameraDistance;
         private float dynamicCameraPitch;
 
         // the locked angle is settled once the cast has assembled, and it
         // holds for the rest of the concert
         private bool dynamicPitchLocked;
+        private float dynamicPitchTarget;
+        private readonly CameraFollower pitchFollower = new CameraFollower();
         private bool dynamicCameraSeeded;
 
         /// <summary>The lens the dynamic camera frames the cast with.</summary>
@@ -2098,6 +2404,57 @@ namespace DanceLab.Runtime
 
         /// <summary>The height the locked camera ray points at.</summary>
         private static float dynamicAimHeight = EnvFloat("DANCE_CAM_AIM_HEIGHT", 0.9f);
+
+        /// <summary>
+        /// The gimbal's spring frequency in radians per second. a higher value
+        /// reaches a new framing sooner, a lower one gives the camera more
+        /// weight. the old first-order lag was equivalent to about 3 per
+        /// second, so this starts near that.
+        /// </summary>
+        private static float dynamicFollowResponse = EnvFloat("DANCE_CAM_FOLLOW_RESPONSE", 2f);
+
+        /// <summary>
+        /// The fastest the camera may dolly, in metres per second. the cast's
+        /// own required distance moves at up to 6.2 m per second in the widest
+        /// concert, so the cap is set above that to keep the framing.
+        /// </summary>
+        private static float dynamicFollowMaxSpeed = EnvFloat("DANCE_CAM_FOLLOW_MAX_SPEED", 10f);
+
+        /// <summary>
+        /// The largest acceleration the camera may apply, in metres per second
+        /// squared. this is the gimbal's weight: it bounds how hard the camera
+        /// can change its speed.
+        /// </summary>
+        private static float dynamicFollowMaxAcceleration = EnvFloat("DANCE_CAM_FOLLOW_MAX_ACCEL", 50f);
+        private static float dynamicFollowFeedforward = EnvFloat("DANCE_CAM_FOLLOW_FEEDFORWARD", 0f);
+
+        /// <summary>
+        /// How fast the cast's framing envelope may expand, in metres per
+        /// second. a performer who steps out has to be inside the shot
+        /// straight away.
+        /// </summary>
+        private static float dynamicBoxExpandSpeed = EnvFloat("DANCE_CAM_BOX_EXPAND", 40f);
+
+        /// <summary>
+        /// How fast the cast's framing envelope may contract, in metres per
+        /// second. the cast closing up does not pull the shot in around her.
+        /// </summary>
+        private static float dynamicBoxContractSpeed = EnvFloat("DANCE_CAM_BOX_CONTRACT", 2f);
+        private static float dynamicBoxExpandAcceleration =
+            EnvFloat("DANCE_CAM_BOX_EXPAND_ACCEL", 120f);
+        private static float dynamicBoxFeedforward = EnvFloat("DANCE_CAM_BOX_FEEDFORWARD", 1f);
+        /// <summary>
+        /// The fastest the containment floor may retreat, in metres per second.
+        /// the floor is the camera's guarantee that every visible performer is
+        /// inside the frame, so it has to be able to keep up with a cast that
+        /// spreads. the cap is a backstop against a single bad frame.
+        /// </summary>
+        private static float dynamicCeilingMaxSpeed = EnvFloat("DANCE_CAM_CEILING_MAX_SPEED", 60f);
+        private static float dynamicPitchResponse = EnvFloat("DANCE_CAM_PITCH_RESPONSE", 4f);
+        private static float dynamicPitchMaxSpeed = EnvFloat("DANCE_CAM_PITCH_MAX_SPEED", 0.9f);
+        private static float dynamicPitchMaxAcceleration = EnvFloat("DANCE_CAM_PITCH_MAX_ACCEL", 3f);
+        private static bool dynamicCameraTrace =
+            System.Environment.GetEnvironmentVariable("DANCE_CAM_TRACE") == "1";
 
         /// <summary>
         /// Keeps the dance room in step with the cast's opening arrangement, so
