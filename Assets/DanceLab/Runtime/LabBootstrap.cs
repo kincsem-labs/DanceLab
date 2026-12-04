@@ -1001,6 +1001,7 @@ namespace DanceLab.Runtime
                 pitchFollower.Reset();
                 dynamicCameraSeeded = false;
                 dynamicCeilingSeeded = false;
+                dynamicClearanceSeeded = false;
                 dynamicFramingHeld = false;
             }
             else
@@ -1069,51 +1070,92 @@ namespace DanceLab.Runtime
             // own follower absorbs it, so the camera's acceleration stays
             // continuous even when the cast changes size.
             //
-            // only the concert's own data cuts the camera here. the concert
+            // the concert's own data cuts the camera here. the concert
             // asks for a cut when it holds a formation key, takes a performer
             // out of its shot or puts one in, or switches a performer's
             // motion. a change in spread also happens when a performer walks,
             // and treating that as a cut makes the lens jump through ordinary
             // choreography.
-            // the camera is asked to aim twice for some frames, once from
-            // the late update and once from the capture's own step. the cut
-            // is consumed on the first call, so the camera reseeds once per
-            // cut instead of once per call.
+            //
+            // the cut is consumed once so it is logged once, but it does not
+            // reseed the camera. the camera prepares for the concert's next
+            // cut from the concert's own schedule, so the discontinuity costs
+            // the shot a smooth move instead of a teleport.
             var concertCut = driver.PoseHasFormationCut && VisiblePerformers(driver) > 0;
             if (concertCut)
             {
                 driver.ConsumeFormationCut();
-            }
+                if (dynamicCameraTrace)
+                {
+                    Debug.Log($"[dancelab] CAMCUT t={driver.RoutineTime:F3} reason={driver.PoseCutReason}");
+                }
 
-            if (concertCut)
-            {
-                // a genuine discontinuity reseeds the whole camera, because the
-                // concert cut and the camera cuts with it. the aim point, the
-                // envelope and the distance all move at once, which is what a
-                // cut is: one discontinuity, not a ramp.
-                //
-                // the distance is reseeded on the cut frame, so the camera
-                // lands on the new framing instead of retreating towards it
-                // over several frames. the retreat read as a lurch: on 1084
-                // the fit jumped from 3.96 m to 8.18 m at a cut and the
-                // camera's distance walked out in 4 m steps over three frames
-                // while the performer sat outside the frame.
+                // the concert cut on this frame, so the shot cuts with it. the
+                // camera lands on the cast that is already on stage and the
+                // containment floor starts from the new framing, so no dancer
+                // is left outside the picture for a frame.
                 boxFollower.Seed(rawMin, rawMax);
                 focusFollower.Seed(new Vector3(
                     (rawMin.x + rawMax.x) * 0.5f, 0f,
                     rawMax.z - (rawMax.z - rawMin.z) * dynamicAimDepthFraction));
                 distanceFollower.Reset();
-                // the clearance was measured against the cast the concert was
-                // showing before the cut. the cast in the picture has changed,
-                // so the old clearance belongs to a shot that is not on screen.
                 clearanceFollower.Reset();
                 dynamicClearanceSeeded = false;
                 dynamicCutPending = true;
+            }
+
+            // a genuine performer discontinuity is the one event that may cut
+            // the shot. the cut hides the change; smoothing across it would
+            // show the performer teleporting through the frame.
+            //
+            // ordinary movement never reaches this branch, so the camera keeps
+            // following the group continuously while the dancers walk.
+            var performerTeleport = driver.PoseHasPerformerTeleport && VisiblePerformers(driver) > 0;
+            if (performerTeleport)
+            {
+                driver.ConsumePerformerTeleport();
                 if (dynamicCameraTrace)
                 {
-                    Debug.Log($"[dancelab] CAMCUT t={driver.RoutineTime:F3} reason={driver.PoseCutReason}");
+                    Debug.Log($"[dancelab] CAMCUT t={driver.RoutineTime:F3} reason=performer-teleport");
+                }
+
+                // the shot cuts with the performer. the camera lands on the
+                // cast that is already on stage, so the place change happens
+                // across the cut instead of inside the shot.
+                boxFollower.Seed(rawMin, rawMax);
+                focusFollower.Seed(new Vector3(
+                    (rawMin.x + rawMax.x) * 0.5f, 0f,
+                    rawMax.z - (rawMax.z - rawMin.z) * dynamicAimDepthFraction));
+                distanceFollower.Reset();
+                clearanceFollower.Reset();
+                dynamicClearanceSeeded = false;
+                dynamicCutPending = true;
+            }
+
+            // the cast the concert will show at its next authored cut is
+            // known from the formation track and the motion schedule. the
+            // framing envelope takes that cast in before the cut lands, so
+            // the lens is already wide enough when the dancers arrive.
+            driver.TryGetUpcomingCut(
+                (float)songTime,
+                dynamicCutHorizon,
+                out _,
+                out var predictedCast);
+            var hasPredictedCast = predictedCast != null && predictedCast.Count > 0;
+            if (hasPredictedCast)
+            {
+                for (var i = 0; i < predictedCast.Count; i++)
+                {
+                    var place = predictedCast[i];
+                    rawMin = Vector3.Min(rawMin, place);
+                    rawMax = Vector3.Max(rawMax, place);
                 }
             }
+
+            CollectPredictedBounds(
+                predictedCast,
+                driver.CastMedianBodyHeight(),
+                hasPredictedCast);
 
             boxFollower.Step(rawMin, rawMax, cameraFollowStep);
 
@@ -1355,6 +1397,22 @@ namespace DanceLab.Runtime
                 visiblePerformers++;
                 readableDistance = Mathf.Max(readableDistance, DistanceForBodyFraction(
                     dynamicCameraPitch, bodyHeight, dynamicMaxBodyHeightFraction, slot.member.WorldSpot, aim));
+            }
+
+            // the cast that will arrive at the concert's next authored cut is
+            // held under the same ceiling, so a performer who lands close to
+            // the lens does not grow past the frame's share.
+            if (hasPredictedCast)
+            {
+                for (var i = 0; i < predictedCast.Count; i++)
+                {
+                    readableDistance = Mathf.Max(readableDistance, DistanceForBodyFraction(
+                        dynamicCameraPitch,
+                        bodyHeight,
+                        dynamicMaxBodyHeightFraction,
+                        predictedCast[i],
+                        aim));
+                }
             }
 
             // the fit is solved against the camera's own aim point, which is
@@ -1605,6 +1663,8 @@ namespace DanceLab.Runtime
                           $"followed={followedDistance:F3} floor={dynamicCeilingFloor:F3} " +
                           $"dist={dynamicCameraDistance:F3} dVel={distanceFollower.Velocity:F3} " +
                           $"pitch={dynamicCameraPitch:F4} aimY={dynamicAimHeight:F3} fov={dynamicFieldOfView:F2} " +
+                          $"pred={predictedCentres.Count} " +
+                          $"predMin={FormatBounds(predictedMins)} predMax={FormatBounds(predictedMaxs)} " +
                           $"bodies={string.Join(";", traceBodies)}");
             }
 
@@ -2233,7 +2293,92 @@ namespace DanceLab.Runtime
                 }
             }
 
+            // the cast that will arrive at the concert's next authored cut is
+            // held by the same fit, so the lens is already far enough back when
+            // the cut lands.
+            for (var i = 0; i < predictedCentres.Count; i++)
+            {
+                for (var corner = 0; corner < 8; corner++)
+                {
+                    var cornerPoint = new Vector3(
+                        (corner & 1) == 0 ? predictedMins[i].x : predictedMaxs[i].x,
+                        (corner & 2) == 0 ? predictedMins[i].y : predictedMaxs[i].y,
+                        (corner & 4) == 0 ? predictedMins[i].z : predictedMaxs[i].z);
+                    var offset = cornerPoint - focus;
+                    var cornerK = offset.y * Mathf.Sin(dynamicCameraPitch) +
+                                  offset.z * Mathf.Cos(dynamicCameraPitch);
+                    var cornerSide = Mathf.Abs(offset.x);
+                    var cornerUp = Mathf.Abs(offset.y * -Mathf.Cos(dynamicCameraPitch) +
+                                             offset.z * Mathf.Sin(dynamicCameraPitch));
+
+                    if (tanHorizontal > 0.001f)
+                    {
+                        required = Mathf.Max(required, cornerK + cornerSide / (tanHorizontal * widthFill));
+                    }
+
+                    if (tanVertical > 0.001f)
+                    {
+                        required = Mathf.Max(required, cornerK + cornerUp / (tanVertical * heightFill));
+                    }
+                }
+            }
+
             return required;
+        }
+
+        private static string FormatBounds(List<Vector3> bounds)
+        {
+            if (bounds == null || bounds.Count == 0)
+            {
+                return "-";
+            }
+
+            var min = bounds[0];
+            var max = bounds[0];
+            for (var i = 1; i < bounds.Count; i++)
+            {
+                min = Vector3.Min(min, bounds[i]);
+                max = Vector3.Max(max, bounds[i]);
+            }
+
+            return $"{min.x:F1},{min.z:F1}..{max.x:F1},{max.z:F1}";
+        }
+
+        /// <summary>
+        /// Turns the concert's predicted future places into body-sized bounds,
+        /// so the fit solver can hold the cast that will arrive at the next
+        /// cut before the cut lands.
+        /// </summary>
+        private void CollectPredictedBounds(
+            List<Vector3> predictedPlaces,
+            float bodyHeight,
+            bool hasPrediction)
+        {
+            predictedMins.Clear();
+            predictedMaxs.Clear();
+            predictedCentres.Clear();
+            if (!hasPrediction || predictedPlaces == null || predictedPlaces.Count == 0)
+            {
+                return;
+            }
+
+            var halfHeight = Mathf.Max(0.1f, bodyHeight * 0.5f);
+            var halfWidth = Mathf.Max(0.1f, bodyHeight * dynamicBodyWidthShare * 0.5f);
+            for (var i = 0; i < predictedPlaces.Count; i++)
+            {
+                var place = predictedPlaces[i];
+                var bodyMin = new Vector3(
+                    place.x - halfWidth,
+                    0f,
+                    place.z - halfWidth);
+                var bodyMax = new Vector3(
+                    place.x + halfWidth,
+                    halfHeight * 2f,
+                    place.z + halfWidth);
+                predictedMins.Add(bodyMin);
+                predictedMaxs.Add(bodyMax);
+                predictedCentres.Add((bodyMin + bodyMax) * 0.5f);
+            }
         }
 
         /// <summary>
@@ -2330,6 +2475,10 @@ namespace DanceLab.Runtime
         private readonly CameraBoxFollower boxFollower = new CameraBoxFollower();
         private double cameraFollowSongTime = -1.0;
         private float cameraFollowStep;
+
+        private readonly List<Vector3> predictedMins = new List<Vector3>();
+        private readonly List<Vector3> predictedMaxs = new List<Vector3>();
+        private readonly List<Vector3> predictedCentres = new List<Vector3>();
 
         private Vector3 min;
         private Vector3 max;
@@ -2464,12 +2613,19 @@ namespace DanceLab.Runtime
             EnvFloat("DANCE_CAM_BOX_EXPAND_ACCEL", 120f);
         private static float dynamicBoxFeedforward = EnvFloat("DANCE_CAM_BOX_FEEDFORWARD", 1f);
         /// <summary>
+        /// How far ahead the camera looks for the concert's next authored cut.
+        /// the formation track and the motion schedule are the concert's own
+        /// data, so the camera can prepare for a cut without a future frame.
+        /// </summary>
+        private static float dynamicCutHorizon = EnvFloat("DANCE_CAM_CUT_HORIZON", 1f);
+
+        /// <summary>
         /// The fastest the containment floor may retreat, in metres per second.
         /// the floor is the camera's guarantee that every visible performer is
         /// inside the frame, so it has to be able to keep up with a cast that
         /// spreads. the cap is a backstop against a single bad frame.
         /// </summary>
-        private static float dynamicCeilingMaxSpeed = EnvFloat("DANCE_CAM_CEILING_MAX_SPEED", 60f);
+        private static float dynamicCeilingMaxSpeed = EnvFloat("DANCE_CAM_CEILING_MAX_SPEED", 30f);
         private static float dynamicPitchResponse = EnvFloat("DANCE_CAM_PITCH_RESPONSE", 4f);
         private static float dynamicPitchMaxSpeed = EnvFloat("DANCE_CAM_PITCH_MAX_SPEED", 0.9f);
         private static float dynamicPitchMaxAcceleration = EnvFloat("DANCE_CAM_PITCH_MAX_ACCEL", 3f);

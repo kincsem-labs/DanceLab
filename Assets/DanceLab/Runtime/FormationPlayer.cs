@@ -341,6 +341,48 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Returns the changes of visibility the concert asked for in one group,
+        /// within a time window. a visibility change puts a performer into or
+        /// takes her out of the concert's shot, so the camera has to be ready
+        /// for the cast that the shot will contain.
+        /// </summary>
+        public List<FormationCut> ShotChangesIn(string group, float fromTime, float toTime)
+        {
+            var changes = new List<FormationCut>();
+            List<FormationKey> keys;
+            if (!tracks.TryGetValue(group ?? "", out keys) || keys.Count < 2)
+            {
+                return changes;
+            }
+
+            for (var i = 1; i < keys.Count; i++)
+            {
+                var previous = keys[i - 1];
+                var current = keys[i];
+                if (current.time < fromTime || current.time > toTime)
+                {
+                    continue;
+                }
+
+                if (previous.visible == current.visible)
+                {
+                    continue;
+                }
+
+                changes.Add(new FormationCut
+                {
+                    frame = current.frame,
+                    time = current.time,
+                    from = previous.Position(),
+                    to = current.Position(),
+                    distance = Vector3.Distance(previous.Position(), current.Position())
+                });
+            }
+
+            return changes;
+        }
+
+        /// <summary>
         /// True when the group's track carries meaningful facing data. Some
         /// formations leave rotY at zero on every key, which is indistinguishable
         /// from a genuine frontal stance, so those tracks cannot be trusted as a

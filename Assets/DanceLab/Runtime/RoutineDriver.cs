@@ -142,6 +142,11 @@ namespace DanceLab.Runtime
         private readonly Dictionary<string, Vector3> rootOffsets =
             new Dictionary<string, Vector3>();
 
+        private readonly Dictionary<string, Transform> rootProbes =
+            new Dictionary<string, Transform>();
+
+        private GameObject rootProbeHost;
+
         private const string RootBone = "Position";
 
         /// <summary>Dance room bounds, read from the window size at runtime.</summary>
@@ -908,6 +913,45 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Reads a clip's root with one reusable probe per clip, so the camera
+        /// can predict the future cast every frame without allocating a probe
+        /// for every performer and every sample.
+        /// </summary>
+        private Vector3 SampleRootPositionCached(AnimationClip clip, float clipTime, bool loop)
+        {
+            if (clip == null)
+            {
+                return Vector3.zero;
+            }
+
+            if (!rootProbes.TryGetValue(clip.name, out var probe))
+            {
+                if (rootProbeHost == null)
+                {
+                    rootProbeHost = new GameObject("RootProbeHost");
+                }
+
+                var host = new GameObject(clip.name);
+                host.transform.SetParent(rootProbeHost.transform, false);
+                probe = new GameObject(RootBone).transform;
+                probe.SetParent(host.transform, false);
+                rootProbes[clip.name] = probe;
+            }
+
+            clip.SampleAnimation(probe.parent.gameObject, ClipSampleTime(clip, clipTime, loop));
+            return probe.localPosition;
+        }
+
+        private void OnDestroy()
+        {
+            if (rootProbeHost != null)
+            {
+                Destroy(rootProbeHost);
+                rootProbeHost = null;
+            }
+        }
+
+        /// <summary>
         /// How far the clip's own root track travels, measured from the clip's
         /// opening root value. This is the dancer's walk, so it is read from the
         /// clip and not from a guessed distance. The sweep is limited to the
@@ -1016,6 +1060,31 @@ namespace DanceLab.Runtime
             PoseHasFormationCut = false;
         }
 
+        /// <summary>
+        /// True when a performer changed place in one frame. This is the only
+        /// discontinuity the camera is allowed to cut on. Ordinary movement
+        /// never sets it.
+        /// </summary>
+        public bool PoseHasPerformerTeleport { get; private set; }
+
+        /// <summary>
+        /// Records a performer's one-frame place change. The camera cuts on
+        /// this because a cut hides the change; smoothing across it would show
+        /// the performer teleporting through the shot.
+        /// </summary>
+        private void NotePerformerTeleport()
+        {
+            PoseHasPerformerTeleport = true;
+        }
+
+        /// <summary>
+        /// Takes the performer discontinuity, so the camera cuts on it once.
+        /// </summary>
+        public void ConsumePerformerTeleport()
+        {
+            PoseHasPerformerTeleport = false;
+        }
+
         public void ApplyPose()
         {
             if (routine == null || routine.segments.Count == 0 || rig == null)
@@ -1024,6 +1093,7 @@ namespace DanceLab.Runtime
             }
 
             PoseHasFormationCut = false;
+            PoseHasPerformerTeleport = false;
             PoseCutReason = string.Empty;
             poseCutReasons.Clear();
 
@@ -2032,6 +2102,144 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Returns the concert's next discontinuity within a horizon, together
+        /// with the cast the camera will need to hold when it lands. The
+        /// concert's own formation track and motion schedule are enough to
+        /// know both, so the camera can prepare before the cut instead of
+        /// correcting after it.
+        /// </summary>
+        public bool TryGetUpcomingCut(
+            float fromTime,
+            float horizon,
+            out float cutTime,
+            out List<Vector3> castAtCut)
+        {
+            cutTime = float.MaxValue;
+            castAtCut = null;
+            if (routine == null || ensemble.Count == 0)
+            {
+                return false;
+            }
+
+            var toTime = fromTime + Mathf.Max(0f, horizon);
+            var hasCut = false;
+
+            foreach (var slot in ensemble)
+            {
+                if (slot?.slotGroup == null)
+                {
+                    continue;
+                }
+
+                var cuts = formation.CutsIn(slot.slotGroup, fromTime, toTime);
+                foreach (var cut in cuts)
+                {
+                    if (cut.time < cutTime)
+                    {
+                        cutTime = cut.time;
+                        hasCut = true;
+                    }
+                }
+
+                var shotChanges = formation.ShotChangesIn(slot.slotGroup, fromTime, toTime);
+                foreach (var change in shotChanges)
+                {
+                    if (change.time < cutTime)
+                    {
+                        cutTime = change.time;
+                        hasCut = true;
+                    }
+                }
+            }
+
+            foreach (var slot in ensemble)
+            {
+                if (slot?.segments == null)
+                {
+                    continue;
+                }
+
+                for (var i = 1; i < slot.segments.Count; i++)
+                {
+                    var previous = slot.segments[i - 1];
+                    var current = slot.segments[i];
+                    if (current.clip == previous.clip)
+                    {
+                        continue;
+                    }
+
+                    var switchTime = current.start / Mathf.Max(1f, routine.timelineHz);
+                    if (switchTime < fromTime || switchTime > toTime)
+                    {
+                        continue;
+                    }
+
+                    if (switchTime < cutTime)
+                    {
+                        cutTime = switchTime;
+                        hasCut = true;
+                    }
+                }
+            }
+
+            if (!hasCut)
+            {
+                return false;
+            }
+
+            CollectPredictedPlaces(cutTime + 1f / 60f, castAtCut);
+            return castAtCut != null && castAtCut.Count > 0;
+        }
+
+        /// <summary>
+        /// Predicts where the concert's visible performers will stand at a
+        /// future song time, using the measured composition rule: the
+        /// scheduled clip root plus the concert's formation track.
+        /// </summary>
+        public void CollectPredictedPlaces(float time, List<Vector3> output)
+        {
+            if (output == null)
+            {
+                return;
+            }
+
+            output.Clear();
+            if (routine == null || ensemble.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var slot in ensemble)
+            {
+                if (slot?.member == null || slot.slotGroup == null)
+                {
+                    continue;
+                }
+
+                var segment = slot.SegmentAt(time, routine.timelineHz, out var clipTime);
+                var clipIndex = IndexOfClip(segment.clip);
+                if (clipIndex < 0 || clips == null || clipIndex >= clips.Length || clips[clipIndex] == null)
+                {
+                    continue;
+                }
+
+                if (!formation.Evaluate(slot.slotGroup, time, out var formationPosition,
+                        out _, out var visible) || !visible)
+                {
+                    continue;
+                }
+
+                var clipRoot = SampleRootPositionCached(
+                    clips[clipIndex], (float)clipTime, segment.loop);
+                var world = new Vector3(
+                    clipRoot.x + formationPosition.x,
+                    0f,
+                    clipRoot.z + formationPosition.z);
+                output.Add(ClampToDanceRoom(world));
+            }
+        }
+
+        /// <summary>
         /// Keeps the performer inside the dance room after the clip's root
         /// track has run. The worksheet's stage spot is where the slot stands
         /// and the clip's travel rides on top of it, so the room clamp runs on
@@ -2158,6 +2366,18 @@ namespace DanceLab.Runtime
                         var before = currPos;
                         var clamped = ClampMemberToRoom(member, currPos);
                         var correction = clamped - currPos;
+
+                        // a jump that the room itself repairs is not a visible
+                        // teleport: the performer is held at the edge of the
+                        // room and the correction rides on top of the clip's
+                        // root every frame. only a change of place that stays
+                        // inside the room reaches the picture, so only that
+                        // one may cut the shot.
+                        if (correction.sqrMagnitude <= 0.000001f)
+                        {
+                            NotePerformerTeleport();
+                        }
+
                         member.SetRootCorrection(correction);
                         member.BindRoot.position = clamped;
                         Debug.Log($"[dancelab] TELEPORT member={member.bodyBundleName} delta={delta:F3} " +
