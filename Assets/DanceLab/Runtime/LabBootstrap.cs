@@ -1070,17 +1070,13 @@ namespace DanceLab.Runtime
             // own follower absorbs it, so the camera's acceleration stays
             // continuous even when the cast changes size.
             //
-            // the concert's own data cuts the camera here. the concert
-            // asks for a cut when it holds a formation key, takes a performer
-            // out of its shot or puts one in, or switches a performer's
-            // motion. a change in spread also happens when a performer walks,
-            // and treating that as a cut makes the lens jump through ordinary
-            // choreography.
-            //
-            // the cut is consumed once so it is logged once, but it does not
-            // reseed the camera. the camera prepares for the concert's next
-            // cut from the concert's own schedule, so the discontinuity costs
-            // the shot a smooth move instead of a teleport.
+            // the concert's cut is a change in its own staging, not a change of
+            // shot for this camera. this camera is ours, so it keeps its framing
+            // and glides across the change instead of reseeding the box, the
+            // focus, the dolly and the clearance floor, which is what made the
+            // lens jump. the discontinuity is consumed here so it is logged
+            // once, and the framing envelope widens toward the cast the concert
+            // will show next from its own schedule.
             var concertCut = driver.PoseHasFormationCut && VisiblePerformers(driver) > 0;
             if (concertCut)
             {
@@ -1089,27 +1085,10 @@ namespace DanceLab.Runtime
                 {
                     Debug.Log($"[dancelab] CAMCUT t={driver.RoutineTime:F3} reason={driver.PoseCutReason}");
                 }
-
-                // the concert cut on this frame, so the shot cuts with it. the
-                // camera lands on the cast that is already on stage and the
-                // containment floor starts from the new framing, so no dancer
-                // is left outside the picture for a frame.
-                boxFollower.Seed(rawMin, rawMax);
-                focusFollower.Seed(new Vector3(
-                    (rawMin.x + rawMax.x) * 0.5f, 0f,
-                    rawMax.z - (rawMax.z - rawMin.z) * dynamicAimDepthFraction));
-                distanceFollower.Reset();
-                clearanceFollower.Reset();
-                dynamicClearanceSeeded = false;
-                dynamicCutPending = true;
             }
 
-            // a genuine performer discontinuity is the one event that may cut
-            // the shot. the cut hides the change; smoothing across it would
-            // show the performer teleporting through the frame.
-            //
-            // ordinary movement never reaches this branch, so the camera keeps
-            // following the group continuously while the dancers walk.
+            // a performer discontinuity is repaired where the performer is
+            // posed, so the camera never has to hide one with a cut.
             var performerTeleport = driver.PoseHasPerformerTeleport && VisiblePerformers(driver) > 0;
             if (performerTeleport)
             {
@@ -1118,18 +1097,6 @@ namespace DanceLab.Runtime
                 {
                     Debug.Log($"[dancelab] CAMCUT t={driver.RoutineTime:F3} reason=performer-teleport");
                 }
-
-                // the shot cuts with the performer. the camera lands on the
-                // cast that is already on stage, so the place change happens
-                // across the cut instead of inside the shot.
-                boxFollower.Seed(rawMin, rawMax);
-                focusFollower.Seed(new Vector3(
-                    (rawMin.x + rawMax.x) * 0.5f, 0f,
-                    rawMax.z - (rawMax.z - rawMin.z) * dynamicAimDepthFraction));
-                distanceFollower.Reset();
-                clearanceFollower.Reset();
-                dynamicClearanceSeeded = false;
-                dynamicCutPending = true;
             }
 
             // the cast the concert will show at its next authored cut is
@@ -2747,6 +2714,85 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// The white and grey checkerboard the practice floor is painted with.
+        /// The texture is generated at runtime, so no game-owned asset enters
+        /// the build, and it carries one square per metre across the floor's
+        /// own size. The room shader does not honour a texture scale, so the
+        /// pattern is baked into the texture instead of tiled by the material.
+        /// </summary>
+        private static Material GetCheckerMaterial(Shader shader, int cellsX, int cellsZ)
+        {
+            if (shader == null)
+            {
+                return null;
+            }
+
+            const int pixelsPerCell = 8;
+            var texWidth = Mathf.Max(1, cellsX) * pixelsPerCell;
+            var texHeight = Mathf.Max(1, cellsZ) * pixelsPerCell;
+            if (checkerMaterial != null && checkerMaterial.shader == shader &&
+                checkerTexture != null && checkerTexture.width == texWidth &&
+                checkerTexture.height == texHeight)
+            {
+                return checkerMaterial;
+            }
+
+            if (checkerTexture != null)
+            {
+                Destroy(checkerTexture);
+            }
+
+            var tex = new Texture2D(texWidth, texHeight, TextureFormat.RGB24, false)
+            {
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear
+            };
+
+            for (var y = 0; y < tex.height; y++)
+            {
+                for (var x = 0; x < tex.width; x++)
+                {
+                    var cx = x / pixelsPerCell % 2;
+                    var cy = y / pixelsPerCell % 2;
+                    var shade = (cx + cy) % 2 == 0 ? 235 : 214;
+                    var value = shade / 255f;
+                    tex.SetPixel(x, y, new Color(value, value, value, 1f));
+                }
+            }
+            tex.Apply();
+
+            var material = checkerMaterial;
+            if (material == null || material.shader != shader)
+            {
+                material = new Material(shader);
+                checkerMaterial = material;
+            }
+            if (material.HasProperty("_BaseMap"))
+            {
+                material.SetTexture("_BaseMap", tex);
+                material.SetTextureScale("_BaseMap", Vector2.one);
+            }
+            if (material.HasProperty("_MainTex"))
+            {
+                material.SetTexture("_MainTex", tex);
+                material.SetTextureScale("_MainTex", Vector2.one);
+            }
+            if (material.HasProperty("_BaseColor"))
+            {
+                material.SetColor("_BaseColor", Color.white);
+            }
+            if (material.HasProperty("_Color"))
+            {
+                material.SetColor("_Color", Color.white);
+            }
+            checkerTexture = tex;
+            return material;
+        }
+
+        private static Material checkerMaterial;
+        private static Texture2D checkerTexture;
+
+        /// <summary>
         /// Draws a simple wire room so the dance-room bounds are visible in 3D:
         /// a floor quad plus four low walls, resized whenever the window or the
         /// camera framing changes the room.
@@ -2812,6 +2858,15 @@ namespace DanceLab.Runtime
             var wallMat = new Material(mat);
             Tint(wallMat, new Color(0.34f, 0.34f, 0.38f, 1f));
 
+            // the practice floor is a white and grey checkerboard, so a dancer's
+            // place on the floor and the room's own scale are easy to read
+            var cellsX = Mathf.CeilToInt(w);
+            var cellsZ = Mathf.CeilToInt(d);
+            var checkerMat = GetCheckerMaterial(shader, cellsX, cellsZ);
+            var floorMat = checkerMat != null ? checkerMat : mat;
+            Debug.Log($"[dancelab] ROOM_FLOOR shader={shader.name} checker={checkerMat != null} " +
+                      $"cells=({cellsX},{cellsZ}) size=({w:F1},{d:F1})");
+
             GameObject Part(PrimitiveType type, Vector3 pos, Vector3 scale, Material material)
             {
                 var go = GameObject.CreatePrimitive(type);
@@ -2837,7 +2892,12 @@ namespace DanceLab.Runtime
             // the walls are tall enough to read as a room from the audience
             // distance, which is a fraction of the room's own size
             var wallH = Mathf.Max(4f, d * 0.25f);
-            var floor = Part(PrimitiveType.Cube, new Vector3(cx, 0f, cz), new Vector3(w, 0.05f, d), mat);
+            // the floor is a plane, not a cube: the cube's mesh gives every face
+            // its own slice of the texture atlas, which stretches the checker
+            // into one giant square. a plane maps the whole texture across its
+            // face, so the baked pattern lands at one square per metre.
+            var floor = Part(PrimitiveType.Plane, new Vector3(cx, 0.03f, cz),
+                             new Vector3(w / 10f, 1f, d / 10f), floorMat);
             // a wall on the camera's side of the room sits between the camera and
             // the dancers and hides them, so only the far walls are drawn
             var camPos = labCamera != null ? labCamera.transform.position : Vector3.zero;

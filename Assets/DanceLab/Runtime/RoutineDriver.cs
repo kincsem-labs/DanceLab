@@ -705,6 +705,7 @@ namespace DanceLab.Runtime
                 slot.activeClip = null;
                 slot.activeSegmentHead = int.MinValue;
                 slot.activeSegmentStart = int.MinValue;
+
             }
 
             if (proxyA != null)
@@ -1562,8 +1563,6 @@ namespace DanceLab.Runtime
             }
 
             places.Clear();
-            var offCamera = new List<Vector3>();
-            var shown = 0;
             foreach (var slot in ensemble)
             {
                 if (slot.member?.Instance == null)
@@ -1571,37 +1570,21 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
-                // a performer the concert has walked off camera is still in the
-                // room, but she does not set the shot. when the concert shows
-                // nobody the whole cast is framed, so the room is never empty.
+                // the room renders the whole cast on every frame, so the whole
+                // cast sets the shot. the concert's own shot list only picks
+                // who the official film was showing, and following it here
+                // zoomed the lens onto a subset while the rest of the rendered
+                // cast drifted out of the frame.
                 var inLane = placementMode == PlacementMode.FixedLane && slot.hasLaneMark;
                 var place = inLane
                     ? slot.laneMark + slot.member.TravelFromStart
                     : slot.member.WorldSpot;
-                if (slot.concertVisible)
-                {
-                    places.Add(place);
-                    shown++;
-                }
-                else
-                {
-                    offCamera.Add(place);
-                }
+                places.Add(place);
             }
 
-            if (shown == 0)
+            if (places.Count == 0)
             {
-                // the concert shows nobody on those frames, so the off-camera
-                // cast does not set the shot. the camera HOLDS its framing
-                // across the gap, and the cast comes back into a shot that is
-                // already waiting for it.
-                //
-                // the fallback used to hand the off-camera cast to the
-                // camera's aim point, and that moved the aim point 18 m in one
-                // frame: the performers were off camera, so the camera
-                // panned to a cast nobody could see. the cut and the pan
-                // together were the largest moves in the capture.
-                places.Add(offCamera.Count > 0 ? offCamera[0] : Vector3.zero);
+                places.Add(Vector3.zero);
             }
         }
 
@@ -1746,6 +1729,7 @@ namespace DanceLab.Runtime
             }
         }
 
+
         /// <summary>
         /// Places one ensemble member where the concert's own formation track puts
         /// her at this instant. Falls back to her fixed slot when the routine ships
@@ -1783,21 +1767,21 @@ namespace DanceLab.Runtime
             else if (found)
             {
                 slot.hasPrevAuthoredFormation = false;
-                // the concert's "hidden" flag means off the camera's perspective,
-                // not off stage. a hidden key's position is often the game's
-                // shared off-stage marker rather than a place, so the dancer
-                // holds the last place she was seen at. before she has been
-                // seen at all she holds the room's own mark for her slot, which
-                // is where the concert put her in the first place.
-                if (slot.hasLastShown)
+                var hiddenSpot = new Vector3(pos.x, 0f, pos.z);
+                // a hidden key far from the origin is a real place the concert
+                // parked her at while she is off camera, so she keeps tracking it
+                // invisibly and reappears without a jump. only the origin collapse
+                // is the game's shared off-stage marker, which is not a place.
+                if (hiddenSpot.sqrMagnitude > 0.01f)
+                {
+                    target = hiddenSpot;
+                }
+                else if (slot.hasLastShown)
                 {
                     target = slot.lastShown;
                 }
                 else
                 {
-                    // the room's own mark for her slot, measured from the
-                    // arrangement the visible dancers make, so she stands where
-                    // the room's line is while the concert has not placed her
                     target = slot.hasLaneMark
                         ? openingArrangementCentre + new Vector3(slot.laneMark.x, 0f, slot.laneMark.z)
                         : target;
@@ -1822,8 +1806,9 @@ namespace DanceLab.Runtime
             // back by that offset, so the composed world spot is the authored
             // place plus the clip's own root, which is the concert's rule.
             var local = member.Instance.transform.localPosition;
+            var authoredHost = new Vector3(target.x - local.x, target.y, target.z - local.z);
             member.MoveSlot(target);
-            host.position = new Vector3(target.x - local.x, target.y, target.z - local.z);
+            host.position = authoredHost;
             host.rotation = Quaternion.Euler(0f, rotY, 0f);
 
             // the concert hides a performer outright when she leaves the shot, and
@@ -2008,7 +1993,11 @@ namespace DanceLab.Runtime
             // floor, because a hidden key never holds a dancer in the air.
             if (!formVisible && slot.hasLastShown)
             {
-                formPos = new Vector3(slot.lastShown.x, 0f, slot.lastShown.z);
+                var hiddenSpot = new Vector3(formPos.x, 0f, formPos.z);
+                if (hiddenSpot.sqrMagnitude <= 0.01f)
+                {
+                    formPos = new Vector3(slot.lastShown.x, 0f, slot.lastShown.z);
+                }
             }
 
             // the clip has just written its root Position curve onto the node
@@ -2023,8 +2012,8 @@ namespace DanceLab.Runtime
             // root happened to point, which spread the cast far wider than the
             // concert ever staged it.
             var stagePosition = formPos;
-            slot.member.transform.position = stagePosition;
             slot.member.MoveSlot(stagePosition);
+            slot.member.transform.position = stagePosition;
             slot.formationOffset = formPos;
             slot.hasFormationOffset = true;
 
