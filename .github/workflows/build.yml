@@ -2,6 +2,9 @@ name: Build and release Windows player
 
 on:
   push:
+    branches:
+      - experimental
+      - stable
     tags:
       - "v*"
       - "experimental"
