@@ -1608,7 +1608,7 @@ namespace DanceLab.Runtime
                 var inLane = placementMode == PlacementMode.FixedLane && slot.hasLaneMark;
                 var place = inLane
                     ? slot.laneMark + slot.member.TravelFromStart
-                    : slot.member.WorldSpot;
+                    : slot.member.CoreCentre;
                 places.Add(place);
             }
 

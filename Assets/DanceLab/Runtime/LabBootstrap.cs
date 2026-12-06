@@ -1367,7 +1367,7 @@ namespace DanceLab.Runtime
 
                 visiblePerformers++;
                 readableDistance = Mathf.Max(readableDistance, DistanceForBodyFraction(
-                    dynamicCameraPitch, bodyHeight, dynamicMaxBodyHeightFraction, slot.member.WorldSpot, aim));
+                    dynamicCameraPitch, bodyHeight, dynamicMaxBodyHeightFraction, slot.member.CoreCentre, aim));
             }
 
             // the cast that will arrive at the concert's next authored cut is
@@ -1467,7 +1467,7 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
-                slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                slot.member.MeasureCoreBody(out var bodyMin, out var bodyMax);
                 if (bodyMax == bodyMin)
                 {
                     continue;
@@ -1620,7 +1620,7 @@ namespace DanceLab.Runtime
                         continue;
                     }
 
-                    slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                    slot.member.MeasureCoreBody(out var bodyMin, out var bodyMax);
                     if (bodyMax == bodyMin)
                     {
                         continue;
@@ -1628,7 +1628,8 @@ namespace DanceLab.Runtime
 
                     traceBodies.Add(
                         $"{bodyMin.x:F3},{bodyMin.y:F3},{bodyMin.z:F3}," +
-                        $"{bodyMax.x:F3},{bodyMax.y:F3},{bodyMax.z:F3}");
+                        $"{bodyMax.x:F3},{bodyMax.y:F3},{bodyMax.z:F3} " +
+                        $"core={slot.member.CoreCentre.x:F3},{slot.member.CoreCentre.z:F3}");
                 }
 
                 Debug.Log($"[dancelab] CAMTRACE ct={driver.RoutineTime:F4} step={cameraFollowStep:F4} " +
@@ -1668,7 +1669,7 @@ namespace DanceLab.Runtime
                         continue;
                     }
 
-                    slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                    slot.member.MeasureCoreBody(out var bodyMin, out var bodyMax);
                     if (bodyMax == bodyMin)
                     {
                         continue;
@@ -1702,7 +1703,7 @@ namespace DanceLab.Runtime
                     }
 
                     framed++;
-                    slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                    slot.member.MeasureCoreBody(out var bodyMin, out var bodyMax);
                     if (bodyMax == bodyMin)
                     {
                         continue;
@@ -1733,9 +1734,12 @@ namespace DanceLab.Runtime
                         offFrame++;
                     }
 
+                    var core = slot.member.CoreCentre;
+                    var coreViewport = labCamera.WorldToViewportPoint(core);
                     perDancer.Add(
                         $"z={centre.z:F2} vp=({centre.x:F2},{centre.y:F2}) h={Mathf.Abs(top.y - bottom.y):F3} " +
-                        $"x=({leftX:F2},{rightX:F2}) {(inside ? "in" : "OUT")}");
+                        $"x=({leftX:F2},{rightX:F2}) core=({coreViewport.x:F3},{coreViewport.z:F2}) " +
+                        $"{(inside ? "in" : "OUT")}");
                 }
 
                 Debug.Log("[dancelab] DANCER " + string.Join(" ", perDancer));
@@ -2094,12 +2098,12 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
-                if ((slot.member.WorldSpot - place).sqrMagnitude > 0.04f)
+                if ((slot.member.CoreCentre - place).sqrMagnitude > 0.04f)
                 {
                     continue;
                 }
 
-                slot.member.MeasureLiveBody(out min, out max);
+                slot.member.MeasureCoreBody(out min, out max);
                 return max != min;
             }
 
@@ -2120,7 +2124,7 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
-                var place = slot.member.WorldSpot;
+                var place = slot.member.CoreCentre;
                 if ((place - bodyPlace).sqrMagnitude > 0.04f)
                 {
                     continue;
@@ -2213,10 +2217,11 @@ namespace DanceLab.Runtime
             var tanVertical = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
             var aspect = labCamera.aspect > 0.1f ? labCamera.aspect : 16f / 9f;
             var tanHorizontal = tanVertical * aspect;
-            // the padding rule decides how wide the shot is. the cast's spread
-            // has to sit inside the frame with the requested empty space
-            // beyond the outermost dancer on each side.
-            var widthFill = Mathf.Clamp(PaddedWidthFill(), 0.05f, 1f);
+            // the span rule decides how wide the shot is. the corner dancers'
+            // OWN CENTRES reach the requested share of the frame's half
+            // width, so the group fills the picture and the margin past each
+            // corner dancer is whatever is left over.
+            var spanFill = Mathf.Clamp(dynamicCastSpanFill, 0.2f, 1f);
             var heightFill = Mathf.Clamp(dynamicCastHeightFraction, 0.3f, 1f);
 
             // the distance at which the whole cast is inside the frame is
@@ -2263,7 +2268,18 @@ namespace DanceLab.Runtime
 
                     if (tanHorizontal > 0.001f)
                     {
-                        required = Mathf.Max(required, cornerK + cornerSide / (tanHorizontal * widthFill));
+                        // the core has to be inside the frame.
+                        required = Mathf.Max(required, cornerK + cornerSide / tanHorizontal);
+
+                        // the corner dancers' centres reach the requested
+                        // share of the half width. the dancer's own reach is
+                        // not part of this: an outstretched hand would zoom
+                        // the shot every time she turned.
+                        var centreOffset = centres[i] - focus;
+                        var centreK = centreOffset.y * Mathf.Sin(dynamicCameraPitch) +
+                                      centreOffset.z * Mathf.Cos(dynamicCameraPitch);
+                        var centreSide = Mathf.Abs(centreOffset.x);
+                        required = Mathf.Max(required, centreK + centreSide / (tanHorizontal * spanFill));
                     }
 
                     if (tanVertical > 0.001f)
@@ -2293,7 +2309,17 @@ namespace DanceLab.Runtime
 
                     if (tanHorizontal > 0.001f)
                     {
-                        required = Mathf.Max(required, cornerK + cornerSide / (tanHorizontal * widthFill));
+                        // the core has to be inside the frame.
+                        required = Mathf.Max(required, cornerK + cornerSide / tanHorizontal);
+
+                        // the arriving corner dancers' centres reach the same
+                        // share of the half width, so the shot does not widen
+                        // and narrow again as they come in.
+                        var centreOffset = predictedCentres[i] - focus;
+                        var centreK = centreOffset.y * Mathf.Sin(dynamicCameraPitch) +
+                                      centreOffset.z * Mathf.Cos(dynamicCameraPitch);
+                        var centreSide = Mathf.Abs(centreOffset.x);
+                        required = Mathf.Max(required, centreK + centreSide / (tanHorizontal * spanFill));
                     }
 
                     if (tanVertical > 0.001f)
@@ -2403,7 +2429,12 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
-                slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                // the shot frames each performer's CORE, not her whole
+                // reach. a dancer who twirls throws an outstretched hand out
+                // past her own centre, and a shot that framed the hand
+                // zoomed and panned every time she turned. the core holds
+                // still through a turn, so the shot holds still with it.
+                slot.member.MeasureCoreBody(out var bodyMin, out var bodyMax);
                 if (bodyMax == bodyMin)
                 {
                     continue;
@@ -2416,7 +2447,7 @@ namespace DanceLab.Runtime
                 // continuity belongs.
                 mins.Add(bodyMin);
                 maxs.Add(bodyMax);
-                centres.Add((bodyMin + bodyMax) * 0.5f);
+                centres.Add(slot.member.CoreCentre);
             }
         }
 
@@ -2468,31 +2499,20 @@ namespace DanceLab.Runtime
         private static float dynamicBodyHeightFraction = EnvFloat("DANCE_CAM_BODY_FRACTION", 0.37f);
 
         /// <summary>
-        /// The empty space left beyond the outermost dancer, as a share of the
-        /// distance from the frame's centre to that dancer.
+        /// The share of the frame's half width the corner dancers' centres
+        /// reach.
         ///
-        /// this is the shot's own padding rule, so it is expressed as padding
-        /// rather than as a width fill: padding of 0.8 means the frame reaches
-        /// 0.8 of the half-span past the corner dancer, which is the same as
-        /// the cast filling 1 / (1 + 0.8) of the frame's half width.
+        /// this is the shot's own width rule, and it is measured on the
+        /// dancers' CENTRES rather than on the edge of their reach. an
+        /// outstretched hand reaches a long way past a dancer's own centre,
+        /// so a rule that framed the reach zoomed and panned every time
+        /// somebody turned.
+        ///
+        /// a value of 0.9 puts each corner dancer's centre at 90 percent of
+        /// the way from the frame's middle to its edge, which leaves 10
+        /// percent of the half width as margin past each of them.
         /// </summary>
-        private static float dynamicCastPadding = EnvFloat("DANCE_CAM_PADDING", 0.8f);
-
-        /// <summary>
-        /// The width fill the padding rule asks for. a padding of zero means
-        /// the cast fills the whole frame width, and a large padding pulls
-        /// the lens back until the cast sits in the middle of a wide shot.
-        /// </summary>
-        private static float PaddedWidthFill()
-        {
-            var padding = Mathf.Max(0f, dynamicCastPadding);
-            if (padding <= 0.001f)
-            {
-                return 1f;
-            }
-
-            return Mathf.Clamp(1f / (1f + padding), 0.05f, 1f);
-        }
+        private static float dynamicCastSpanFill = EnvFloat("DANCE_CAM_SPAN_FILL", 0.9f);
 
         /// <summary>
         /// How wide a performer's body is, as a share of her standing height.
@@ -2554,7 +2574,7 @@ namespace DanceLab.Runtime
         /// weight. the old first-order lag was equivalent to about 3 per
         /// second, so this starts near that.
         /// </summary>
-        private static float dynamicFollowResponse = EnvFloat("DANCE_CAM_FOLLOW_RESPONSE", 2f);
+        private static float dynamicFollowResponse = EnvFloat("DANCE_CAM_FOLLOW_RESPONSE", 1.1f);
 
         /// <summary>
         /// The fastest the camera may dolly or truck, in metres per second.
@@ -2563,14 +2583,14 @@ namespace DanceLab.Runtime
         /// the cap keeps the shot's own pace below the speed a viewer reads
         /// as deliberate.
         /// </summary>
-        private static float dynamicFollowMaxSpeed = EnvFloat("DANCE_CAM_FOLLOW_MAX_SPEED", 2f);
+        private static float dynamicFollowMaxSpeed = EnvFloat("DANCE_CAM_FOLLOW_MAX_SPEED", 1.2f);
 
         /// <summary>
         /// The largest acceleration the camera may apply, in metres per second
         /// squared. this is the gimbal's weight: it bounds how hard the camera
         /// can change its speed.
         /// </summary>
-        private static float dynamicFollowMaxAcceleration = EnvFloat("DANCE_CAM_FOLLOW_MAX_ACCEL", 6f);
+        private static float dynamicFollowMaxAcceleration = EnvFloat("DANCE_CAM_FOLLOW_MAX_ACCEL", 3f);
         private static float dynamicFollowFeedforward = EnvFloat("DANCE_CAM_FOLLOW_FEEDFORWARD", 0f);
 
         /// <summary>
@@ -2580,13 +2600,13 @@ namespace DanceLab.Runtime
         /// aims at, so an expand faster than the camera's own dolly makes
         /// the aim point run away from the shot.
         /// </summary>
-        private static float dynamicBoxExpandSpeed = EnvFloat("DANCE_CAM_BOX_EXPAND", 4f);
+        private static float dynamicBoxExpandSpeed = EnvFloat("DANCE_CAM_BOX_EXPAND", 2.5f);
 
         /// <summary>
         /// How fast the cast's framing envelope may contract, in metres per
         /// second. the cast closing up does not pull the shot in around her.
         /// </summary>
-        private static float dynamicBoxContractSpeed = EnvFloat("DANCE_CAM_BOX_CONTRACT", 2f);
+        private static float dynamicBoxContractSpeed = EnvFloat("DANCE_CAM_BOX_CONTRACT", 1f);
         private static float dynamicBoxExpandAcceleration =
             EnvFloat("DANCE_CAM_BOX_EXPAND_ACCEL", 12f);
         private static float dynamicBoxFeedforward = EnvFloat("DANCE_CAM_BOX_FEEDFORWARD", 1f);
@@ -2605,9 +2625,9 @@ namespace DanceLab.Runtime
         /// the lens 2 m in a single frame when this cap was 30 m/s, and the
         /// shot read as a series of jumps rather than a camera.
         /// </summary>
-        private static float dynamicCeilingMaxSpeed = EnvFloat("DANCE_CAM_CEILING_MAX_SPEED", 4f);
-        private static float dynamicPitchResponse = EnvFloat("DANCE_CAM_PITCH_RESPONSE", 4f);
-        private static float dynamicPitchMaxSpeed = EnvFloat("DANCE_CAM_PITCH_MAX_SPEED", 0.9f);
+        private static float dynamicCeilingMaxSpeed = EnvFloat("DANCE_CAM_CEILING_MAX_SPEED", 2f);
+        private static float dynamicPitchResponse = EnvFloat("DANCE_CAM_PITCH_RESPONSE", 2f);
+        private static float dynamicPitchMaxSpeed = EnvFloat("DANCE_CAM_PITCH_MAX_SPEED", 0.6f);
         private static float dynamicPitchMaxAcceleration = EnvFloat("DANCE_CAM_PITCH_MAX_ACCEL", 3f);
         private static bool dynamicCameraTrace =
             System.Environment.GetEnvironmentVariable("DANCE_CAM_TRACE") == "1";

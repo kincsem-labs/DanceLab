@@ -1472,13 +1472,98 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// The dancer's core, measured from her own bones. the core is her
+        /// head, shoulders, hips and legs, and it leaves the reaching arms
+        /// out.
+        ///
+        /// the camera frames against this instead of the whole body. a dancer
+        /// who twirls throws an outstretched hand out past her own centre, and
+        /// a shot that framed the hand zoomed and panned every time she
+        /// turned. the core holds still through a turn, so the shot holds
+        /// still with it.
+        /// </summary>
+        public void MeasureCoreBody(out Vector3 min, out Vector3 max)
+        {
+            min = Vector3.zero;
+            max = Vector3.zero;
+            var found = false;
+
+            foreach (var bone in coreBones)
+            {
+                if (bone == null)
+                {
+                    continue;
+                }
+
+                var p = bone.position;
+                if (!found)
+                {
+                    min = p;
+                    max = p;
+                    found = true;
+                }
+                else
+                {
+                    min = Vector3.Min(min, p);
+                    max = Vector3.Max(max, p);
+                }
+            }
+
+            if (!found)
+            {
+                min = Vector3.zero;
+                max = Vector3.zero;
+            }
+        }
+
+        /// <summary>
+        /// Where the dancer's own centre is, which is her hip. this is the
+        /// point the camera frames the cast by, and it does not move when she
+        /// reaches or turns.
+        /// </summary>
+        public Vector3 CoreCentre
+        {
+            get
+            {
+                if (hipBone == null)
+                {
+                    return WorldSpot;
+                }
+
+                return hipBone.position;
+            }
+        }
+
+        /// <summary>
         /// The bones that bound the dancer's body: the head, the shoulders,
         /// the hands and the feet. the hips are inside the body already.
         /// </summary>
         private Transform[] bodyBones;
 
+        /// <summary>
+        /// The bones that bound the dancer's core: her head, shoulders, hips
+        /// and legs. the arms are left out on purpose.
+        /// </summary>
+        private Transform[] coreBones;
+
+        /// <summary>The dancer's hip, which is her own centre.</summary>
+        private Transform hipBone;
+
         private void CacheBodyBones()
         {
+            hipBone = FindBoneTransform("Hip");
+            coreBones = new[]
+            {
+                FindBoneTransform("Head"),
+                FindBoneTransform("Neck"),
+                FindBoneTransform("Shoulder_L"),
+                FindBoneTransform("Shoulder_R"),
+                FindBoneTransform("Hip"),
+                FindBoneTransform("Knee_L"),
+                FindBoneTransform("Knee_R"),
+                FindBoneTransform("Ankle_L"),
+                FindBoneTransform("Ankle_R"),
+            };
             bodyBones = new[]
             {
                 FindBoneTransform("Head"),

@@ -16,7 +16,7 @@ A concert the game stores no cast for is still playable. The original game lets 
 
 Download the latest zip from the GitHub releases, unzip it, and run `UmaLauncher.exe` next to `DanceLab.exe`.
 
-The camera's framing is adjustable without a rebuild, through the `DANCE_CAM_FOV`, `DANCE_CAM_BODY_FRACTION`, `DANCE_CAM_MIN_BODY_FRACTION`, `DANCE_CAM_MAX_BODY_FRACTION`, `DANCE_CAM_PADDING`, `DANCE_CAM_HEIGHT_FRACTION`, `DANCE_CAM_CLEARANCE`, `DANCE_CAM_MIN_PITCH`, `DANCE_CAM_MAX_PITCH`, `DANCE_CAM_AIM_HEIGHT` and `DANCE_CAM_PITCH_LOCK_SPREAD` environment variables. `DANCE_CAM_PADDING` is the empty space left beyond the outermost dancer, as a share of the distance from the frame's centre to that dancer; 0.8 leaves 80 percent of that distance empty on each side. Each one falls back to the value the shipped shot was built with.
+The camera's framing is adjustable without a rebuild, through the `DANCE_CAM_FOV`, `DANCE_CAM_BODY_FRACTION`, `DANCE_CAM_MIN_BODY_FRACTION`, `DANCE_CAM_MAX_BODY_FRACTION`, `DANCE_CAM_SPAN_FILL`, `DANCE_CAM_HEIGHT_FRACTION`, `DANCE_CAM_CLEARANCE`, `DANCE_CAM_MIN_PITCH`, `DANCE_CAM_MAX_PITCH`, `DANCE_CAM_AIM_HEIGHT` and `DANCE_CAM_PITCH_LOCK_SPREAD` environment variables. `DANCE_CAM_SPAN_FILL` is the share of the frame's half width the corner dancers' centres reach; 0.9 leaves ten percent of the half width as margin past each of them. The shot frames each dancer's own centre rather than the edge of her reach, so a turn or a raised arm does not move the camera. Each one falls back to the value the shipped shot was built with.
 
 ## License summary
 

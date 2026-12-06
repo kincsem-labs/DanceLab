@@ -49,17 +49,27 @@ def load_trace(song, tag):
             match = re.search(rf"\b{key}=([-0-9.]+)", line)
             if match:
                 row[key] = float(match.group(1))
-        bodies = []
+        bodies: list[list[float]] = []
+        cores: list[tuple[float, float]] = []
         match = re.search(r"\bbodies=(.*)$", line)
         if match and match.group(1).strip():
             for chunk in match.group(1).split(";"):
+                # the camera's own body chunk carries six numbers and an
+                # optional core pair, so the pair is split off first.
+                core: tuple[float, float] | None = None
+                core_match = re.search(r"\bcore=([-0-9.]+),([-0-9.]+)", chunk)
+                if core_match:
+                    core = (float(core_match.group(1)), float(core_match.group(2)))
+                    chunk = chunk[:core_match.start()].strip()
                 values = chunk.split(",")
                 if len(values) == 6:
                     try:
                         bodies.append([float(value) for value in values])
                     except ValueError:
-                        pass
+                        continue
+                    cores.append(core if core is not None else (0.0, 0.0))
         row["bodies"] = bodies
+        row["cores"] = cores
         rows.append(row)
     if not rows:
         raise SystemExit(f"the trace log has no camera frames: {path}")
