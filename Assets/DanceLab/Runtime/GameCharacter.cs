@@ -46,6 +46,17 @@ namespace DanceLab.Runtime
         public bool HasPrevRootPos { get; set; }
 
         /// <summary>
+        /// Previous frame's raw sampled root, before any repair correction was
+        /// put back on it. the snap check reads this, because a corrected
+        /// position carries the previous correction and would read the repair
+        /// itself as a fresh jump.
+        /// </summary>
+        public Vector3 PrevRawRootWorldPos { get; set; }
+
+        /// <summary>Whether a previous raw root position has been recorded.</summary>
+        public bool HasPrevRawRootPos { get; set; }
+
+        /// <summary>
         /// The correction kept on top of the clip's own root track. The clip writes
         /// the root every frame, so a snap is repaired by adding to this offset
         /// rather than by overwriting the sampled value, which the clip would undo
@@ -81,6 +92,8 @@ namespace DanceLab.Runtime
         {
             HasPrevRootPos = false;
             PrevRootWorldPos = Vector3.zero;
+            HasPrevRawRootPos = false;
+            PrevRawRootWorldPos = Vector3.zero;
             RootCorrection = Vector3.zero;
             seamHoldFrames = 0;
         }

@@ -2325,6 +2325,16 @@ namespace DanceLab.Runtime
             // regardless of legacy Animation state bookkeeping
             clip.SampleAnimation(member.Instance, ClipSampleTime(clip, clipTime, loop));
 
+            // the raw root is the clip's own track, with no repair on top of it.
+            // it is read before the correction is put back, because the repair
+            // has to be measured and stored against the raw value. deriving it
+            // from the corrected position instead made the correction subtract
+            // itself, which turned one real snap into an every-frame flicker
+            // and pinned the dancer in place.
+            var rawRootPos = member.BindRoot != null
+                ? member.BindRoot.position
+                : Vector3.zero;
+
             // the clip wrote the root from its own track, so the correction that
             // repaired an earlier snap is put back on top of it
             if (member.BindRoot != null && member.RootCorrection != Vector3.zero)
@@ -2353,6 +2363,8 @@ namespace DanceLab.Runtime
                 {
                     member.PrevRootWorldPos = currPos;
                     member.HasPrevRootPos = true;
+                    member.PrevRawRootWorldPos = rawRootPos;
+                    member.HasPrevRawRootPos = true;
                     if (slot != null && slot.hasFormationOffset)
                     {
                         member.PrevFormationOffset = slot.formationOffset;
@@ -2361,7 +2373,7 @@ namespace DanceLab.Runtime
                     var seamHeld = ClampMemberToRoom(member, currPos);
                     if ((seamHeld - currPos).sqrMagnitude > 0.000001f)
                     {
-                        member.SetRootCorrection(seamHeld - currPos);
+                        member.SetRootCorrection(seamHeld - rawRootPos);
                         member.BindRoot.position = seamHeld;
                         member.PrevRootWorldPos = seamHeld;
                     }
@@ -2372,7 +2384,11 @@ namespace DanceLab.Runtime
 
                 if (member.HasPrevRootPos)
                 {
-                    var delta = Vector3.Distance(member.PrevRootWorldPos, currPos);
+                    // the jump is judged on the clip's OWN root, with the
+                    // concert's staging taken out. judging the corrected
+                    // position instead read the previous repair as a fresh
+                    // jump, because the correction was still on it, so one
+                    // real snap kept re-triggering itself every frame.
                     var stageOffset = new StageOffset();
                     if (slot != null && slot.hasFormationOffset)
                     {
@@ -2381,33 +2397,16 @@ namespace DanceLab.Runtime
                         stageOffset.IsSet = true;
                     }
 
+                    var delta = Vector3.Distance(member.PrevRawRootWorldPos, rawRootPos);
                     if (stageOffset.IsSet)
                     {
                         // the stage track's own move is the concert's staging, so
                         // it is taken back out before the clip's travel is judged;
                         // what is left is the clip's own root travel, which is
                         // the dancer's walk and must stay intact
-                        var clipDelta = Vector3.Distance(
-                            member.PrevRootWorldPos - stageOffset.Previous,
-                            currPos - stageOffset.Current);
-                        if (clipDelta <= teleportClampThreshold)
-                        {
-                            member.PrevRootWorldPos = currPos;
-                            member.HasPrevRootPos = true;
-                            member.PrevFormationOffset = slot.formationOffset;
-                            member.CancelRootOffset();
-                            // still clamp the live position: the clip can carry
-                            // the root past the room without a per-frame snap
-                            var held = ClampMemberToRoom(member, currPos);
-                            if ((held - currPos).sqrMagnitude > 0.000001f)
-                            {
-                                member.SetRootCorrection(held - currPos);
-                                member.BindRoot.position = held;
-                                currPos = held;
-                                member.PrevRootWorldPos = held;
-                            }
-                            return;
-                        }
+                        delta = Vector3.Distance(
+                            member.PrevRawRootWorldPos - stageOffset.Previous,
+                            rawRootPos - stageOffset.Current);
                     }
 
                     if (delta > teleportClampThreshold)
@@ -2420,8 +2419,16 @@ namespace DanceLab.Runtime
                         // clip's root every frame from now on, so the clip's
                         // later travel still carries her from that held place.
                         // clamping only to the room let an in-room snap through.
+                        //
+                        // the correction is measured against the clip's OWN
+                        // root, not against the position the correction is
+                        // already on. measuring it against the corrected
+                        // position subtracted the old correction a second
+                        // time, so the correction flipped sign every frame and
+                        // the dancer was pinned to the held spot instead of
+                        // walking.
                         var held = ClampMemberToRoom(member, member.PrevRootWorldPos);
-                        var correction = held - currPos;
+                        var correction = held - rawRootPos;
 
                         member.SetRootCorrection(correction);
                         member.BindRoot.position = held;
@@ -2434,6 +2441,8 @@ namespace DanceLab.Runtime
                 }
                 member.PrevRootWorldPos = currPos;
                 member.HasPrevRootPos = true;
+                member.PrevRawRootWorldPos = rawRootPos;
+                member.HasPrevRawRootPos = true;
                 if (slot != null && slot.hasFormationOffset)
                 {
                     member.PrevFormationOffset = slot.formationOffset;
@@ -2445,7 +2454,7 @@ namespace DanceLab.Runtime
                 var roomHeld = ClampMemberToRoom(member, currPos);
                 if ((roomHeld - currPos).sqrMagnitude > 0.000001f)
                 {
-                    member.SetRootCorrection(roomHeld - currPos);
+                    member.SetRootCorrection(roomHeld - rawRootPos);
                     member.BindRoot.position = roomHeld;
                     member.PrevRootWorldPos = roomHeld;
                 }

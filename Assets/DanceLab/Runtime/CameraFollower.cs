@@ -31,6 +31,13 @@ namespace DanceLab.Runtime
         /// <summary>The fastest the follower may travel, or zero for no limit.</summary>
         public float maxSpeed;
 
+        /// <summary>
+        /// The fastest the follower may change its speed, or zero for no
+        /// limit. a speed cap on its own still lets the follower jump straight
+        /// to the cap in one step, which reads as a jolt rather than a move.
+        /// </summary>
+        public float maxAccelerationRate;
+
         /// <summary>The largest acceleration the follower may apply, or zero for no limit.</summary>
         public float maxAcceleration;
 
@@ -135,6 +142,13 @@ namespace DanceLab.Runtime
                     nextVelocity = Mathf.Clamp(nextVelocity, -maxSpeed, maxSpeed);
                 }
 
+                if (maxAccelerationRate > 0f)
+                {
+                    var rate = (nextVelocity - velocity) / step;
+                    rate = Mathf.Clamp(rate, -maxAccelerationRate, maxAccelerationRate);
+                    nextVelocity = velocity + rate * step;
+                }
+
                 velocity = nextVelocity;
                 position += velocity * step;
             }
@@ -160,6 +174,14 @@ namespace DanceLab.Runtime
         /// limit. a zero component is unlimited on that axis.
         /// </summary>
         public Vector3 maxSpeed = Vector3.zero;
+
+        /// <summary>
+        /// The fastest the follower may travel across all of its axes at once,
+        /// or zero for no limit. the per-axis caps alone let a diagonal move
+        /// travel faster than either axis says, because each axis only sees
+        /// its own share of the move.
+        /// </summary>
+        public float maxSpeedMagnitude;
 
         /// <summary>
         /// The largest acceleration the follower may apply on each axis, or
@@ -243,6 +265,10 @@ namespace DanceLab.Runtime
 
                 var nextVelocity = velocity + acceleration * step;
                 nextVelocity = CapAxis(nextVelocity, maxSpeed);
+                if (maxSpeedMagnitude > 0f && nextVelocity.magnitude > maxSpeedMagnitude)
+                {
+                    nextVelocity = nextVelocity.normalized * maxSpeedMagnitude;
+                }
 
                 velocity = nextVelocity;
                 position += velocity * step;

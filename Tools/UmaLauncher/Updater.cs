@@ -40,14 +40,8 @@ namespace UmaLauncher
         {
             try
             {
-                // a private repo's releases endpoint requires auth; without a
-                // token there's nothing to check against — skip silently
-                // instead of surfacing a confusing 404 to the end user.
-                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("GITHUB_TOKEN")))
-                {
-                    return;
-                }
-
+                // public releases work without credentials; a token is still
+                // accepted for a private checkout or a higher rate limit
                 string body = await http.GetStringAsync($"https://api.github.com/repos/{Repo}/releases");
                 using JsonDocument doc = JsonDocument.Parse(body);
                 JsonElement root = doc.RootElement;

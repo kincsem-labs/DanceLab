@@ -62,10 +62,10 @@ assert 'Write-Host' not in wf[wf.find('Publish GitHub Release'):], 'powershell W
 assert 'gh release view "$RELEASE_TAG" --json assets' in wf, 'release step must verify the release exists with assets after publishing'
 assert '$null' not in wf[wf.find('Publish GitHub Release'):], 'release step uses powershell $null under shell: bash (ambiguous redirect on git-bash)'
 assert 'catalog.json' not in body, 'catalog.json leaked into CI'
-# the rolling experimental prerelease is published from the branch push, and
-# the tag that carries it has to follow the branch head or the updater never
-# sees the new commit.
-assert "github.ref == 'refs/heads/experimental'" in wf, 'experimental branch push must publish the rolling release'
+# experimental branch pushes build and upload an artifact only. the public
+# rolling release is published explicitly, not on every branch push.
+assert "github.event_name == 'workflow_dispatch'" in wf, 'manual workflow must be able to publish the rolling release'
+assert "if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/stable' || github.event_name == 'workflow_dispatch'" in wf, 'branch pushes must not publish experimental'
 trigger_block = wf[:wf.find('permissions:')]
 assert 'refs/tags/experimental' not in trigger_block, 'the experimental tag must not be a workflow trigger (it would double-build)'
 assert 'git/refs/tags/experimental' in wf, 'the experimental tag must be moved to the built commit'

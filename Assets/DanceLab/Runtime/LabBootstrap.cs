@@ -1007,6 +1007,8 @@ namespace DanceLab.Runtime
                 dynamicCeilingSeeded = false;
                 dynamicClearanceSeeded = false;
                 dynamicFramingHeld = false;
+                dynamicCameraWorldSeeded = false;
+                dynamicCameraWorldVelocity = Vector3.zero;
             }
             else
             {
@@ -1018,6 +1020,7 @@ namespace DanceLab.Runtime
             focusFollower.response = dynamicFollowResponse;
             focusFollower.maxSpeed = new Vector3(
                 dynamicFollowMaxSpeed, dynamicFollowMaxSpeed, dynamicFollowMaxSpeed);
+            focusFollower.maxSpeedMagnitude = dynamicFollowMaxSpeed;
             focusFollower.maxAcceleration = new Vector3(
                 dynamicFollowMaxAcceleration, dynamicFollowMaxAcceleration, dynamicFollowMaxAcceleration);
             focusFollower.feedforward = dynamicFollowFeedforward;
@@ -1587,8 +1590,13 @@ namespace DanceLab.Runtime
                     // reaction rather than a glide.
                     var floorDelta = containmentFloor - dynamicCeilingFloor;
                     var floorRate = cameraFollowStep > 0f ? floorDelta / cameraFollowStep : 0f;
+                    // the floor may not outrun the camera's own speed limit. a
+                    // floor that moves faster than the lens can is what made
+                    // the composed camera exceed its cap, because the floor
+                    // overrides the dolly outright.
+                    var floorLimit = Mathf.Min(dynamicCeilingMaxSpeed, dynamicCameraWorldMaxSpeed);
                     var floorStep = cameraFollowStep * Mathf.Min(
-                        Mathf.Abs(floorRate), dynamicCeilingMaxSpeed);
+                        Mathf.Abs(floorRate), floorLimit);
                     dynamicCeilingFloor += Mathf.Sign(floorDelta) * floorStep;
                 }
             }
@@ -1604,6 +1612,63 @@ namespace DanceLab.Runtime
             var ray = new Vector3(0f, Mathf.Sin(dynamicCameraPitch), Mathf.Cos(dynamicCameraPitch));
             var focus = new Vector3(dynamicCameraX, dynamicAimHeight, dynamicCameraZ);
             var position = focus + ray * dynamicCameraDistance;
+
+            // THE CAMERA'S OWN MOVE IS CAPPED IN WORLD SPACE.
+            //
+            // every follower below has a speed cap, but the camera's position
+            // is not the sum of those followers: the containment floor can
+            // override the dolly, and the focus and the dolly can both move
+            // at once. the composed move reached 2.14 m/s on 1004, which is
+            // what read as a fast pan and a jittery zoom when a performer
+            // stepped out of frame.
+            //
+            // so the composed position is the one that is capped. the camera
+            // may not travel further than the limit in one step, and the
+            // limit on how fast that travel may grow keeps the move from
+            // arriving at the cap in a single frame.
+            if (dynamicCameraWorldSeeded)
+            {
+                if (cameraFollowStep > 0f)
+                {
+                    var move = position - dynamicCameraWorldPos;
+                    var travel = move / cameraFollowStep;
+
+                    // the speed may only grow by the acceleration limit, so a
+                    // change of direction cannot turn into a jolt
+                    var rateLimit = dynamicCameraWorldMaxAccel * cameraFollowStep;
+                    var travelDelta = travel - dynamicCameraWorldVelocity;
+                    if (travelDelta.magnitude > rateLimit && travelDelta.magnitude > 0.000001f)
+                    {
+                        travel = dynamicCameraWorldVelocity + travelDelta.normalized * rateLimit;
+                    }
+
+                    // the speed cap is applied LAST, because the acceleration
+                    // clamp adds to the held velocity and can push the speed
+                    // back over the limit on a change of direction
+                    if (travel.magnitude > dynamicCameraWorldMaxSpeed)
+                    {
+                        travel = travel.normalized * dynamicCameraWorldMaxSpeed;
+                    }
+
+                    position = dynamicCameraWorldPos + travel * cameraFollowStep;
+                    dynamicCameraWorldVelocity = travel;
+                }
+                else
+                {
+                    // a frame that does not advance the song must not move the
+                    // camera. the capture asks for the framing twice per frame,
+                    // and rewriting the unclamped solver position on the second
+                    // ask bypassed the speed cap and moved the anchor with it
+                    position = dynamicCameraWorldPos;
+                }
+            }
+            else
+            {
+                dynamicCameraWorldSeeded = true;
+                dynamicCameraWorldVelocity = Vector3.zero;
+            }
+
+            dynamicCameraWorldPos = position;
 
             labCamera.transform.position = position;
             labCamera.transform.rotation = Quaternion.LookRotation(-ray, Vector3.up);
@@ -1633,6 +1698,7 @@ namespace DanceLab.Runtime
                 }
 
                 Debug.Log($"[dancelab] CAMTRACE ct={driver.RoutineTime:F4} step={cameraFollowStep:F4} " +
+                          $"camPX={labCamera.transform.position.x:F3} camPY={labCamera.transform.position.y:F3} camPZ={labCamera.transform.position.z:F3} " +
                           $"fx={focusX:F3} fz={focusZ:F3} camX={dynamicCameraX:F3} camZ={dynamicCameraZ:F3} " +
                           $"fit={fit:F3} rawFit={rawFit:F3} bodyD={bodyDistance:F3} readD={readableDistance:F3} " +
                           $"visible={visiblePerformers} " +
@@ -1703,7 +1769,10 @@ namespace DanceLab.Runtime
                     }
 
                     framed++;
-                    slot.member.MeasureCoreBody(out var bodyMin, out var bodyMax);
+                    // the check is against the body that is actually rendered,
+                    // so an outstretched arm counts as being outside the
+                    // picture rather than being excused by the core rule.
+                    slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
                     if (bodyMax == bodyMin)
                     {
                         continue;
@@ -2434,7 +2503,13 @@ namespace DanceLab.Runtime
                 // past her own centre, and a shot that framed the hand
                 // zoomed and panned every time she turned. the core holds
                 // still through a turn, so the shot holds still with it.
-                slot.member.MeasureCoreBody(out var bodyMin, out var bodyMax);
+                //
+                // the AIM and the width rule use that core, but the box the
+                // fit has to hold inside the frame is the body that is
+                // actually rendered. a core box that reaches the edge of the
+                // picture leaves an outstretched arm outside it, so the
+                // rendered body is what the constraint is solved against.
+                slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
                 if (bodyMax == bodyMin)
                 {
                     continue;
@@ -2464,6 +2539,12 @@ namespace DanceLab.Runtime
         private readonly CameraBoxFollower boxFollower = new CameraBoxFollower();
         private double cameraFollowSongTime = -1.0;
         private float cameraFollowStep;
+
+        // the camera's own composed move, held so the world-space speed cap
+        // can measure one frame against the last
+        private Vector3 dynamicCameraWorldPos;
+        private Vector3 dynamicCameraWorldVelocity;
+        private bool dynamicCameraWorldSeeded;
 
         private readonly List<Vector3> predictedMins = new List<Vector3>();
         private readonly List<Vector3> predictedMaxs = new List<Vector3>();
@@ -2508,11 +2589,13 @@ namespace DanceLab.Runtime
         /// so a rule that framed the reach zoomed and panned every time
         /// somebody turned.
         ///
-        /// a value of 0.9 puts each corner dancer's centre at 90 percent of
-        /// the way from the frame's middle to its edge, which leaves 10
-        /// percent of the half width as margin past each of them.
+        /// a value of 0.85 puts each corner dancer's centre at 85 percent of
+        /// the way from the frame's middle to its edge, which leaves 15
+        /// percent of the half width as margin past each of them. that
+        /// margin has to cover the dancer's own width as well as the empty
+        /// space, because a dancer's centre is not her edge.
         /// </summary>
-        private static float dynamicCastSpanFill = EnvFloat("DANCE_CAM_SPAN_FILL", 0.9f);
+        private static float dynamicCastSpanFill = EnvFloat("DANCE_CAM_SPAN_FILL", 0.80f);
 
         /// <summary>
         /// How wide a performer's body is, as a share of her standing height.
@@ -2626,6 +2709,26 @@ namespace DanceLab.Runtime
         /// shot read as a series of jumps rather than a camera.
         /// </summary>
         private static float dynamicCeilingMaxSpeed = EnvFloat("DANCE_CAM_CEILING_MAX_SPEED", 2f);
+
+        /// <summary>
+        /// The fastest the camera may travel through the world, in metres per
+        /// second. this bounds the camera's COMPOSED move, which is not the
+        /// same as any one follower's move: the focus and the dolly can both
+        /// be moving, and the containment floor can override the dolly
+        /// outright. the measured build reached 2.14 m/s that way, and that
+        /// is the fast pan and jittery zoom when a performer steps out.
+        /// </summary>
+        private static float dynamicCameraWorldMaxSpeed =
+            EnvFloat("DANCE_CAM_WORLD_MAX_SPEED", 1.2f);
+
+        /// <summary>
+        /// The fastest the camera's speed may grow, in metres per second
+        /// squared. without it the camera can arrive at its speed cap in a
+        /// single frame, which reads as a jolt rather than a move.
+        /// </summary>
+        private static float dynamicCameraWorldMaxAccel =
+            EnvFloat("DANCE_CAM_WORLD_MAX_ACCEL", 3f);
+
         private static float dynamicPitchResponse = EnvFloat("DANCE_CAM_PITCH_RESPONSE", 2f);
         private static float dynamicPitchMaxSpeed = EnvFloat("DANCE_CAM_PITCH_MAX_SPEED", 0.6f);
         private static float dynamicPitchMaxAcceleration = EnvFloat("DANCE_CAM_PITCH_MAX_ACCEL", 3f);
@@ -3620,6 +3723,7 @@ namespace DanceLab.Runtime
                               $"audio={musicPlayer.AudioTime:F3} " +
                               $"source={musicPlayer.SourceTime:F3} " +
                               $"playing={musicPlayer.Playing} " +
+                              $"seeks={musicPlayer.SeekCount} " +
                               $"drift={musicPlayer.DriftAgainst(driver.RoutineTime):F3} " +
                               $"aligned={musicPlayer.AlignedWith(driver.RoutineTime)}");
                 }
