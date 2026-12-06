@@ -126,6 +126,10 @@ namespace DanceLab.Runtime
         [Tooltip("Root delta per keyframe above this is treated as an engine-side teleport snap and clamped to the dance room bounds.")]
         public float teleportClampThreshold = 0.5f;
 
+        [Header("Placement anchor")]
+        [Tooltip("Largest frame-local formation change the anchor follows. Anything bigger is a concert relocation and the dancer holds her place.")]
+        public float anchorMaxDrift = 0.05f;
+
         private AnimationClip[] clips;
         private GameObject proxyA;
         private GameObject proxyB;
@@ -552,7 +556,11 @@ namespace DanceLab.Runtime
             public bool concertVisible = true;
 
 
-            /// <summary>Last stage spot where the concert showed this member.</summary>
+            /// <summary>
+            /// Where she stands. It seeds from her opening authored place and only
+            /// absorbs a small frame-local drift, so a concert relocation cannot
+            /// throw her across the floor; the clip's own root carries her walk.
+            /// </summary>
             public Vector3 lastShown;
             public bool hasLastShown;
 
@@ -604,10 +612,6 @@ namespace DanceLab.Runtime
             /// </summary>
             public Vector3 formationOffset;
             public bool hasFormationOffset;
-
-            /// <summary>The last visible authored formation mark, for cut detection.</summary>
-            public Vector3 prevAuthoredFormation;
-            public bool hasPrevAuthoredFormation;
 
             /// <summary>This member's lane mark on the practice floor.</summary>
             public Vector3 laneMark;
@@ -1197,6 +1201,32 @@ namespace DanceLab.Runtime
                     RelaxOverlaps();
                 }
 
+                // one row per slot after every placement write has landed, so a
+                // teleport in the picture maps to the channel that wrote it
+                if (PositioningDebugLog.Enabled)
+                {
+                    foreach (var slot in ensemble)
+                    {
+                        if (slot.member == null)
+                        {
+                            continue;
+                        }
+
+                        var host = slot.member.transform.position;
+                        var world = slot.member.WorldSpot;
+                        var corr = slot.member.RootCorrection;
+                        PositioningDebugLog.Row(
+                            routineTime,
+                            slot.slotGroup,
+                            slot.hasLastShown ? slot.lastShown : (Vector3?)null,
+                            slot.visible,
+                            slot.concertVisible,
+                            host,
+                            world,
+                            new Vector2(corr.x, corr.z));
+                    }
+                }
+
                 lastAppliedRoutineTime = routineTime;
                 PoseCount++;
                 dirty = false;
@@ -1753,39 +1783,57 @@ namespace DanceLab.Runtime
             var found = placementMode == PlacementMode.AuthoredTrack
                         && hasGroup
                         && formation.Evaluate(slot.slotGroup, time, out pos, out rotY, out visible);
+
+            // the formation track's held keys are instant relocations. the game
+            // hides them with a camera cut, but the practice camera does not
+            // cut, so applying them throws the dancer sideways across the floor.
+            // the anchor is therefore only moved by a small frame-local drift:
+            // a big change of place is logged and held, and the clip's own root
+            // track is the only thing that carries her, which is walking.
             if (found && visible)
             {
-                // stage coordinates map straight onto world space; which side of the
-                // room is screen-left comes from the concert's own camera track,
-                // because the concert film circles the stage
-                target = new Vector3(pos.x, 0f, pos.z);
-                slot.prevAuthoredFormation = target;
-                slot.hasPrevAuthoredFormation = true;
-                slot.lastShown = target;
-                slot.hasLastShown = true;
-            }
-            else if (found)
-            {
-                slot.hasPrevAuthoredFormation = false;
-                var hiddenSpot = new Vector3(pos.x, 0f, pos.z);
-                // a hidden key far from the origin is a real place the concert
-                // parked her at while she is off camera, so she keeps tracking it
-                // invisibly and reappears without a jump. only the origin collapse
-                // is the game's shared off-stage marker, which is not a place.
-                if (hiddenSpot.sqrMagnitude > 0.01f)
+                var authored = new Vector3(pos.x, 0f, pos.z);
+                if (!slot.hasLastShown)
                 {
-                    target = hiddenSpot;
-                }
-                else if (slot.hasLastShown)
-                {
-                    target = slot.lastShown;
+                    slot.lastShown = authored;
+                    slot.hasLastShown = true;
+                    target = authored;
                 }
                 else
                 {
-                    target = slot.hasLaneMark
+                    target = slot.lastShown;
+                    var drift = authored - target;
+                    drift.y = 0f;
+                    if (drift.magnitude > anchorMaxDrift)
+                    {
+                        PositioningDebugLog.Event(
+                            time,
+                            slot.slotGroup,
+                            "authored-held",
+                            $"dist={drift.magnitude:F2} held=({target.x:F2},{target.z:F2}) " +
+                            $"authored=({authored.x:F2},{authored.z:F2})");
+                    }
+                    else
+                    {
+                        target += drift;
+                        slot.lastShown = target;
+                    }
+                }
+            }
+            else if (found)
+            {
+                // the concert took her out of its shot. the practice room keeps
+                // her on her feet at the place she was last seen rather than
+                // walking her to the off-camera park spot
+                if (!slot.hasLastShown)
+                {
+                    slot.lastShown = slot.hasLaneMark
                         ? openingArrangementCentre + new Vector3(slot.laneMark.x, 0f, slot.laneMark.z)
                         : target;
+                    slot.hasLastShown = true;
                 }
+
+                target = slot.lastShown;
             }
 
             // nobody is ever hidden in the practice room
@@ -1803,8 +1851,8 @@ namespace DanceLab.Runtime
 
             // the prefab carries its own offset inside the member's wrapper,
             // which is not part of the clip's root track. the wrapper is put
-            // back by that offset, so the composed world spot is the authored
-            // place plus the clip's own root, which is the concert's rule.
+            // back by that offset, so the composed world spot is the held place
+            // plus the clip's own root, which is her walk.
             var local = member.Instance.transform.localPosition;
             var authoredHost = new Vector3(target.x - local.x, target.y, target.z - local.z);
             member.MoveSlot(target);
@@ -1901,7 +1949,7 @@ namespace DanceLab.Runtime
                         // that is the concert switching her motion, so the
                         // camera cuts with it instead of gliding across the
                         // room to find her.
-                        if (slot.hasLastShown || slot.hasPrevAuthoredFormation)
+                        if (slot.hasLastShown)
                         {
                             NoteFormationCut("motion-switch");
                         }
@@ -2011,18 +2059,30 @@ namespace DanceLab.Runtime
             // staging was thrown away and the cast stood wherever the clip's
             // root happened to point, which spread the cast far wider than the
             // concert ever staged it.
-            var stagePosition = formPos;
-            slot.member.MoveSlot(stagePosition);
-            slot.member.transform.position = stagePosition;
-            slot.formationOffset = formPos;
-            slot.hasFormationOffset = true;
-
-            // the last place she was seen at, so a hidden key can hold it
-            if (formVisible)
+            // the anchor is held the same way the authored placement holds it:
+            // only a small frame-local drift is absorbed, so the concert's held
+            // keys cannot throw her across the room and her own clip does the walking
+            var stagePosition = new Vector3(formPos.x, 0f, formPos.z);
+            if (!slot.hasLastShown)
             {
                 slot.lastShown = stagePosition;
                 slot.hasLastShown = true;
             }
+            else
+            {
+                var drift = stagePosition - slot.lastShown;
+                drift.y = 0f;
+                if (drift.magnitude <= anchorMaxDrift)
+                {
+                    slot.lastShown += drift;
+                }
+            }
+
+            var held = slot.lastShown;
+            slot.member.MoveSlot(held);
+            slot.member.transform.position = held;
+            slot.formationOffset = held;
+            slot.hasFormationOffset = true;
 
             LogFormationCuts(slot);
         }
@@ -2353,27 +2413,23 @@ namespace DanceLab.Runtime
                     if (delta > teleportClampThreshold)
                     {
                         var before = currPos;
-                        var clamped = ClampMemberToRoom(member, currPos);
-                        var correction = clamped - currPos;
 
-                        // a jump that the room itself repairs is not a visible
-                        // teleport: the performer is held at the edge of the
-                        // room and the correction rides on top of the clip's
-                        // root every frame. only a change of place that stays
-                        // inside the room reaches the picture, so only that
-                        // one may cut the shot.
-                        if (correction.sqrMagnitude <= 0.000001f)
-                        {
-                            NotePerformerTeleport();
-                        }
+                        // a root jump this large in one frame is not a step she
+                        // took. she stays where she was standing, and the
+                        // correction that cancels the jump rides on top of the
+                        // clip's root every frame from now on, so the clip's
+                        // later travel still carries her from that held place.
+                        // clamping only to the room let an in-room snap through.
+                        var held = ClampMemberToRoom(member, member.PrevRootWorldPos);
+                        var correction = held - currPos;
 
                         member.SetRootCorrection(correction);
-                        member.BindRoot.position = clamped;
-                        Debug.Log($"[dancelab] TELEPORT member={member.bodyBundleName} delta={delta:F3} " +
+                        member.BindRoot.position = held;
+                        Debug.Log($"[dancelab] ROOT_HOLD member={member.bodyBundleName} delta={delta:F3} " +
                                   $"from=({member.PrevRootWorldPos.x:F2},{member.PrevRootWorldPos.z:F2}) " +
-                                  $"to=({before.x:F2},{before.z:F2}) clamped=({clamped.x:F2},{clamped.z:F2}) " +
+                                  $"to=({before.x:F2},{before.z:F2}) held=({held.x:F2},{held.z:F2}) " +
                                   $"correction=({correction.x:F2},{correction.z:F2})");
-                        currPos = clamped;
+                        currPos = held;
                     }
                 }
                 member.PrevRootWorldPos = currPos;

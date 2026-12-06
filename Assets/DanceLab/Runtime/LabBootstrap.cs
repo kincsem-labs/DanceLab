@@ -104,6 +104,10 @@ namespace DanceLab.Runtime
                 go.AddComponent<AudioListener>();
             }
 
+            // per-frame positioning log for teleport debugging, off unless
+            // DANCE_POS_LOG names a file
+            PositioningDebugLog.Configure();
+
             RigFactory.LoadRestPose(Resources.Load<TextAsset>("dance/rest_pose"));
 
             LoadLibrary();
@@ -932,9 +936,9 @@ namespace DanceLab.Runtime
 
         /// <summary>
         /// <summary>
-        /// How many performers the concert is showing right now.
+        /// How many performers the room is rendering right now.
         ///
-        /// the camera does not cut while the concert shows nobody. a cut in
+        /// the camera does not cut while the room shows nobody. a cut in
         /// the concert's data while every performer is off camera is a change
         /// in a shot that is not being shown, and the camera has nothing to
         /// follow, so the cut is held until the cast comes back.
@@ -944,7 +948,7 @@ namespace DanceLab.Runtime
             var count = 0;
             foreach (var slot in source.ensemble)
             {
-                if (slot.member?.Instance != null && slot.concertVisible)
+                if (slot.member?.Instance != null && slot.visible)
                 {
                     count++;
                 }
@@ -1342,13 +1346,13 @@ namespace DanceLab.Runtime
             var bodyDistance = DistanceForBodyFraction(
                 dynamicCameraPitch, bodyHeight, dynamicBodyHeightFraction, bodyPlace, aim);
 
-            // every performer the concert is showing has to stay under the
-            // ceiling, so the lens keeps its distance from whichever one
-            // would fill the picture. the reference videos hold their nearest
-            // performers under half the frame height, and a performer who
-            // fills more than that hides everyone behind her.
+            // every rendered performer has to stay under the ceiling, so the
+            // lens keeps its distance from whichever one would fill the
+            // picture. the reference videos hold their nearest performers
+            // under half the frame height, and a performer who fills more than
+            // that hides everyone behind her.
             //
-            // every visible performer is measured here rather than only the
+            // every rendered performer is measured here rather than only the
             // one nearest the aim, because a dancer who steps toward the lens
             // or raises her arms is the one that grows, and the cast changes
             // while the concert runs.
@@ -1356,7 +1360,7 @@ namespace DanceLab.Runtime
             var visiblePerformers = 0;
             foreach (var slot in driver.ensemble)
             {
-                if (slot.member?.Instance == null || !slot.concertVisible)
+                if (slot.member?.Instance == null || !slot.visible)
                 {
                     continue;
                 }
@@ -1432,14 +1436,18 @@ namespace DanceLab.Runtime
             // smaller as the lens retreats, so the distance at which the body
             // reaches the smallest share is the furthest the lens may go.
             //
-            // holding the whole cast inside the frame wins over the smallest
-            // body. a wide concert formation cannot hold both at once, and a
-            // performer off the edge is worse than a small one.
+            // it caps the BODY-driven distance only. the padding rule owns the
+            // shot's width, so a fit that needs more room than the cap allows
+            // keeps its distance: a performer outside the frame or crowding
+            // the edge is worse than a small one. capping the whole distance
+            // pulled the lens back in and cancelled the padding the shot is
+            // supposed to have.
             var smallestBodyDistance = DistanceForBodyFraction(
                 dynamicCameraPitch, bodyHeight, dynamicMinBodyHeightFraction, bodyPlace, aim);
-            if (smallestBodyDistance > 0f && fit <= smallestBodyDistance)
+            if (smallestBodyDistance > 0f)
             {
-                distance = Mathf.Min(distance, smallestBodyDistance);
+                var bodyDrivenDistance = Mathf.Max(bodyDistance, readableDistance);
+                distance = Mathf.Max(fit, Mathf.Min(bodyDrivenDistance, smallestBodyDistance));
             }
 
             // the lens has to stay in front of the nearest dancer. the near
@@ -1454,7 +1462,7 @@ namespace DanceLab.Runtime
             var rawClearance = 0f;
             foreach (var slot in driver.ensemble)
             {
-                if (slot.member?.Instance == null || !slot.concertVisible)
+                if (slot.member?.Instance == null || !slot.visible)
                 {
                     continue;
                 }
@@ -1567,14 +1575,16 @@ namespace DanceLab.Runtime
                 else
                 {
                     // the floor chases the constraint at a bounded rate, so a
-                    // one-frame jump in the constraint becomes a fast retreat
-                    // rather than a teleport.
+                    // one-frame jump in the constraint becomes a measured
+                    // retreat rather than a teleport.
                     //
                     // the rate is the constraint's OWN rate, so the floor
                     // keeps up with a constraint that moves and does not
-                    // chase one that does not. the cap is generous because
-                    // the cap is a backstop against a single bad frame, not
-                    // the normal path.
+                    // chase one that does not. the cap is a backstop against
+                    // a single bad frame, and it is the same cap in both
+                    // directions: a faster retreat than the return made the
+                    // lens lunge out and crawl back, which read as a
+                    // reaction rather than a glide.
                     var floorDelta = containmentFloor - dynamicCeilingFloor;
                     var floorRate = cameraFollowStep > 0f ? floorDelta / cameraFollowStep : 0f;
                     var floorStep = cameraFollowStep * Mathf.Min(
@@ -1605,7 +1615,7 @@ namespace DanceLab.Runtime
                 var traceBodies = new List<string>();
                 foreach (var slot in driver.ensemble)
                 {
-                    if (slot.member?.Instance == null || !slot.concertVisible)
+                    if (slot.member?.Instance == null || !slot.visible)
                     {
                         continue;
                     }
@@ -1651,9 +1661,9 @@ namespace DanceLab.Runtime
                         continue;
                     }
 
-                    // the camera frames the performers the concert is showing,
-                    // so the reading follows the same set.
-                    if (!slot.concertVisible)
+                    // the camera frames every rendered performer, so the
+                    // reading follows the same set.
+                    if (!slot.visible)
                     {
                         continue;
                     }
@@ -1684,9 +1694,9 @@ namespace DanceLab.Runtime
                         continue;
                     }
 
-                    // the camera frames the performers the concert is showing,
-                    // so the containment check follows the same set.
-                    if (!slot.concertVisible)
+                    // the camera frames every rendered performer, so the
+                    // containment check follows the same set.
+                    if (!slot.visible)
                     {
                         continue;
                     }
@@ -1777,7 +1787,7 @@ namespace DanceLab.Runtime
             var count = 0;
             foreach (var slot in driver.ensemble)
             {
-                if (slot.member?.Instance != null && slot.concertVisible)
+                if (slot.member?.Instance != null && slot.visible)
                 {
                     count++;
                 }
@@ -2079,7 +2089,7 @@ namespace DanceLab.Runtime
             var found = false;
             foreach (var slot in driver.ensemble)
             {
-                if (slot.member?.Instance == null || !slot.concertVisible)
+                if (slot.member?.Instance == null || !slot.visible)
                 {
                     continue;
                 }
@@ -2105,7 +2115,7 @@ namespace DanceLab.Runtime
             var best = 0f;
             foreach (var slot in driver.ensemble)
             {
-                if (slot.member?.Instance == null || !slot.concertVisible)
+                if (slot.member?.Instance == null || !slot.visible)
                 {
                     continue;
                 }
@@ -2203,7 +2213,10 @@ namespace DanceLab.Runtime
             var tanVertical = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
             var aspect = labCamera.aspect > 0.1f ? labCamera.aspect : 16f / 9f;
             var tanHorizontal = tanVertical * aspect;
-            var widthFill = Mathf.Clamp(dynamicCastWidthFraction, 0.3f, 1f);
+            // the padding rule decides how wide the shot is. the cast's spread
+            // has to sit inside the frame with the requested empty space
+            // beyond the outermost dancer on each side.
+            var widthFill = Mathf.Clamp(PaddedWidthFill(), 0.05f, 1f);
             var heightFill = Mathf.Clamp(dynamicCastHeightFraction, 0.3f, 1f);
 
             // the distance at which the whole cast is inside the frame is
@@ -2373,7 +2386,11 @@ namespace DanceLab.Runtime
             maxs.Clear();
             centres.Clear();
 
-            var shown = 0;
+            // the practice room renders every member on every frame, so the
+            // whole rendered cast sets the shot. the concert's own shot list
+            // only names who the official film was showing, and framing that
+            // subset zoomed the lens onto one dancer while the other four
+            // stood outside the frame.
             foreach (var slot in driver.ensemble)
             {
                 if (slot.member?.Instance == null)
@@ -2381,7 +2398,7 @@ namespace DanceLab.Runtime
                     continue;
                 }
 
-                if (!slot.concertVisible)
+                if (!slot.visible)
                 {
                     continue;
                 }
@@ -2397,32 +2414,6 @@ namespace DanceLab.Runtime
                 // RESULT jumps when the cast changes, and that jump is
                 // handled by the fit follower, which is where the
                 // continuity belongs.
-                mins.Add(bodyMin);
-                maxs.Add(bodyMax);
-                centres.Add((bodyMin + bodyMax) * 0.5f);
-                shown++;
-            }
-
-            // when the concert shows nobody the whole cast is framed, so the
-            // room is never empty.
-            if (shown > 0)
-            {
-                return;
-            }
-
-            foreach (var slot in driver.ensemble)
-            {
-                if (slot.member?.Instance == null)
-                {
-                    continue;
-                }
-
-                slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
-                if (bodyMax == bodyMin)
-                {
-                    continue;
-                }
-
                 mins.Add(bodyMin);
                 maxs.Add(bodyMax);
                 centres.Add((bodyMin + bodyMax) * 0.5f);
@@ -2477,15 +2468,31 @@ namespace DanceLab.Runtime
         private static float dynamicBodyHeightFraction = EnvFloat("DANCE_CAM_BODY_FRACTION", 0.37f);
 
         /// <summary>
-        /// How much of the frame width the cast's spread takes up. it is the
-        /// shot's width rule, the counterpart to the body-height rule.
+        /// The empty space left beyond the outermost dancer, as a share of the
+        /// distance from the frame's centre to that dancer.
         ///
-        /// the width rule is the weaker of the two. the measured reference
-        /// shows performers running to the very edge of the frame while a
-        /// body still fills a third of its height, so the spread is allowed
-        /// past the frame edge rather than pulling the lens back.
+        /// this is the shot's own padding rule, so it is expressed as padding
+        /// rather than as a width fill: padding of 0.8 means the frame reaches
+        /// 0.8 of the half-span past the corner dancer, which is the same as
+        /// the cast filling 1 / (1 + 0.8) of the frame's half width.
         /// </summary>
-        private static float dynamicCastWidthFraction = EnvFloat("DANCE_CAM_WIDTH_FRACTION", 0.94f);
+        private static float dynamicCastPadding = EnvFloat("DANCE_CAM_PADDING", 0.8f);
+
+        /// <summary>
+        /// The width fill the padding rule asks for. a padding of zero means
+        /// the cast fills the whole frame width, and a large padding pulls
+        /// the lens back until the cast sits in the middle of a wide shot.
+        /// </summary>
+        private static float PaddedWidthFill()
+        {
+            var padding = Mathf.Max(0f, dynamicCastPadding);
+            if (padding <= 0.001f)
+            {
+                return 1f;
+            }
+
+            return Mathf.Clamp(1f / (1f + padding), 0.05f, 1f);
+        }
 
         /// <summary>
         /// How wide a performer's body is, as a share of her standing height.
@@ -2516,7 +2523,7 @@ namespace DanceLab.Runtime
         /// The steepest angle the locked camera may take. above this the shot
         /// looks down on the performers instead of at them.
         /// </summary>
-        private static float dynamicMaxCameraPitch = EnvFloat("DANCE_CAM_MAX_PITCH", 40f);
+        private static float dynamicMaxCameraPitch = EnvFloat("DANCE_CAM_MAX_PITCH", 22f);
 
         /// <summary>
         /// The smallest fraction of the frame height a body may shrink to when a
@@ -2550,26 +2557,30 @@ namespace DanceLab.Runtime
         private static float dynamicFollowResponse = EnvFloat("DANCE_CAM_FOLLOW_RESPONSE", 2f);
 
         /// <summary>
-        /// The fastest the camera may dolly, in metres per second. the cast's
-        /// own required distance moves at up to 6.2 m per second in the widest
-        /// concert, so the cap is set above that to keep the framing.
+        /// The fastest the camera may dolly or truck, in metres per second.
+        /// the measured build reached 1.8 m/s at the 95th percentile and
+        /// 2 m in a single frame, which read as a jump rather than a move.
+        /// the cap keeps the shot's own pace below the speed a viewer reads
+        /// as deliberate.
         /// </summary>
-        private static float dynamicFollowMaxSpeed = EnvFloat("DANCE_CAM_FOLLOW_MAX_SPEED", 10f);
+        private static float dynamicFollowMaxSpeed = EnvFloat("DANCE_CAM_FOLLOW_MAX_SPEED", 2f);
 
         /// <summary>
         /// The largest acceleration the camera may apply, in metres per second
         /// squared. this is the gimbal's weight: it bounds how hard the camera
         /// can change its speed.
         /// </summary>
-        private static float dynamicFollowMaxAcceleration = EnvFloat("DANCE_CAM_FOLLOW_MAX_ACCEL", 50f);
+        private static float dynamicFollowMaxAcceleration = EnvFloat("DANCE_CAM_FOLLOW_MAX_ACCEL", 6f);
         private static float dynamicFollowFeedforward = EnvFloat("DANCE_CAM_FOLLOW_FEEDFORWARD", 0f);
 
         /// <summary>
         /// How fast the cast's framing envelope may expand, in metres per
         /// second. a performer who steps out has to be inside the shot
-        /// straight away.
+        /// straight away, but the envelope's own edge is what the camera
+        /// aims at, so an expand faster than the camera's own dolly makes
+        /// the aim point run away from the shot.
         /// </summary>
-        private static float dynamicBoxExpandSpeed = EnvFloat("DANCE_CAM_BOX_EXPAND", 40f);
+        private static float dynamicBoxExpandSpeed = EnvFloat("DANCE_CAM_BOX_EXPAND", 4f);
 
         /// <summary>
         /// How fast the cast's framing envelope may contract, in metres per
@@ -2577,7 +2588,7 @@ namespace DanceLab.Runtime
         /// </summary>
         private static float dynamicBoxContractSpeed = EnvFloat("DANCE_CAM_BOX_CONTRACT", 2f);
         private static float dynamicBoxExpandAcceleration =
-            EnvFloat("DANCE_CAM_BOX_EXPAND_ACCEL", 120f);
+            EnvFloat("DANCE_CAM_BOX_EXPAND_ACCEL", 12f);
         private static float dynamicBoxFeedforward = EnvFloat("DANCE_CAM_BOX_FEEDFORWARD", 1f);
         /// <summary>
         /// How far ahead the camera looks for the concert's next authored cut.
@@ -2587,12 +2598,14 @@ namespace DanceLab.Runtime
         private static float dynamicCutHorizon = EnvFloat("DANCE_CAM_CUT_HORIZON", 1f);
 
         /// <summary>
-        /// The fastest the containment floor may retreat, in metres per second.
-        /// the floor is the camera's guarantee that every visible performer is
-        /// inside the frame, so it has to be able to keep up with a cast that
-        /// spreads. the cap is a backstop against a single bad frame.
+        /// The fastest the containment floor may move, in metres per second.
+        /// the floor is the camera's guarantee that every performer is inside
+        /// the frame, so it has to be able to keep up with a cast that
+        /// spreads, but it must not outrun the shot. the measured build moved
+        /// the lens 2 m in a single frame when this cap was 30 m/s, and the
+        /// shot read as a series of jumps rather than a camera.
         /// </summary>
-        private static float dynamicCeilingMaxSpeed = EnvFloat("DANCE_CAM_CEILING_MAX_SPEED", 30f);
+        private static float dynamicCeilingMaxSpeed = EnvFloat("DANCE_CAM_CEILING_MAX_SPEED", 4f);
         private static float dynamicPitchResponse = EnvFloat("DANCE_CAM_PITCH_RESPONSE", 4f);
         private static float dynamicPitchMaxSpeed = EnvFloat("DANCE_CAM_PITCH_MAX_SPEED", 0.9f);
         private static float dynamicPitchMaxAcceleration = EnvFloat("DANCE_CAM_PITCH_MAX_ACCEL", 3f);
@@ -3522,6 +3535,11 @@ namespace DanceLab.Runtime
 
         private int lastScreenWidth = -1;
         private int lastScreenHeight = -1;
+
+        private void OnDestroy()
+        {
+            PositioningDebugLog.Close();
+        }
 
         private void Update()
         {
