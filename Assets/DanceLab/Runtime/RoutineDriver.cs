@@ -1619,6 +1619,31 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// The lane mark each performer returns to. The fixed camera centres on
+        /// these marks, so a concert whose walks travel to different distances on
+        /// each side does not shift the whole group away from the middle of frame.
+        /// </summary>
+        public void CollectCastMarks(List<Vector3> places)
+        {
+            if (places == null)
+            {
+                return;
+            }
+
+            places.Clear();
+            foreach (var slot in ensemble)
+            {
+                if (slot.member?.Instance == null)
+                {
+                    continue;
+                }
+
+                var inLane = placementMode == PlacementMode.FixedLane && slot.hasLaneMark;
+                places.Add(inLane ? slot.laneMark : slot.member.WorldSpot);
+            }
+        }
+
+        /// <summary>
         /// The lane marks the cast stands on. The lined-up view is fixed and
         /// frames the line, so the marks are the framing and the dancer's own
         /// walk does not pull the view back as she moves.

@@ -21,14 +21,14 @@ namespace UmaLauncher
             }
         }
 
-        // ui language index: 0=japanese 1=english 2=chinese; -1 when unset.
+        // ui language index: 0=japanese 1=english 2=chinese; -1 uses english.
         public static int Language
         {
             get
             {
                 if (_language >= 0) return _language;
                 string raw = read_field("language");
-                _language = int.TryParse(raw, out int lang) && lang >= 0 && lang <= 2 ? lang : 0;
+                _language = int.TryParse(raw, out int lang) && lang >= 0 && lang <= 2 ? lang : 1;
                 return _language;
             }
             set

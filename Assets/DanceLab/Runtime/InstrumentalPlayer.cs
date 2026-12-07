@@ -302,6 +302,15 @@ namespace DanceLab.Runtime
             }
         }
 
+        /// <summary>Matches music speed and pitch to the dance transport.</summary>
+        public void SetPlaybackRate(float rate)
+        {
+            if (Source != null)
+            {
+                Source.pitch = Mathf.Clamp(rate, 0.25f, 2f);
+            }
+        }
+
         private void Update()
         {
             if (decodeTask == null)
