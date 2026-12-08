@@ -574,6 +574,9 @@ namespace DanceLab.Runtime
             /// <summary>The clip this member is currently dancing, for change logging.</summary>
             public string activeClip;
 
+            /// <summary>The fallback clip this member is currently dancing, if any.</summary>
+            public AnimationClip activeFallbackClip;
+
             /// <summary>The scheduled segment this member is currently dancing.</summary>
             public int activeSegmentHead = int.MinValue;
             public int activeSegmentStart = int.MinValue;
@@ -707,6 +710,7 @@ namespace DanceLab.Runtime
                 // a new routine starts a new walk, so the first scheduled
                 // segment re-anchors it instead of carrying the previous one
                 slot.activeClip = null;
+                slot.activeFallbackClip = null;
                 slot.activeSegmentHead = int.MinValue;
                 slot.activeSegmentStart = int.MinValue;
 
@@ -1966,6 +1970,7 @@ namespace DanceLab.Runtime
                     if (isNewClip)
                     {
                         slot.activeClip = activeSeg.clip;
+                        slot.activeFallbackClip = null;
                         // a new clip starts a new root track, so the previous clip's
                         // snap repair must not ride onto it
                         slot.member.ResetRootTracking();
@@ -2031,7 +2036,15 @@ namespace DanceLab.Runtime
 
             // the unscheduled fallback holds one clip for the whole routine, which
             // is the loop the worksheet would have asked for itself
-            PoseOnMember(slot.member, clipTable[fallbackIndex], (float)routineTime, slot, true);
+            var fallbackClip = clipTable[fallbackIndex];
+            if (slot.activeFallbackClip != fallbackClip)
+            {
+                slot.activeFallbackClip = fallbackClip;
+                slot.member.ResetRootTracking();
+                slot.member.PrepareStance(fallbackClip);
+            }
+
+            PoseOnMember(slot.member, fallbackClip, (float)routineTime, slot, true);
         }
 
         /// <summary>

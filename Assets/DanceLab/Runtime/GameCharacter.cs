@@ -175,24 +175,32 @@ namespace DanceLab.Runtime
                 return;
             }
 
+            var pose = CaptureLocalPose(Instance.transform);
             var sampleCount = Mathf.Max(2, Mathf.CeilToInt(clip.length * clip.frameRate) + 1);
             var leftSamples = new List<float>(sampleCount);
             var rightSamples = new List<float>(sampleCount);
-            for (var i = 0; i < sampleCount; i++)
+            try
             {
-                var time = clip.length * i / (sampleCount - 1);
-                clip.SampleAnimation(Instance, time);
-                var left = LocalFootY(true);
-                var right = LocalFootY(false);
-                if (!float.IsNaN(left))
+                for (var i = 0; i < sampleCount; i++)
                 {
-                    leftSamples.Add(left);
-                }
+                    var time = clip.length * i / (sampleCount - 1);
+                    clip.SampleAnimation(Instance, time);
+                    var left = LocalFootY(true);
+                    var right = LocalFootY(false);
+                    if (!float.IsNaN(left))
+                    {
+                        leftSamples.Add(left);
+                    }
 
-                if (!float.IsNaN(right))
-                {
-                    rightSamples.Add(right);
+                    if (!float.IsNaN(right))
+                    {
+                        rightSamples.Add(right);
+                    }
                 }
+            }
+            finally
+            {
+                RestoreLocalPose(pose);
             }
 
             stanceLeftFootY = PlantedBaseline(leftSamples);
@@ -201,10 +209,64 @@ namespace DanceLab.Runtime
             groundedFrames = 0;
         }
 
+        private struct LocalPose
+        {
+            public Transform transform;
+            public Vector3 localPosition;
+            public Quaternion localRotation;
+            public Vector3 localScale;
+        }
+
+        private static List<LocalPose> CaptureLocalPose(Transform root)
+        {
+            var pose = new List<LocalPose>();
+            CaptureLocalPose(root, pose);
+            return pose;
+        }
+
+        private static void CaptureLocalPose(Transform current, List<LocalPose> pose)
+        {
+            pose.Add(new LocalPose
+            {
+                transform = current,
+                localPosition = current.localPosition,
+                localRotation = current.localRotation,
+                localScale = current.localScale
+            });
+
+            for (var i = 0; i < current.childCount; i++)
+            {
+                CaptureLocalPose(current.GetChild(i), pose);
+            }
+        }
+
+        private static void RestoreLocalPose(List<LocalPose> pose)
+        {
+            if (pose == null)
+            {
+                return;
+            }
+
+            for (var i = pose.Count - 1; i >= 0; i--)
+            {
+                var item = pose[i];
+                if (item.transform == null)
+                {
+                    continue;
+                }
+
+                item.transform.localPosition = item.localPosition;
+                item.transform.localRotation = item.localRotation;
+                item.transform.localScale = item.localScale;
+            }
+        }
+
         /// <summary>
-        /// Finds the foot height that occupies most of the clip. The planted
-        /// stance repeats for long stretches, while crouches, kicks and jumps
-        /// are shorter, so the dominant height is the floor reference.
+        /// Finds the planted foot height from the low end of the clip's contact
+        /// distribution. The lowest sustained contact is the floor reference,
+        /// while a foot that spends most of the clip raised is not mistaken for
+        /// the stance. Short crouches and transient samples do not dominate the
+        /// selected percentile.
         /// </summary>
         private static float PlantedBaseline(List<float> samples)
         {
@@ -213,53 +275,48 @@ namespace DanceLab.Runtime
                 return float.NaN;
             }
 
-            var binSize = 0.01f;
-            var raw = Environment.GetEnvironmentVariable("DANCE_STANCE_BIN");
-            float configured;
-            if (float.TryParse(raw, out configured) && configured > 0f)
+            var percentile = 0.05f;
+            var rawPercentile = Environment.GetEnvironmentVariable("DANCE_STANCE_PERCENTILE");
+            float configuredPercentile;
+            if (float.TryParse(rawPercentile, out configuredPercentile) &&
+                configuredPercentile > 0f && configuredPercentile < 1f)
             {
-                binSize = configured;
+                percentile = configuredPercentile;
             }
 
-            var bins = new Dictionary<int, int>();
-            foreach (var sample in samples)
+            var clusterRadius = 0.015f;
+            var rawRadius = Environment.GetEnvironmentVariable("DANCE_STANCE_CLUSTER");
+            float configuredRadius;
+            if (float.TryParse(rawRadius, out configuredRadius) && configuredRadius > 0f)
             {
-                var bin = Mathf.FloorToInt(sample / binSize);
-                int count;
-                bins.TryGetValue(bin, out count);
-                bins[bin] = count + 1;
+                clusterRadius = configuredRadius;
             }
 
-            var bestBin = 0;
-            var bestCount = -1;
-            foreach (var entry in bins)
-            {
-                if (entry.Value > bestCount ||
-                    (entry.Value == bestCount && entry.Key < bestBin))
-                {
-                    bestBin = entry.Key;
-                    bestCount = entry.Value;
-                }
-            }
-
+            var sorted = new List<float>(samples);
+            sorted.Sort();
+            var percentileIndex = Mathf.Clamp(
+                Mathf.FloorToInt(percentile * (sorted.Count - 1)),
+                0,
+                sorted.Count - 1);
+            var candidate = sorted[percentileIndex];
             var total = 0f;
             var sampleCount = 0;
             foreach (var sample in samples)
             {
-                if (Mathf.FloorToInt(sample / binSize) == bestBin)
+                if (Mathf.Abs(sample - candidate) <= clusterRadius)
                 {
                     total += sample;
                     sampleCount++;
                 }
             }
 
-            return sampleCount > 0 ? total / sampleCount : float.NaN;
+            return sampleCount > 0 ? total / sampleCount : candidate;
         }
 
         /// <summary>
         /// True while an authored two-foot jump is in progress. The event stays
-        /// latched until both feet have returned close to the planted stance,
-        /// so the landing is not clipped by the entry threshold.
+        /// latched until either foot establishes contact with its planted
+        /// stance, so the landing is not clipped by the entry threshold.
         /// </summary>
         public bool IsAirborne
         {
@@ -1482,8 +1539,7 @@ namespace DanceLab.Runtime
                 groundedFrames = 0;
             }
             else if (airtimeLatched && haveLeft && haveRight &&
-                     leftClearance <= JumpExitClearance &&
-                     rightClearance <= JumpExitClearance)
+                     Mathf.Min(leftClearance, rightClearance) <= JumpExitClearance)
             {
                 groundedFrames++;
                 if (groundedFrames >= JumpLandingFrames)
