@@ -106,7 +106,8 @@ namespace DanceLab.Runtime
         /// </summary>
         private float stanceLeftFootY = float.NaN;
         private float stanceRightFootY = float.NaN;
-        private int airborneFrames;
+        private bool airtimeLatched;
+        private int groundedFrames;
 
         private static float JumpClearanceThreshold
         {
@@ -123,12 +124,43 @@ namespace DanceLab.Runtime
             }
         }
 
+        private static float JumpExitClearance
+        {
+            get
+            {
+                var raw = Environment.GetEnvironmentVariable("DANCE_JUMP_EXIT_CLEARANCE");
+                float value;
+                if (!float.TryParse(raw, out value) || value < 0f)
+                {
+                    return 0.03f;
+                }
+
+                return value;
+            }
+        }
+
+        private static int JumpLandingFrames
+        {
+            get
+            {
+                var raw = Environment.GetEnvironmentVariable("DANCE_JUMP_LANDING_FRAMES");
+                int value;
+                if (!int.TryParse(raw, out value) || value < 1)
+                {
+                    return 2;
+                }
+
+                return value;
+            }
+        }
+
         /// <summary>Forgets the learned stance, so a new clip starts its own.</summary>
         public void ClearStance()
         {
             stanceLeftFootY = float.NaN;
             stanceRightFootY = float.NaN;
-            airborneFrames = 0;
+            airtimeLatched = false;
+            groundedFrames = 0;
         }
 
         /// <summary>
@@ -165,7 +197,8 @@ namespace DanceLab.Runtime
 
             stanceLeftFootY = PlantedBaseline(leftSamples);
             stanceRightFootY = PlantedBaseline(rightSamples);
-            airborneFrames = 0;
+            airtimeLatched = false;
+            groundedFrames = 0;
         }
 
         /// <summary>
@@ -224,13 +257,13 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// True when both feet are above their planted references. The clearance
-        /// threshold rejects ordinary footwork, so the jump starts on its first
-        /// airborne frame and the peak cannot be pulled back to the floor.
+        /// True while an authored two-foot jump is in progress. The event stays
+        /// latched until both feet have returned close to the planted stance,
+        /// so the landing is not clipped by the entry threshold.
         /// </summary>
         public bool IsAirborne
         {
-            get { return airborneFrames > 0; }
+            get { return airtimeLatched; }
         }
 
         /// <summary>
@@ -1437,20 +1470,31 @@ namespace DanceLab.Runtime
 
             var left = LocalFootY(true);
             var right = LocalFootY(false);
-            var leftClearance = float.IsNaN(left) || float.IsNaN(stanceLeftFootY)
-                ? 0f
-                : left - stanceLeftFootY;
-            var rightClearance = float.IsNaN(right) || float.IsNaN(stanceRightFootY)
-                ? 0f
-                : right - stanceRightFootY;
-            if (leftClearance >= JumpClearanceThreshold &&
+            var haveLeft = !float.IsNaN(left) && !float.IsNaN(stanceLeftFootY);
+            var haveRight = !float.IsNaN(right) && !float.IsNaN(stanceRightFootY);
+            var leftClearance = haveLeft ? left - stanceLeftFootY : 0f;
+            var rightClearance = haveRight ? right - stanceRightFootY : 0f;
+            if (haveLeft && haveRight &&
+                leftClearance >= JumpClearanceThreshold &&
                 rightClearance >= JumpClearanceThreshold)
             {
-                airborneFrames++;
+                airtimeLatched = true;
+                groundedFrames = 0;
             }
-            else
+            else if (airtimeLatched && haveLeft && haveRight &&
+                     leftClearance <= JumpExitClearance &&
+                     rightClearance <= JumpExitClearance)
             {
-                airborneFrames = 0;
+                groundedFrames++;
+                if (groundedFrames >= JumpLandingFrames)
+                {
+                    airtimeLatched = false;
+                    groundedFrames = 0;
+                }
+            }
+            else if (!airtimeLatched)
+            {
+                groundedFrames = 0;
             }
 
             if (!IsAirborne)
