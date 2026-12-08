@@ -1969,6 +1969,10 @@ namespace DanceLab.Runtime
                         // a new clip starts a new root track, so the previous clip's
                         // snap repair must not ride onto it
                         slot.member.ResetRootTracking();
+                        // find the planted foot height across the whole new clip
+                        // before playback, so a clip that opens in midair keeps
+                        // its jump instead of learning the raised pose as the floor
+                        slot.member.PrepareStance(clipTable[sci]);
                         // the new clip's root track starts the performer at her
                         // own place in it, so she changes place in one frame.
                         // that is the concert switching her motion, so the

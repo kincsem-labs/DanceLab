@@ -2,7 +2,7 @@
 
 ## Summary
 
-DanceLab is a Windows practice room for learning Uma Musume concert dances. It reads the cast, choreography, and music from your game install and shows the dance in a mirrored view. No game assets are included.
+DanceLab is a Windows practice room for learning Uma Musume concert dances. It reads the cast, choreography, and music from your game install and shows the dance in a mirrored view. Authored jumps stay in the air while ordinary footwork remains planted. No game assets are included.
 
 Download the Windows zip from [Releases](https://github.com/totallynotbrent/DanceLab/releases), extract it, and run `UmaLauncher.exe` next to `DanceLab.exe`. The player opens in dynamic camera mode; use the static-camera checkbox for a fixed view, scroll to tilt from front to top view, and Shift+scroll to zoom.
 

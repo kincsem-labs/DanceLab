@@ -96,6 +96,141 @@ namespace DanceLab.Runtime
             PrevRawRootWorldPos = Vector3.zero;
             RootCorrection = Vector3.zero;
             seamHoldFrames = 0;
+            ClearStance();
+        }
+
+        /// <summary>
+        /// Planted foot heights for each side, learned from the current clip.
+        /// Separate references let one raised foot remain ordinary footwork
+        /// while a jump raises both feet together.
+        /// </summary>
+        private float stanceLeftFootY = float.NaN;
+        private float stanceRightFootY = float.NaN;
+        private int airborneFrames;
+
+        private static float JumpClearanceThreshold
+        {
+            get
+            {
+                var raw = Environment.GetEnvironmentVariable("DANCE_JUMP_CLEARANCE");
+                float value;
+                if (!float.TryParse(raw, out value) || value <= 0f)
+                {
+                    return 0.10f;
+                }
+
+                return value;
+            }
+        }
+
+        /// <summary>Forgets the learned stance, so a new clip starts its own.</summary>
+        public void ClearStance()
+        {
+            stanceLeftFootY = float.NaN;
+            stanceRightFootY = float.NaN;
+            airborneFrames = 0;
+        }
+
+        /// <summary>
+        /// Finds the planted foot heights by sampling the whole clip before it is
+        /// played. Learning this from live frames would mistake a clip that
+        /// opens in midair for a new floor level.
+        /// </summary>
+        public void PrepareStance(AnimationClip clip)
+        {
+            if (clip == null || Instance == null || clip.length <= 0f)
+            {
+                return;
+            }
+
+            var sampleCount = Mathf.Max(2, Mathf.CeilToInt(clip.length * clip.frameRate) + 1);
+            var leftSamples = new List<float>(sampleCount);
+            var rightSamples = new List<float>(sampleCount);
+            for (var i = 0; i < sampleCount; i++)
+            {
+                var time = clip.length * i / (sampleCount - 1);
+                clip.SampleAnimation(Instance, time);
+                var left = LocalFootY(true);
+                var right = LocalFootY(false);
+                if (!float.IsNaN(left))
+                {
+                    leftSamples.Add(left);
+                }
+
+                if (!float.IsNaN(right))
+                {
+                    rightSamples.Add(right);
+                }
+            }
+
+            stanceLeftFootY = PlantedBaseline(leftSamples);
+            stanceRightFootY = PlantedBaseline(rightSamples);
+            airborneFrames = 0;
+        }
+
+        /// <summary>
+        /// Finds the foot height that occupies most of the clip. The planted
+        /// stance repeats for long stretches, while crouches, kicks and jumps
+        /// are shorter, so the dominant height is the floor reference.
+        /// </summary>
+        private static float PlantedBaseline(List<float> samples)
+        {
+            if (samples == null || samples.Count == 0)
+            {
+                return float.NaN;
+            }
+
+            var binSize = 0.01f;
+            var raw = Environment.GetEnvironmentVariable("DANCE_STANCE_BIN");
+            float configured;
+            if (float.TryParse(raw, out configured) && configured > 0f)
+            {
+                binSize = configured;
+            }
+
+            var bins = new Dictionary<int, int>();
+            foreach (var sample in samples)
+            {
+                var bin = Mathf.FloorToInt(sample / binSize);
+                int count;
+                bins.TryGetValue(bin, out count);
+                bins[bin] = count + 1;
+            }
+
+            var bestBin = 0;
+            var bestCount = -1;
+            foreach (var entry in bins)
+            {
+                if (entry.Value > bestCount ||
+                    (entry.Value == bestCount && entry.Key < bestBin))
+                {
+                    bestBin = entry.Key;
+                    bestCount = entry.Value;
+                }
+            }
+
+            var total = 0f;
+            var sampleCount = 0;
+            foreach (var sample in samples)
+            {
+                if (Mathf.FloorToInt(sample / binSize) == bestBin)
+                {
+                    total += sample;
+                    sampleCount++;
+                }
+            }
+
+            return sampleCount > 0 ? total / sampleCount : float.NaN;
+        }
+
+        /// <summary>
+        /// True when both feet are above their planted references. The clearance
+        /// threshold rejects ordinary footwork, so the jump starts on its first
+        /// airborne frame and the peak cannot be pulled back to the floor.
+        /// </summary>
+        public bool IsAirborne
+        {
+            get { return airborneFrames > 0; }
         }
 
         /// <summary>
@@ -1139,6 +1274,40 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Lowest foot height on one side relative to the rig root, so the value
+        /// does not change when the body is moved by a grounding correction.
+        /// </summary>
+        public float LocalFootY(bool left)
+        {
+            if (Instance == null)
+            {
+                return float.NaN;
+            }
+
+            var lowest = float.NaN;
+            var names = left
+                ? new[] { "Ankle_offset_L", "Toe_offset_L" }
+                : new[] { "Ankle_offset_R", "Toe_offset_R" };
+
+            foreach (var name in names)
+            {
+                var node = FindBone(Instance.transform, name);
+                if (node == null)
+                {
+                    continue;
+                }
+
+                var y = node.position.y - Instance.transform.position.y;
+                if (float.IsNaN(lowest) || y < lowest)
+                {
+                    lowest = y;
+                }
+            }
+
+            return lowest;
+        }
+
+        /// <summary>
         /// Direction the body faces, taken from the feet. The sole bones point along
         /// the body's forward axis, so their horizontal direction says which way the
         /// dancer looks without guessing an angle.
@@ -1266,12 +1435,33 @@ namespace DanceLab.Runtime
                 return true;
             }
 
-            var dy = floorY - footY;
-            if (Mathf.Abs(dy) > 0.0005f)
+            var left = LocalFootY(true);
+            var right = LocalFootY(false);
+            var leftClearance = float.IsNaN(left) || float.IsNaN(stanceLeftFootY)
+                ? 0f
+                : left - stanceLeftFootY;
+            var rightClearance = float.IsNaN(right) || float.IsNaN(stanceRightFootY)
+                ? 0f
+                : right - stanceRightFootY;
+            if (leftClearance >= JumpClearanceThreshold &&
+                rightClearance >= JumpClearanceThreshold)
             {
-                var height = Instance.transform.position;
-                Instance.transform.position =
-                    new Vector3(height.x, height.y + dy, height.z);
+                airborneFrames++;
+            }
+            else
+            {
+                airborneFrames = 0;
+            }
+
+            if (!IsAirborne)
+            {
+                var dy = floorY - footY;
+                if (Mathf.Abs(dy) > 0.0005f)
+                {
+                    var height = Instance.transform.position;
+                    Instance.transform.position =
+                        new Vector3(height.x, height.y + dy, height.z);
+                }
             }
 
             return true;
