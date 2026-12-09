@@ -88,20 +88,45 @@ def collect_composites(root):
     return definitions
 
 
-def is_array(node):
-    """True when a field node carries the array marker child."""
-    return any(child.type == "Array" and child.name == "Array" for child in node.children)
+def array_marker(node):
+    """Returns the array marker child of a field node, or None when it has none."""
+    for child in node.children:
+        if child.type == "Array" and child.name == "Array":
+            return child
+    return None
+
+
+def array_element(marker):
+    """Returns the element node of an array marker, or None when it has none."""
+    for child in marker.children:
+        if child.type == "int" and child.name == "size":
+            continue
+        return child
+    return None
 
 
 def csharp_type(node, definitions):
     """Returns the C# type for a field node, or None when it has no binding."""
     if node.type == "Array":
-        element = None
-        for child in node.children:
-            if child.type == "int" and child.name == "size":
-                continue
-            element = child
-            break
+        element = array_element(node)
+        if element is None:
+            return None
+        element_type = csharp_type(element, definitions)
+        if element_type is None:
+            return None
+        return element_type + "[]"
+    # a string is serialized as a byte array, so it carries an array marker of
+    # its own. it is a string, not a list of chars.
+    if node.type == "string":
+        return "string"
+    marker = array_marker(node)
+    if marker is not None:
+        # the array marker is a child of the field, and the element type comes
+        # from the marker's own data child. the field's own type label is the
+        # name the game gave the element struct, which is not the serialized
+        # element type: motionHeadFrameSeparetes is labelled "vector" but
+        # serializes as a list of ints.
+        element = array_element(marker)
         if element is None:
             return None
         element_type = csharp_type(element, definitions)
@@ -113,10 +138,6 @@ def csharp_type(node, definitions):
     if node.type.startswith("PPtr<"):
         return "UnityEngine.Object"
     if node.type in definitions:
-        # the array marker is a child of the field, so a field whose type is the
-        # element type is still a list when that marker is present
-        if is_array(node):
-            return node.type + "[]"
         return node.type
     return None
 
@@ -168,27 +189,31 @@ def file_for(type_name):
 
 def main():
     if len(sys.argv) < 3:
-        print("usage: generate_worksheet_stubs.py <typetree.json> <output-dir>")
+        print("usage: generate_worksheet_stubs.py <typetree.json> <output-dir> [root-class]")
         return 1
 
     tree_path = sys.argv[1]
     out_dir = sys.argv[2]
+    root_class = sys.argv[3] if len(sys.argv) > 3 else "LiveTimelineWorkSheet"
 
     data = json.load(open(tree_path))
     candidates = [d for d in data if len(d["tree"]) > 1000]
     if not candidates:
-        print("no worksheet type tree found in the dump")
+        # the concert data bundle is a much smaller tree than the worksheet
+        candidates = [d for d in data if len(d["tree"]) > 100]
+    if not candidates:
+        print("no type tree found in the dump")
         return 1
 
-    root = build_tree(candidates[0]["tree"])
+    root = build_tree(max(candidates, key=lambda d: len(d["tree"]))["tree"])
     definitions = collect_composites(root)
 
-    worksheet_fields = []
+    root_fields = []
     for child in root.children:
         field_type = csharp_type(child, definitions)
         if field_type is None:
             continue
-        worksheet_fields.append((child.name, field_type))
+        root_fields.append((child.name, field_type))
 
     rendered = {}
     emitted = set()
@@ -212,16 +237,16 @@ def main():
             else:
                 emit(child.type)
 
-    for _, field_type in worksheet_fields:
+    for _, field_type in root_fields:
         match = re.search(r"LiveTimeline\w+", field_type)
         if match:
             emit(match.group(0))
 
-    worksheet = ["    [Serializable]", "    public class LiveTimelineWorkSheet : MonoBehaviour", "    {"]
-    for field_name, field_type in worksheet_fields:
-        worksheet.append(f"        public {field_type} {field_name};")
-    worksheet.append("    }")
-    rendered["LiveTimelineWorkSheet"] = "\n".join(worksheet)
+    component = ["    [Serializable]", f"    public class {root_class} : MonoBehaviour", "    {"]
+    for field_name, field_type in root_fields:
+        component.append(f"        public {field_type} {field_name};")
+    component.append("    }")
+    rendered[root_class] = "\n".join(component)
 
     buckets = {}
     for type_name, text in rendered.items():
@@ -234,7 +259,7 @@ def main():
             handle.write(HEADER + "\n".join(texts) + "\n}\n")
         print(f"{file_name}: {len(texts)} classes")
 
-    print(f"worksheet fields: {len(worksheet_fields)}")
+    print(f"{root_class} fields: {len(root_fields)}")
     return 0
 
 

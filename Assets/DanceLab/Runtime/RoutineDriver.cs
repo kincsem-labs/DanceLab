@@ -574,12 +574,39 @@ namespace DanceLab.Runtime
             /// <summary>The clip this member is currently dancing, for change logging.</summary>
             public string activeClip;
 
+            /// <summary>The current clip's own time, kept for the seam blend.</summary>
+            public float activeClipTime;
+
+            /// <summary>The current clip's playback speed.</summary>
+            public float activeClipSpeed = 1f;
+
+            /// <summary>Whether the current clip loops.</summary>
+            public bool activeClipLoop;
+
             /// <summary>The fallback clip this member is currently dancing, if any.</summary>
             public AnimationClip activeFallbackClip;
 
             /// <summary>The scheduled segment this member is currently dancing.</summary>
             public int activeSegmentHead = int.MinValue;
             public int activeSegmentStart = int.MinValue;
+
+            /// <summary>The name of the clip this member was dancing before the last switch.</summary>
+            public string seamOutgoingClipName;
+
+            /// <summary>The outgoing clip's own time when the switch happened.</summary>
+            public float seamOutgoingTime;
+
+            /// <summary>The outgoing clip's playback speed.</summary>
+            public float seamOutgoingSpeed = 1f;
+
+            /// <summary>Whether the outgoing clip loops.</summary>
+            public bool seamOutgoingLoop;
+
+            /// <summary>Song time when the current seam blend began.</summary>
+            public double seamBlendStartTime;
+
+            /// <summary>True while the seam blend between two clips is running.</summary>
+            public bool seamBlendActive;
 
             /// <summary>
             /// How far this member's own clips carry her from where she started,
@@ -1969,8 +1996,31 @@ namespace DanceLab.Runtime
                         || routineTime - lastAppliedRoutineTime > 0.5;
                     if (isNewClip)
                     {
+                        var previousClipName = slot.activeClip;
+                        var previousClipTime = slot.activeClipTime;
+                        var previousClipSpeed = slot.activeClipSpeed;
+                        var previousClipLoop = slot.activeClipLoop;
                         slot.activeClip = activeSeg.clip;
                         slot.activeFallbackClip = null;
+                        if (discontinuous)
+                        {
+                            slot.member.CancelSeamBlend();
+                            slot.seamBlendActive = false;
+                            slot.seamOutgoingClipName = null;
+                        }
+                        else
+                        {
+                            // carry the outgoing clip into the incoming one
+                            // across the practice-room seam window so the turn
+                            // reads as motion instead of a snap
+                            slot.seamBlendActive = true;
+                            slot.seamBlendStartTime = routineTime;
+                            slot.seamOutgoingClipName = previousClipName;
+                            slot.seamOutgoingTime = previousClipTime;
+                            slot.seamOutgoingSpeed = previousClipSpeed;
+                            slot.seamOutgoingLoop = previousClipLoop;
+                            slot.member.HoldRootAcrossSeam(routineTime);
+                        }
                         // a new clip starts a new root track, so the previous clip's
                         // snap repair must not ride onto it
                         slot.member.ResetRootTracking();
@@ -2013,6 +2063,12 @@ namespace DanceLab.Runtime
                             slot.member.ClearTravelOrigin();
                         }
                     }
+                    // the clip's own time is tracked every frame, so the seam
+                    // blend has the outgoing clip's true time at the switch
+                    slot.activeClipTime = (float)segClipTime;
+                    slot.activeClipSpeed = activeSeg.speed;
+                    slot.activeClipLoop = activeSeg.loop;
+
                     if (isNewClip)
                     {
                         Debug.Log($"[dancelab] SEGMENT member={slot.member.bodyBundleName} " +
@@ -2020,16 +2076,15 @@ namespace DanceLab.Runtime
                                   $"head={activeSeg.head} length={activeSeg.length} speed={activeSeg.speed:F2}");
                     }
 
+                    // carry the outgoing clip into the incoming one across the
+                    // practice-room seam window so the turn reads as motion
+                    // instead of a snap. the blend itself runs inside the pose
+                    // write, so every correction sees the same pose
                     PoseOnMember(slot.member, clipTable[sci], (float)segClipTime, slot, activeSeg.loop);
 
-                    // the game blends across a clip switch for half a second
-                    // (UseSecondMotion), so a segment seam is not a snap: the root
-                    // jump at the switch is the blend, not locomotion to repair
-                    if (isNewClip)
-                    {
-                        slot.member.HoldRootAcrossSeam();
-                    }
-
+                    // the practice-room seam window carries the outgoing clip
+                    // into the incoming one, so the seam is a turn rather than
+                    // a snap. the root jump at the switch is not locomotion to repair
                     return;
                 }
             }
@@ -2367,6 +2422,35 @@ namespace DanceLab.Runtime
             // regardless of legacy Animation state bookkeeping
             clip.SampleAnimation(member.Instance, ClipSampleTime(clip, clipTime, loop));
 
+            // carry the outgoing clip into the incoming one across the
+            // practice-room seam window so the turn reads as motion instead of
+            // a snap. the outgoing clip is sampled at its own time on every
+            // frame of the window, so it keeps moving instead of being frozen
+            // at the switch
+            if (slot != null && slot.seamBlendActive)
+            {
+                var elapsed = routineTime - slot.seamBlendStartTime;
+                var progress = Mathf.Clamp01((float)(elapsed / GameCharacter.SeamBlendSeconds));
+                var outgoingIndex = IndexOfClip(slot.seamOutgoingClipName);
+                var outgoingClip = outgoingIndex >= 0 && clips != null ? clips[outgoingIndex] : null;
+                if (outgoingClip != null)
+                {
+                    slot.seamOutgoingTime +=
+                        (float)(routineTime - lastAppliedRoutineTime) * slot.seamOutgoingSpeed;
+                    member.ApplySeamBlend(
+                        outgoingClip,
+                        slot.seamOutgoingTime,
+                        slot.seamOutgoingLoop,
+                        Mathf.SmoothStep(0f, 1f, progress));
+                }
+
+                if (progress >= 1f)
+                {
+                    slot.seamBlendActive = false;
+                    slot.seamOutgoingClipName = null;
+                }
+            }
+
             // the raw root is the clip's own track, with no repair on top of it.
             // it is read before the correction is put back, because the repair
             // has to be measured and stored against the raw value. deriving it
@@ -2399,7 +2483,7 @@ namespace DanceLab.Runtime
                 // while a clip-switch blend is running the root jump at the seam
                 // is the blend, not a snap, so the snap check is suspended and the
                 // position is only held inside the room
-                var inSeam = member.InSeamBlend;
+                var inSeam = member.InSeamBlend(routineTime);
                 var currPos = member.BindRoot.position;
                 if (inSeam)
                 {
