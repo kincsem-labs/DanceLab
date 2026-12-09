@@ -95,7 +95,6 @@ namespace DanceLab.Runtime
             HasPrevRawRootPos = false;
             PrevRawRootWorldPos = Vector3.zero;
             RootCorrection = Vector3.zero;
-            seamHoldFrames = 0;
             ClearStance();
         }
 
@@ -324,34 +323,135 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// Frames left where the snap check is suspended because the clip just
-        /// switched. The game blends across a motion switch (UseSecondMotion), so
-        /// the root jump at the seam is the blend, not locomotion to repair.
+        /// The clip-switch blend window: the root jump at a seam is the blend,
+        /// not locomotion to repair, and the outgoing pose is carried into the
+        /// incoming one across the window.
         /// </summary>
-        private int seamHoldFrames;
+        public const float SeamBlendSeconds = 0.5f;
+
+        /// <summary>Song time after which the seam window is closed.</summary>
+        private double seamHoldUntilTime;
+
+        /// <summary>The outgoing clip's sampled rotations during the blend.</summary>
+        private readonly Dictionary<string, Quaternion> seamOutgoingRotations =
+            new Dictionary<string, Quaternion>();
+
+        /// <summary>The incoming clip's sampled rotations during the blend.</summary>
+        private readonly Dictionary<string, Quaternion> seamIncomingRotations =
+            new Dictionary<string, Quaternion>();
+
+        /// <summary>The incoming clip's sampled local positions during the blend.</summary>
+        private readonly Dictionary<string, Vector3> seamIncomingPositions =
+            new Dictionary<string, Vector3>();
 
         /// <summary>
-        /// Suspends the per-frame snap check for a short window after a clip
-        /// switch. 30 frames at 60 fps is half a second, the game's own blend
-        /// length across a motion switch.
+        /// Starts the practice-room clip-switch blend window.
         /// </summary>
-        public void HoldRootAcrossSeam()
+        public void HoldRootAcrossSeam(double routineTime)
         {
-            seamHoldFrames = 30;
+            seamHoldUntilTime = routineTime + SeamBlendSeconds;
+        }
+
+        /// <summary>
+        /// Cancels a seam blend that belongs to a discontinuous seek.
+        /// </summary>
+        public void CancelSeamBlend()
+        {
+            seamHoldUntilTime = 0.0;
         }
 
         /// <summary>True while a clip-switch blend is still running.</summary>
-        public bool InSeamBlend
+        public bool InSeamBlend(double routineTime)
         {
-            get
+            return routineTime < seamHoldUntilTime;
+        }
+
+        /// <summary>
+        /// Crossfades the live incoming pose from the outgoing clip across the
+        /// half-second practice-room seam window, so a clip that opens facing
+        /// the other way turns into it instead of snapping. The outgoing clip is
+        /// sampled at its own current time on every frame of the window, so it
+        /// keeps moving instead of being frozen at the switch, and the incoming
+        /// clip's own positions are kept so the blend never has to snap back.
+        /// </summary>
+        public void ApplySeamBlend(AnimationClip outgoing, float outgoingTime, bool outgoingLoop, float weight)
+        {
+            if (Instance == null || outgoing == null)
             {
-                if (seamHoldFrames > 0)
-                {
-                    seamHoldFrames--;
-                    return true;
-                }
-                return false;
+                return;
             }
+
+            seamIncomingRotations.Clear();
+            seamIncomingPositions.Clear();
+            CapturePose(seamIncomingRotations, seamIncomingPositions);
+
+            outgoing.SampleAnimation(Instance, ClipSampleTime(outgoing, outgoingTime, outgoingLoop));
+            seamOutgoingRotations.Clear();
+            CaptureRotations(seamOutgoingRotations);
+
+            foreach (var entry in OrderedNodes)
+            {
+                var node = entry.Value;
+                if (node == null)
+                {
+                    continue;
+                }
+
+                if (seamOutgoingRotations.TryGetValue(entry.Key, out var outgoingRotation) &&
+                    seamIncomingRotations.TryGetValue(entry.Key, out var incomingRotation))
+                {
+                    node.localRotation = Quaternion.Slerp(outgoingRotation, incomingRotation, weight);
+                }
+
+                if (seamIncomingPositions.TryGetValue(entry.Key, out var incomingPosition))
+                {
+                    node.localPosition = incomingPosition;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Captures the live pose of every bound node.
+        /// </summary>
+        private void CapturePose(Dictionary<string, Quaternion> rotations,
+            Dictionary<string, Vector3> positions)
+        {
+            rotations.Clear();
+            positions.Clear();
+            foreach (var entry in OrderedNodes)
+            {
+                var node = entry.Value;
+                if (node == null)
+                {
+                    continue;
+                }
+
+                rotations[entry.Key] = node.localRotation;
+                positions[entry.Key] = node.localPosition;
+            }
+        }
+
+        /// <summary>
+        /// Captures the live rotation of every bound node.
+        /// </summary>
+        private void CaptureRotations(Dictionary<string, Quaternion> rotations)
+        {
+            rotations.Clear();
+            foreach (var entry in OrderedNodes)
+            {
+                var node = entry.Value;
+                if (node != null)
+                {
+                    rotations[entry.Key] = node.localRotation;
+                }
+            }
+        }
+
+        /// <summary>Clamps a clip time to the clip's own length.</summary>
+        private static float ClipSampleTime(AnimationClip clip, float clipTime, bool loop)
+        {
+            var t = Mathf.Max(0f, clipTime);
+            return loop ? Mathf.Repeat(t, clip.length) : Mathf.Clamp(t, 0f, clip.length);
         }
 
         /// <summary>The prefab nodes our decoded rig paths map onto.</summary>

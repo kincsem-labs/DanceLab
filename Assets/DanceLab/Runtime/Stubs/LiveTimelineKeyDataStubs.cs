@@ -711,7 +711,7 @@ namespace Gallop.Live.Cutt
         public int easingType;
         public int _currentVersion;
         public int _lightContainerCount;
-        public vector[] MaskScaleArray;
+        public float[] MaskScaleArray;
         public LiveTransmittedLightMaskScaleKeyValue[] _maskScaleKeyValueList;
         public byte _isBlinkLightColorPowerLinked;
     }
@@ -985,20 +985,20 @@ namespace Gallop.Live.Cutt
         public AnimationCurve curve;
         public int easingType;
         public int LightBlendMode;
-        public vector[] color0Array;
-        public vector[] color1Array;
-        public vector[] powerArray;
-        public vector[] isReverseHueArray;
-        public vector[] CmnColorType0Array;
-        public vector[] CmnColorType1Array;
-        public vector[] CharacterIndex0Array;
-        public vector[] CharacterIndex1Array;
-        public vector[] IsColorBlend0Array;
-        public vector[] IsColorBlend1Array;
-        public vector[] ColorBlendRate0Array;
-        public vector[] ColorBlendRate1Array;
-        public vector[] AltCharaColor0Array;
-        public vector[] AltCharaColor1Array;
+        public ColorRGBA[] color0Array;
+        public ColorRGBA[] color1Array;
+        public float[] powerArray;
+        public byte[] isReverseHueArray;
+        public int[] CmnColorType0Array;
+        public int[] CmnColorType1Array;
+        public int[] CharacterIndex0Array;
+        public int[] CharacterIndex1Array;
+        public byte[] IsColorBlend0Array;
+        public byte[] IsColorBlend1Array;
+        public float[] ColorBlendRate0Array;
+        public float[] ColorBlendRate1Array;
+        public ColorRGBA[] AltCharaColor0Array;
+        public ColorRGBA[] AltCharaColor1Array;
         public int pattern;
         public int colorType;
         public float powerMin;
@@ -1543,7 +1543,7 @@ namespace Gallop.Live.Cutt
         public Vector2f OffsetDirectionExpand;
         public float OffsetScaleExpand;
         public byte IsCharacterListMode;
-        public vector[] VisibleIndexList;
+        public int[] VisibleIndexList;
         public int DownscaleFactor;
         public float MinDepthValue;
         public float MaxDepthValue;
@@ -1647,8 +1647,8 @@ namespace Gallop.Live.Cutt
         public byte EnableBodyCySpring;
         public byte EnableSkirtCySpring;
         public byte EnableTailCySpring;
-        public vector[] TargetCySpringBornNameList;
-        public vector[] TargetCySpringBornEnableList;
+        public string[] TargetCySpringBornNameList;
+        public byte[] TargetCySpringBornEnableList;
     }
     [Serializable]
     public class LiveTimelineKeyCharaNodeOffsetDataList
@@ -1685,10 +1685,10 @@ namespace Gallop.Live.Cutt
         public AnimationCurve curve;
         public int easingType;
         public int positionFlag;
-        public vector[] hightMax;
-        public vector[] lightColor;
-        public vector[] LightBlendModeArray;
-        public vector[] EasingArray;
+        public float[] hightMax;
+        public ColorRGBA[] lightColor;
+        public int[] LightBlendModeArray;
+        public int[] EasingArray;
     }
     [Serializable]
     public class LiveTimelineKeyChromaticAberrationDataList
