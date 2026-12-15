@@ -95,6 +95,7 @@ namespace DanceLab.Runtime
             HasPrevRawRootPos = false;
             PrevRawRootWorldPos = Vector3.zero;
             RootCorrection = Vector3.zero;
+            offStage = false;
             ClearStance();
         }
 
@@ -1189,10 +1190,23 @@ namespace DanceLab.Runtime
         private bool hasSlot;
 
         /// <summary>
+        /// True while the clip's own root track carries this dancer past the
+        /// practice room's edge, so she has left the stage and is hidden.
+        /// </summary>
+        public bool offStage;
+
+        /// <summary>
         /// True when the motion clip's own root track places this dancer, so her
         /// travel is the concert's staging and must not be taken back.
         /// </summary>
         public bool keepClipTravel;
+
+        /// <summary>
+        /// True in the lined-up practice mode: horizontal root travel is taken
+        /// back, while the clip's own small stance motion and jump arc remain.
+        /// This is global for every concert and every motion type.
+        /// </summary>
+        public bool holdStaticPosition;
 
         /// <summary>
         /// True when the dancer's own walk is kept but measured from where she
@@ -1288,6 +1302,28 @@ namespace DanceLab.Runtime
             BindRoot.localPosition = BindRoot.localPosition - travelOrigin;
         }
 
+        /// <summary>Re-anchors the static root when the practice mode changes.</summary>
+        public void ResetRootAnchor()
+        {
+            planted = false;
+        }
+
+        /// <summary>
+        /// Re-syncs the frozen anchor to the root's current value, so a later
+        /// CancelRootOffset keeps the travel made since the last sync instead
+        /// of dragging the dancer back to an older mark.
+        /// </summary>
+        public void RefreshPlantedAnchor()
+        {
+            if (BindRoot == null)
+            {
+                return;
+            }
+
+            plantedAnchor = BindRoot.localPosition;
+            planted = true;
+        }
+
         /// <summary>
         /// Pins the animated Position node to one spot. Concert clips bake locomotion
         /// into this node, so for practice we freeze it at its opening value; assigning
@@ -1304,6 +1340,22 @@ namespace DanceLab.Runtime
             // is the concert's staging and must not be frozen at its opening value
             if (keepClipTravel)
             {
+                return;
+            }
+
+            // static mode takes back only horizontal locomotion. the clip's
+            // vertical arc stays on the root so a jump still leaves the floor
+            if (holdStaticPosition)
+            {
+                if (!planted)
+                {
+                    plantedAnchor = BindRoot.localPosition;
+                    planted = true;
+                }
+                BindRoot.localPosition = new Vector3(
+                    plantedAnchor.x,
+                    BindRoot.localPosition.y,
+                    plantedAnchor.z);
                 return;
             }
 
@@ -1330,9 +1382,11 @@ namespace DanceLab.Runtime
         /// </summary>
         public void HoldGround()
         {
-            // when the clip's own root track places the dancer, its travel is the
+            // when the clip's own root track places this dancer, its travel is the
             // concert's staging and must survive, so nothing is taken back here
-            if (keepClipTravel)
+            // the lined-up static mode has no baked travel to hold against, so it
+            // also skips the mesh-bounds correction that caused micro-gliding
+            if (keepClipTravel || holdStaticPosition)
             {
                 return;
             }
@@ -1608,10 +1662,14 @@ namespace DanceLab.Runtime
 
             if (snapSideways)
             {
-                var bounds = renderer.bounds;
+                // a skinned mesh's bounds move with every arm swing and stance
+                // shift. using that moving box as a floor mark drags the whole
+                // body sideways every frame, which is the micro-glide. the
+                // dancer's hip is the stable point her lane mark refers to.
+                var centre = CoreCentre;
                 var world = Instance.transform.position;
-                var dx = mark.x - bounds.center.x;
-                var dz = mark.z - bounds.center.z;
+                var dx = mark.x - centre.x;
+                var dz = mark.z - centre.z;
                 if (Mathf.Abs(dx) > 0.0005f || Mathf.Abs(dz) > 0.0005f)
                 {
                     Instance.transform.position =
