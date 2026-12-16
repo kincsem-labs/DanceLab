@@ -1082,6 +1082,72 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// The world positions of the dancer's rendered feet and body, read from
+        /// the bones that are actually drawn: the left and right foot (the lower
+        /// of the ankle and toe bone) and the hip, which is her centre. Also the
+        /// clip's own raw root travel, which the composition adds on top of the
+        /// formation anchor. Logged per frame so a placement defect is measured
+        /// on the body that is drawn, not on the anchor that feeds it.
+        /// </summary>
+        public void MeasureRenderedPose(
+            out Vector3 body,
+            out Vector3 leftFoot,
+            out Vector3 rightFoot,
+            out Vector3 clipRoot)
+        {
+            body = CoreCentre;
+            clipRoot = BindRoot != null ? BindRoot.localPosition : Vector3.zero;
+            leftFoot = Vector3.zero;
+            rightFoot = Vector3.zero;
+            if (Instance == null)
+            {
+                return;
+            }
+
+            var lf = LowestFootBone(true);
+            var rf = LowestFootBone(false);
+            if (lf != null)
+            {
+                leftFoot = lf.position;
+            }
+            if (rf != null)
+            {
+                rightFoot = rf.position;
+            }
+        }
+
+        /// <summary>
+        /// The lower of the ankle and toe bones on one side, in world space, so
+        /// the logged foot is the point that actually reaches the floor.
+        /// </summary>
+        private Transform LowestFootBone(bool left)
+        {
+            if (Instance == null)
+            {
+                return null;
+            }
+
+            var names = left
+                ? new[] { "Ankle_offset_L", "Toe_offset_L" }
+                : new[] { "Ankle_offset_R", "Toe_offset_R" };
+
+            Transform lowest = null;
+            foreach (var name in names)
+            {
+                var node = FindBone(Instance.transform, name);
+                if (node == null)
+                {
+                    continue;
+                }
+                if (lowest == null || node.position.y < lowest.position.y)
+                {
+                    lowest = node;
+                }
+            }
+            return lowest;
+        }
+
+        /// <summary>
         /// Shows or hides this dancer, following the concert's own switch for which
         /// performers are on stage at this moment.
         /// </summary>

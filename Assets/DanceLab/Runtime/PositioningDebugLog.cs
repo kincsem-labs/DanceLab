@@ -37,7 +37,9 @@ namespace DanceLab.Runtime
                 writer = new StreamWriter(path, append: false) { AutoFlush = true };
                 writer.WriteLine(
                     "t,slot,authored_x,authored_z,has_authored,visible,concert_visible," +
-                    "host_x,host_y,host_z,world_x,world_y,world_z,corr_x,corr_z");
+                    "host_x,host_y,host_z,world_x,world_y,world_z,corr_x,corr_z," +
+                    "body_x,body_y,body_z,footL_x,footL_y,footL_z,footR_x,footR_y,footR_z," +
+                    "root_x,root_y,root_z");
             }
             catch (Exception e)
             {
@@ -55,7 +57,11 @@ namespace DanceLab.Runtime
             bool concertVisible,
             Vector3 host,
             Vector3 world,
-            Vector2 rootCorrection)
+            Vector2 rootCorrection,
+            Vector3 body,
+            Vector3 leftFoot,
+            Vector3 rightFoot,
+            Vector3 clipRoot)
         {
             if (!Enabled)
             {
@@ -65,7 +71,8 @@ namespace DanceLab.Runtime
             var a = authored ?? Vector3.zero;
             writer.WriteLine(string.Format(
                 CultureInfo.InvariantCulture,
-                "{0:F4},{1},{2:F4},{3:F4},{4},{5},{6},{7:F4},{8:F4},{9:F4},{10:F4},{11:F4},{12:F4},{13:F4},{14:F4}",
+                "{0:F4},{1},{2:F4},{3:F4},{4},{5},{6},{7:F4},{8:F4},{9:F4},{10:F4},{11:F4},{12:F4},{13:F4},{14:F4}," +
+                "{15:F4},{16:F4},{17:F4},{18:F4},{19:F4},{20:F4},{21:F4},{22:F4},{23:F4},{24:F4},{25:F4},{26:F4}",
                 time,
                 slot,
                 a.x, a.z,
@@ -74,7 +81,11 @@ namespace DanceLab.Runtime
                 concertVisible ? 1 : 0,
                 host.x, host.y, host.z,
                 world.x, world.y, world.z,
-                rootCorrection.x, rootCorrection.y));
+                rootCorrection.x, rootCorrection.y,
+                body.x, body.y, body.z,
+                leftFoot.x, leftFoot.y, leftFoot.z,
+                rightFoot.x, rightFoot.y, rightFoot.z,
+                clipRoot.x, clipRoot.y, clipRoot.z));
         }
 
         internal static void Event(double time, string slot, string kind, string detail)

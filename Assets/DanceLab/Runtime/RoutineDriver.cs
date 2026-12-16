@@ -1215,6 +1215,8 @@ namespace DanceLab.Runtime
                         var host = slot.member.transform.position;
                         var world = slot.member.WorldSpot;
                         var corr = slot.member.RootCorrection;
+                        Vector3 body, footL, footR, clipRoot;
+                        slot.member.MeasureRenderedPose(out body, out footL, out footR, out clipRoot);
                         PositioningDebugLog.Row(
                             routineTime,
                             slot.slotGroup,
@@ -1223,7 +1225,11 @@ namespace DanceLab.Runtime
                             slot.concertVisible,
                             host,
                             world,
-                            new Vector2(corr.x, corr.z));
+                            new Vector2(corr.x, corr.z),
+                            body,
+                            footL,
+                            footR,
+                            clipRoot);
                     }
                 }
 
