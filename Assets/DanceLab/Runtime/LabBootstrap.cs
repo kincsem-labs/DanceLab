@@ -2508,11 +2508,14 @@ namespace DanceLab.Runtime
         /// so a rule that framed the reach zoomed and panned every time
         /// somebody turned.
         ///
-        /// a value of 0.9 puts each corner dancer's centre at 90 percent of
-        /// the way from the frame's middle to its edge, which leaves 10
-        /// percent of the half width as margin past each of them.
+        /// the owner's settled margin: empty space beyond the outermost
+        /// dancer, expressed as padding 0.8 — the frame reaches 0.8 of the
+        /// half-span past the corner dancer, which is the same constraint
+        /// as centres reaching 1 / (1 + 0.8) = 0.556 of the half width.
+        /// the 0.9 default that replaced it left only ten percent of margin
+        /// and read as too close; 0.556 restores the wide framing.
         /// </summary>
-        private static float dynamicCastSpanFill = EnvFloat("DANCE_CAM_SPAN_FILL", 0.9f);
+        private static float dynamicCastSpanFill = EnvFloat("DANCE_CAM_SPAN_FILL", 0.556f);
 
         /// <summary>
         /// How wide a performer's body is, as a share of her standing height.
