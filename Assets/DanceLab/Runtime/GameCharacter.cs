@@ -46,17 +46,6 @@ namespace DanceLab.Runtime
         public bool HasPrevRootPos { get; set; }
 
         /// <summary>
-        /// Previous frame's raw sampled root, before any repair correction was
-        /// put back on it. the snap check reads this, because a corrected
-        /// position carries the previous correction and would read the repair
-        /// itself as a fresh jump.
-        /// </summary>
-        public Vector3 PrevRawRootWorldPos { get; set; }
-
-        /// <summary>Whether a previous raw root position has been recorded.</summary>
-        public bool HasPrevRawRootPos { get; set; }
-
-        /// <summary>
         /// The correction kept on top of the clip's own root track. The clip writes
         /// the root every frame, so a snap is repaired by adding to this offset
         /// rather than by overwriting the sampled value, which the clip would undo
@@ -92,367 +81,39 @@ namespace DanceLab.Runtime
         {
             HasPrevRootPos = false;
             PrevRootWorldPos = Vector3.zero;
-            HasPrevRawRootPos = false;
-            PrevRawRootWorldPos = Vector3.zero;
             RootCorrection = Vector3.zero;
-            offStage = false;
-            ClearStance();
+            seamHoldFrames = 0;
         }
 
         /// <summary>
-        /// Planted foot heights for each side, learned from the current clip.
-        /// Separate references let one raised foot remain ordinary footwork
-        /// while a jump raises both feet together.
+        /// Frames left where the snap check is suspended because the clip just
+        /// switched. The game blends across a motion switch (UseSecondMotion), so
+        /// the root jump at the seam is the blend, not locomotion to repair.
         /// </summary>
-        private float stanceLeftFootY = float.NaN;
-        private float stanceRightFootY = float.NaN;
-        private bool airtimeLatched;
-        private int groundedFrames;
-
-        private static float JumpClearanceThreshold
-        {
-            get
-            {
-                var raw = Environment.GetEnvironmentVariable("DANCE_JUMP_CLEARANCE");
-                float value;
-                if (!float.TryParse(raw, out value) || value <= 0f)
-                {
-                    return 0.10f;
-                }
-
-                return value;
-            }
-        }
-
-        private static float JumpExitClearance
-        {
-            get
-            {
-                var raw = Environment.GetEnvironmentVariable("DANCE_JUMP_EXIT_CLEARANCE");
-                float value;
-                if (!float.TryParse(raw, out value) || value < 0f)
-                {
-                    return 0.03f;
-                }
-
-                return value;
-            }
-        }
-
-        private static int JumpLandingFrames
-        {
-            get
-            {
-                var raw = Environment.GetEnvironmentVariable("DANCE_JUMP_LANDING_FRAMES");
-                int value;
-                if (!int.TryParse(raw, out value) || value < 1)
-                {
-                    return 2;
-                }
-
-                return value;
-            }
-        }
-
-        /// <summary>Forgets the learned stance, so a new clip starts its own.</summary>
-        public void ClearStance()
-        {
-            stanceLeftFootY = float.NaN;
-            stanceRightFootY = float.NaN;
-            airtimeLatched = false;
-            groundedFrames = 0;
-        }
+        private int seamHoldFrames;
 
         /// <summary>
-        /// Finds the planted foot heights by sampling the whole clip before it is
-        /// played. Learning this from live frames would mistake a clip that
-        /// opens in midair for a new floor level.
+        /// Suspends the per-frame snap check for a short window after a clip
+        /// switch. 30 frames at 60 fps is half a second, the game's own blend
+        /// length across a motion switch.
         /// </summary>
-        public void PrepareStance(AnimationClip clip)
+        public void HoldRootAcrossSeam()
         {
-            if (clip == null || Instance == null || clip.length <= 0f)
-            {
-                return;
-            }
-
-            var pose = CaptureLocalPose(Instance.transform);
-            var sampleCount = Mathf.Max(2, Mathf.CeilToInt(clip.length * clip.frameRate) + 1);
-            var leftSamples = new List<float>(sampleCount);
-            var rightSamples = new List<float>(sampleCount);
-            try
-            {
-                for (var i = 0; i < sampleCount; i++)
-                {
-                    var time = clip.length * i / (sampleCount - 1);
-                    clip.SampleAnimation(Instance, time);
-                    var left = LocalFootY(true);
-                    var right = LocalFootY(false);
-                    if (!float.IsNaN(left))
-                    {
-                        leftSamples.Add(left);
-                    }
-
-                    if (!float.IsNaN(right))
-                    {
-                        rightSamples.Add(right);
-                    }
-                }
-            }
-            finally
-            {
-                RestoreLocalPose(pose);
-            }
-
-            stanceLeftFootY = PlantedBaseline(leftSamples);
-            stanceRightFootY = PlantedBaseline(rightSamples);
-            airtimeLatched = false;
-            groundedFrames = 0;
-        }
-
-        private struct LocalPose
-        {
-            public Transform transform;
-            public Vector3 localPosition;
-            public Quaternion localRotation;
-            public Vector3 localScale;
-        }
-
-        private static List<LocalPose> CaptureLocalPose(Transform root)
-        {
-            var pose = new List<LocalPose>();
-            CaptureLocalPose(root, pose);
-            return pose;
-        }
-
-        private static void CaptureLocalPose(Transform current, List<LocalPose> pose)
-        {
-            pose.Add(new LocalPose
-            {
-                transform = current,
-                localPosition = current.localPosition,
-                localRotation = current.localRotation,
-                localScale = current.localScale
-            });
-
-            for (var i = 0; i < current.childCount; i++)
-            {
-                CaptureLocalPose(current.GetChild(i), pose);
-            }
-        }
-
-        private static void RestoreLocalPose(List<LocalPose> pose)
-        {
-            if (pose == null)
-            {
-                return;
-            }
-
-            for (var i = pose.Count - 1; i >= 0; i--)
-            {
-                var item = pose[i];
-                if (item.transform == null)
-                {
-                    continue;
-                }
-
-                item.transform.localPosition = item.localPosition;
-                item.transform.localRotation = item.localRotation;
-                item.transform.localScale = item.localScale;
-            }
-        }
-
-        /// <summary>
-        /// Finds the planted foot height from the low end of the clip's contact
-        /// distribution. The lowest sustained contact is the floor reference,
-        /// while a foot that spends most of the clip raised is not mistaken for
-        /// the stance. Short crouches and transient samples do not dominate the
-        /// selected percentile.
-        /// </summary>
-        private static float PlantedBaseline(List<float> samples)
-        {
-            if (samples == null || samples.Count == 0)
-            {
-                return float.NaN;
-            }
-
-            var percentile = 0.05f;
-            var rawPercentile = Environment.GetEnvironmentVariable("DANCE_STANCE_PERCENTILE");
-            float configuredPercentile;
-            if (float.TryParse(rawPercentile, out configuredPercentile) &&
-                configuredPercentile > 0f && configuredPercentile < 1f)
-            {
-                percentile = configuredPercentile;
-            }
-
-            var clusterRadius = 0.015f;
-            var rawRadius = Environment.GetEnvironmentVariable("DANCE_STANCE_CLUSTER");
-            float configuredRadius;
-            if (float.TryParse(rawRadius, out configuredRadius) && configuredRadius > 0f)
-            {
-                clusterRadius = configuredRadius;
-            }
-
-            var sorted = new List<float>(samples);
-            sorted.Sort();
-            var percentileIndex = Mathf.Clamp(
-                Mathf.FloorToInt(percentile * (sorted.Count - 1)),
-                0,
-                sorted.Count - 1);
-            var candidate = sorted[percentileIndex];
-            var total = 0f;
-            var sampleCount = 0;
-            foreach (var sample in samples)
-            {
-                if (Mathf.Abs(sample - candidate) <= clusterRadius)
-                {
-                    total += sample;
-                    sampleCount++;
-                }
-            }
-
-            return sampleCount > 0 ? total / sampleCount : candidate;
-        }
-
-        /// <summary>
-        /// True while an authored two-foot jump is in progress. The event stays
-        /// latched until either foot establishes contact with its planted
-        /// stance, so the landing is not clipped by the entry threshold.
-        /// </summary>
-        public bool IsAirborne
-        {
-            get { return airtimeLatched; }
-        }
-
-        /// <summary>
-        /// The clip-switch blend window: the root jump at a seam is the blend,
-        /// not locomotion to repair, and the outgoing pose is carried into the
-        /// incoming one across the window.
-        /// </summary>
-        public const float SeamBlendSeconds = 0.5f;
-
-        /// <summary>Song time after which the seam window is closed.</summary>
-        private double seamHoldUntilTime;
-
-        /// <summary>The outgoing clip's sampled rotations during the blend.</summary>
-        private readonly Dictionary<string, Quaternion> seamOutgoingRotations =
-            new Dictionary<string, Quaternion>();
-
-        /// <summary>The incoming clip's sampled rotations during the blend.</summary>
-        private readonly Dictionary<string, Quaternion> seamIncomingRotations =
-            new Dictionary<string, Quaternion>();
-
-        /// <summary>The incoming clip's sampled local positions during the blend.</summary>
-        private readonly Dictionary<string, Vector3> seamIncomingPositions =
-            new Dictionary<string, Vector3>();
-
-        /// <summary>
-        /// Starts the practice-room clip-switch blend window.
-        /// </summary>
-        public void HoldRootAcrossSeam(double routineTime)
-        {
-            seamHoldUntilTime = routineTime + SeamBlendSeconds;
-        }
-
-        /// <summary>
-        /// Cancels a seam blend that belongs to a discontinuous seek.
-        /// </summary>
-        public void CancelSeamBlend()
-        {
-            seamHoldUntilTime = 0.0;
+            seamHoldFrames = 30;
         }
 
         /// <summary>True while a clip-switch blend is still running.</summary>
-        public bool InSeamBlend(double routineTime)
+        public bool InSeamBlend
         {
-            return routineTime < seamHoldUntilTime;
-        }
-
-        /// <summary>
-        /// Crossfades the live incoming pose from the outgoing clip across the
-        /// half-second practice-room seam window, so a clip that opens facing
-        /// the other way turns into it instead of snapping. The outgoing clip is
-        /// sampled at its own current time on every frame of the window, so it
-        /// keeps moving instead of being frozen at the switch, and the incoming
-        /// clip's own positions are kept so the blend never has to snap back.
-        /// </summary>
-        public void ApplySeamBlend(AnimationClip outgoing, float outgoingTime, bool outgoingLoop, float weight)
-        {
-            if (Instance == null || outgoing == null)
+            get
             {
-                return;
+                if (seamHoldFrames > 0)
+                {
+                    seamHoldFrames--;
+                    return true;
+                }
+                return false;
             }
-
-            seamIncomingRotations.Clear();
-            seamIncomingPositions.Clear();
-            CapturePose(seamIncomingRotations, seamIncomingPositions);
-
-            outgoing.SampleAnimation(Instance, ClipSampleTime(outgoing, outgoingTime, outgoingLoop));
-            seamOutgoingRotations.Clear();
-            CaptureRotations(seamOutgoingRotations);
-
-            foreach (var entry in OrderedNodes)
-            {
-                var node = entry.Value;
-                if (node == null)
-                {
-                    continue;
-                }
-
-                if (seamOutgoingRotations.TryGetValue(entry.Key, out var outgoingRotation) &&
-                    seamIncomingRotations.TryGetValue(entry.Key, out var incomingRotation))
-                {
-                    node.localRotation = Quaternion.Slerp(outgoingRotation, incomingRotation, weight);
-                }
-
-                if (seamIncomingPositions.TryGetValue(entry.Key, out var incomingPosition))
-                {
-                    node.localPosition = incomingPosition;
-                }
-            }
-        }
-
-        /// <summary>
-        /// Captures the live pose of every bound node.
-        /// </summary>
-        private void CapturePose(Dictionary<string, Quaternion> rotations,
-            Dictionary<string, Vector3> positions)
-        {
-            rotations.Clear();
-            positions.Clear();
-            foreach (var entry in OrderedNodes)
-            {
-                var node = entry.Value;
-                if (node == null)
-                {
-                    continue;
-                }
-
-                rotations[entry.Key] = node.localRotation;
-                positions[entry.Key] = node.localPosition;
-            }
-        }
-
-        /// <summary>
-        /// Captures the live rotation of every bound node.
-        /// </summary>
-        private void CaptureRotations(Dictionary<string, Quaternion> rotations)
-        {
-            rotations.Clear();
-            foreach (var entry in OrderedNodes)
-            {
-                var node = entry.Value;
-                if (node != null)
-                {
-                    rotations[entry.Key] = node.localRotation;
-                }
-            }
-        }
-
-        /// <summary>Clamps a clip time to the clip's own length.</summary>
-        private static float ClipSampleTime(AnimationClip clip, float clipTime, bool loop)
-        {
-            var t = Mathf.Max(0f, clipTime);
-            return loop ? Mathf.Repeat(t, clip.length) : Mathf.Clamp(t, 0f, clip.length);
         }
 
         /// <summary>The prefab nodes our decoded rig paths map onto.</summary>
@@ -1190,23 +851,10 @@ namespace DanceLab.Runtime
         private bool hasSlot;
 
         /// <summary>
-        /// True while the clip's own root track carries this dancer past the
-        /// practice room's edge, so she has left the stage and is hidden.
-        /// </summary>
-        public bool offStage;
-
-        /// <summary>
         /// True when the motion clip's own root track places this dancer, so her
         /// travel is the concert's staging and must not be taken back.
         /// </summary>
         public bool keepClipTravel;
-
-        /// <summary>
-        /// True in the lined-up practice mode: horizontal root travel is taken
-        /// back, while the clip's own small stance motion and jump arc remain.
-        /// This is global for every concert and every motion type.
-        /// </summary>
-        public bool holdStaticPosition;
 
         /// <summary>
         /// True when the dancer's own walk is kept but measured from where she
@@ -1302,28 +950,6 @@ namespace DanceLab.Runtime
             BindRoot.localPosition = BindRoot.localPosition - travelOrigin;
         }
 
-        /// <summary>Re-anchors the static root when the practice mode changes.</summary>
-        public void ResetRootAnchor()
-        {
-            planted = false;
-        }
-
-        /// <summary>
-        /// Re-syncs the frozen anchor to the root's current value, so a later
-        /// CancelRootOffset keeps the travel made since the last sync instead
-        /// of dragging the dancer back to an older mark.
-        /// </summary>
-        public void RefreshPlantedAnchor()
-        {
-            if (BindRoot == null)
-            {
-                return;
-            }
-
-            plantedAnchor = BindRoot.localPosition;
-            planted = true;
-        }
-
         /// <summary>
         /// Pins the animated Position node to one spot. Concert clips bake locomotion
         /// into this node, so for practice we freeze it at its opening value; assigning
@@ -1340,22 +966,6 @@ namespace DanceLab.Runtime
             // is the concert's staging and must not be frozen at its opening value
             if (keepClipTravel)
             {
-                return;
-            }
-
-            // static mode takes back only horizontal locomotion. the clip's
-            // vertical arc stays on the root so a jump still leaves the floor
-            if (holdStaticPosition)
-            {
-                if (!planted)
-                {
-                    plantedAnchor = BindRoot.localPosition;
-                    planted = true;
-                }
-                BindRoot.localPosition = new Vector3(
-                    plantedAnchor.x,
-                    BindRoot.localPosition.y,
-                    plantedAnchor.z);
                 return;
             }
 
@@ -1382,11 +992,9 @@ namespace DanceLab.Runtime
         /// </summary>
         public void HoldGround()
         {
-            // when the clip's own root track places this dancer, its travel is the
+            // when the clip's own root track places the dancer, its travel is the
             // concert's staging and must survive, so nothing is taken back here
-            // the lined-up static mode has no baked travel to hold against, so it
-            // also skips the mesh-bounds correction that caused micro-gliding
-            if (keepClipTravel || holdStaticPosition)
+            if (keepClipTravel)
             {
                 return;
             }
@@ -1518,40 +1126,6 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// Lowest foot height on one side relative to the rig root, so the value
-        /// does not change when the body is moved by a grounding correction.
-        /// </summary>
-        public float LocalFootY(bool left)
-        {
-            if (Instance == null)
-            {
-                return float.NaN;
-            }
-
-            var lowest = float.NaN;
-            var names = left
-                ? new[] { "Ankle_offset_L", "Toe_offset_L" }
-                : new[] { "Ankle_offset_R", "Toe_offset_R" };
-
-            foreach (var name in names)
-            {
-                var node = FindBone(Instance.transform, name);
-                if (node == null)
-                {
-                    continue;
-                }
-
-                var y = node.position.y - Instance.transform.position.y;
-                if (float.IsNaN(lowest) || y < lowest)
-                {
-                    lowest = y;
-                }
-            }
-
-            return lowest;
-        }
-
-        /// <summary>
         /// Direction the body faces, taken from the feet. The sole bones point along
         /// the body's forward axis, so their horizontal direction says which way the
         /// dancer looks without guessing an angle.
@@ -1662,14 +1236,10 @@ namespace DanceLab.Runtime
 
             if (snapSideways)
             {
-                // a skinned mesh's bounds move with every arm swing and stance
-                // shift. using that moving box as a floor mark drags the whole
-                // body sideways every frame, which is the micro-glide. the
-                // dancer's hip is the stable point her lane mark refers to.
-                var centre = CoreCentre;
+                var bounds = renderer.bounds;
                 var world = Instance.transform.position;
-                var dx = mark.x - centre.x;
-                var dz = mark.z - centre.z;
+                var dx = mark.x - bounds.center.x;
+                var dz = mark.z - bounds.center.z;
                 if (Mathf.Abs(dx) > 0.0005f || Mathf.Abs(dz) > 0.0005f)
                 {
                     Instance.transform.position =
@@ -1683,43 +1253,12 @@ namespace DanceLab.Runtime
                 return true;
             }
 
-            var left = LocalFootY(true);
-            var right = LocalFootY(false);
-            var haveLeft = !float.IsNaN(left) && !float.IsNaN(stanceLeftFootY);
-            var haveRight = !float.IsNaN(right) && !float.IsNaN(stanceRightFootY);
-            var leftClearance = haveLeft ? left - stanceLeftFootY : 0f;
-            var rightClearance = haveRight ? right - stanceRightFootY : 0f;
-            if (haveLeft && haveRight &&
-                leftClearance >= JumpClearanceThreshold &&
-                rightClearance >= JumpClearanceThreshold)
+            var dy = floorY - footY;
+            if (Mathf.Abs(dy) > 0.0005f)
             {
-                airtimeLatched = true;
-                groundedFrames = 0;
-            }
-            else if (airtimeLatched && haveLeft && haveRight &&
-                     Mathf.Min(leftClearance, rightClearance) <= JumpExitClearance)
-            {
-                groundedFrames++;
-                if (groundedFrames >= JumpLandingFrames)
-                {
-                    airtimeLatched = false;
-                    groundedFrames = 0;
-                }
-            }
-            else if (!airtimeLatched)
-            {
-                groundedFrames = 0;
-            }
-
-            if (!IsAirborne)
-            {
-                var dy = floorY - footY;
-                if (Mathf.Abs(dy) > 0.0005f)
-                {
-                    var height = Instance.transform.position;
-                    Instance.transform.position =
-                        new Vector3(height.x, height.y + dy, height.z);
-                }
+                var height = Instance.transform.position;
+                Instance.transform.position =
+                    new Vector3(height.x, height.y + dy, height.z);
             }
 
             return true;

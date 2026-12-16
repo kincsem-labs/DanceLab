@@ -27,7 +27,7 @@ namespace Gallop.Live.Cutt
         public Vector3f charaPos;
         public Vector3f CharaPositionAtStartFrame;
         public byte IsUseCharaPositionAtPrevKeyStartFrame;
-        public Vector3f[] bezierPoints;
+        public vector[] bezierPoints;
         public int charaRelativeBase;
         public int charaRelativeParts;
         public float traceSpeed;
@@ -63,7 +63,7 @@ namespace Gallop.Live.Cutt
         public Vector3f charaPos;
         public Vector3f CharaPositionAtStartFrame;
         public byte IsUseCharaPositionAtPrevKeyStartFrame;
-        public Vector3f[] bezierPoints;
+        public vector[] bezierPoints;
         public float traceSpeed;
         public byte IsAttachedToProps;
         public int PropsIndex;
@@ -206,7 +206,7 @@ namespace Gallop.Live.Cutt
         public Vector3f charaPos;
         public Vector3f CharaPositionAtStartFrame;
         public byte IsUseCharaPositionAtPrevKeyStartFrame;
-        public Vector3f[] bezierPoints;
+        public vector[] bezierPoints;
         public int charaRelativeBase;
         public int charaRelativeParts;
         public float traceSpeed;
@@ -252,7 +252,7 @@ namespace Gallop.Live.Cutt
         public Vector3f charaPos;
         public Vector3f CharaPositionAtStartFrame;
         public byte IsUseCharaPositionAtPrevKeyStartFrame;
-        public Vector3f[] bezierPoints;
+        public vector[] bezierPoints;
         public float traceSpeed;
         public byte IsAttachedToProps;
         public int PropsIndex;
@@ -310,7 +310,7 @@ namespace Gallop.Live.Cutt
         public Vector3f charaPos;
         public Vector3f CharaPositionAtStartFrame;
         public byte IsUseCharaPositionAtPrevKeyStartFrame;
-        public Vector3f[] bezierPoints;
+        public vector[] bezierPoints;
         public int charaRelativeBase;
         public int charaRelativeParts;
         public float traceSpeed;
@@ -366,7 +366,7 @@ namespace Gallop.Live.Cutt
         public Vector3f charaPos;
         public Vector3f CharaPositionAtStartFrame;
         public byte IsUseCharaPositionAtPrevKeyStartFrame;
-        public Vector3f[] bezierPoints;
+        public vector[] bezierPoints;
         public float traceSpeed;
         public byte IsAttachedToProps;
         public int PropsIndex;
@@ -647,7 +647,7 @@ namespace Gallop.Live.Cutt
         public Vector3f charaPos;
         public Vector3f CharaPositionAtStartFrame;
         public byte IsUseCharaPositionAtPrevKeyStartFrame;
-        public Vector3f[] bezierPoints;
+        public vector[] bezierPoints;
         public int charaRelativeBase;
         public int charaRelativeParts;
         public float traceSpeed;
@@ -695,7 +695,7 @@ namespace Gallop.Live.Cutt
         public Vector3f charaPos;
         public Vector3f CharaPositionAtStartFrame;
         public byte IsUseCharaPositionAtPrevKeyStartFrame;
-        public Vector3f[] bezierPoints;
+        public vector[] bezierPoints;
         public float traceSpeed;
         public byte IsAttachedToProps;
         public int PropsIndex;

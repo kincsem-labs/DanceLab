@@ -76,29 +76,6 @@ namespace DanceLab.Runtime
 
         public const double TimelineHz = 60.0;
 
-        /// <summary>
-        /// Static is the lined-up practice view: no positional travel except
-        /// jumps and the clip's own small stance motion. Dynamic restores the
-        /// concert's authored formation and clip-root choreography globally.
-        /// </summary>
-        public bool StaticPlacement => placementMode == PlacementMode.FixedLane;
-
-        /// <summary>
-        /// Applies the global practice-mode placement flags to one member.
-        /// </summary>
-        private void ConfigurePlacementTravel(GameCharacter member)
-        {
-            if (member == null)
-            {
-                return;
-            }
-            member.holdStaticPosition = placementMode == PlacementMode.FixedLane;
-            member.keepClipTravel = placementMode == PlacementMode.ClipRoot
-                || placementMode == PlacementMode.AuthoredTrack;
-            member.keepTravelFromStart = false;
-            member.ResetRootAnchor();
-        }
-
         /// <summary>Fixed playback step, so playback and the offline metric agree exactly.</summary>
         public const double FixedStep = 1.0 / 60.0;
 
@@ -597,39 +574,9 @@ namespace DanceLab.Runtime
             /// <summary>The clip this member is currently dancing, for change logging.</summary>
             public string activeClip;
 
-            /// <summary>The current clip's own time, kept for the seam blend.</summary>
-            public float activeClipTime;
-
-            /// <summary>The current clip's playback speed.</summary>
-            public float activeClipSpeed = 1f;
-
-            /// <summary>Whether the current clip loops.</summary>
-            public bool activeClipLoop;
-
-            /// <summary>The fallback clip this member is currently dancing, if any.</summary>
-            public AnimationClip activeFallbackClip;
-
             /// <summary>The scheduled segment this member is currently dancing.</summary>
             public int activeSegmentHead = int.MinValue;
             public int activeSegmentStart = int.MinValue;
-
-            /// <summary>The name of the clip this member was dancing before the last switch.</summary>
-            public string seamOutgoingClipName;
-
-            /// <summary>The outgoing clip's own time when the switch happened.</summary>
-            public float seamOutgoingTime;
-
-            /// <summary>The outgoing clip's playback speed.</summary>
-            public float seamOutgoingSpeed = 1f;
-
-            /// <summary>Whether the outgoing clip loops.</summary>
-            public bool seamOutgoingLoop;
-
-            /// <summary>Song time when the current seam blend began.</summary>
-            public double seamBlendStartTime;
-
-            /// <summary>True while the seam blend between two clips is running.</summary>
-            public bool seamBlendActive;
 
             /// <summary>
             /// How far this member's own clips carry her from where she started,
@@ -760,7 +707,6 @@ namespace DanceLab.Runtime
                 // a new routine starts a new walk, so the first scheduled
                 // segment re-anchors it instead of carrying the previous one
                 slot.activeClip = null;
-                slot.activeFallbackClip = null;
                 slot.activeSegmentHead = int.MinValue;
                 slot.activeSegmentStart = int.MinValue;
 
@@ -1187,16 +1133,13 @@ namespace DanceLab.Runtime
 
                     LogFormationCuts(slot);
 
-                    // the global practice toggle controls both the formation
-                    // and the clip-root travel for every concert and motion type
-                    ConfigurePlacementTravel(slot.member);
-
                     if (placementMode == PlacementMode.ClipRoot)
                     {
                         // the worksheet's stage track is the concert's own staging:
                         // it sets the slot's home and the clip's root track is the
                         // travel on top. sampling the clip after the formation
                         // offset lets the snap check see the clip's own move
+                        slot.member.keepClipTravel = true;
                         PoseMemberFromSchedule(slot, clips, ci);
                         ApplyFormationOffset(slot);
                         ClampMemberToRoomLive(slot);
@@ -1205,13 +1148,22 @@ namespace DanceLab.Runtime
 
                     if (placementMode == PlacementMode.AuthoredTrack)
                     {
-                        // dynamic mode follows the concert's authored formation
-                        // and the clip's own walk, run, slide and jump together
+                        // the composition rule is the dancer's world spot is
+                        // the clip's own root plus the concert's formation, so
+                        // the clip's root track has to stay alive and the
+                        // formation is the slot it rides on
+                        slot.member.keepClipTravel = true;
                         PlaceOnAuthoredSpot(slot, (float)routineTime);
                         PoseMemberFromSchedule(slot, clips, ci);
                         continue;
                     }
-                    if (placementMode != PlacementMode.FixedLane)
+                    if (placementMode == PlacementMode.FixedLane)
+                    {
+                        // the dancer's own walk is kept, measured from where she
+                        // started, so the walk-in and walk-out survive the line
+                        slot.member.keepTravelFromStart = true;
+                    }
+                    else
                     {
                         PlaceOnAuthoredSpot(slot, (float)routineTime);
                     }
@@ -1222,11 +1174,23 @@ namespace DanceLab.Runtime
 
                     if (placementMode == PlacementMode.FixedLane)
                     {
-                        // static keeps the clip's vertical arc and small stance
-                        // motion, but not its horizontal locomotion
+                        // the walk origin is captured once the first pose has been
+                        // written, so the travel is measured from her opening spot
+                        slot.member.CaptureTravelOrigin();
+                        // the clip's opening root offset is taken out of the
+                        // skeleton, so the root node carries only the travel
+                        // since she started and the lane mark can be where she
+                        // began
+                        slot.member.ApplyTravelFromStart();
                         PlaceInLane(slot);
                     }
                 }
+
+                // the feet are planted in every placement mode. the concert
+                // clips carry their own height on the root node, so without
+                // the plant the performers float above the floor, which puts
+                // them at the top of the frame and crops them.
+                PlantFeetAndFacing();
 
                 // the line's own marks can bring two performers onto the same
                 // spot, so they are spread apart. the concert's authored
@@ -1655,31 +1619,6 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// The lane mark each performer returns to. The fixed camera centres on
-        /// these marks, so a concert whose walks travel to different distances on
-        /// each side does not shift the whole group away from the middle of frame.
-        /// </summary>
-        public void CollectCastMarks(List<Vector3> places)
-        {
-            if (places == null)
-            {
-                return;
-            }
-
-            places.Clear();
-            foreach (var slot in ensemble)
-            {
-                if (slot.member?.Instance == null)
-                {
-                    continue;
-                }
-
-                var inLane = placementMode == PlacementMode.FixedLane && slot.hasLaneMark;
-                places.Add(inLane ? slot.laneMark : slot.member.WorldSpot);
-            }
-        }
-
-        /// <summary>
         /// The lane marks the cast stands on. The lined-up view is fixed and
         /// frames the line, so the marks are the framing and the dancer's own
         /// walk does not pull the view back as she moves.
@@ -1769,27 +1708,36 @@ namespace DanceLab.Runtime
 
                 var member = slot.member;
 
-                // the concert clips bake walking into the Position bone, so lane
-                // travel is carried by the performer's own root, not frozen here.
-                // the planted anchor is re-synced so a later switch out of lane
-                // mode starts from her current spot instead of an opening mark
-                member.RefreshPlantedAnchor();
+                // the concert clips bake walking into the Position bone, so freezing
+                // that node at its first value is what keeps a member on her lane
+                member.CancelRootOffset();
 
-                // the concert's own formation track authors each slot's facing. it
-                // is usually held, but a turn is authored as two keys, and a lane
-                // frozen at the opening angle walks backwards through every turn.
-                var yaw = slot.laneYaw;
-                Vector3 fp2; float frot2; bool fvis2;
-                if (formation != null
-                    && !string.IsNullOrEmpty(slot.slotGroup)
-                    && formation.Evaluate(slot.slotGroup, (float)routineTime, out fp2, out frot2, out fvis2))
+                // the concert's own formation track authors each slot's facing, so
+                // seed the solver with the rotY key at the current time instead of
+                // estimating it from a stride snapshot, which flips mid-step
+                if (!slot.laneYawSolved)
                 {
-                    yaw = frot2;
+                    Vector3 fp; float frot; bool fvis;
+                    if (formation != null
+                        && !string.IsNullOrEmpty(slot.slotGroup)
+                        && formation.HasRotationVariation(slot.slotGroup)
+                        && formation.Evaluate(slot.slotGroup, (float)routineTime, out fp, out frot, out fvis))
+                    {
+                        slot.laneYaw = frot;
+                        slot.laneYawSolved = true;
+                    }
+                    else
+                    {
+                        // fall back to the prefab's native facing; the concert clips
+                        // already carry the correct stage heading, so estimating yaw
+                        // from foot vectors only ever corrupts it
+                        slot.laneYaw = 0f;
+                        slot.laneYawSolved = true;
+                    }
                 }
 
-                slot.laneYaw = yaw;
                 member.Instance.transform.rotation =
-                    Quaternion.Euler(0f, yaw, 0f);
+                    Quaternion.Euler(0f, slot.laneYaw, 0f);
 
                 // the mark is snapped onto the drawn body, because the baked travel
                 // moves the body inside the rig as well as the rig itself. The
@@ -1888,9 +1836,8 @@ namespace DanceLab.Runtime
                 target = slot.lastShown;
             }
 
-            // a dancer the clip is carrying off the stage stays hidden; the
-            // rest of the cast is visible in the practice room
-            slot.visible = !member.offStage;
+            // nobody is ever hidden in the practice room
+            slot.visible = true;
             var nowVisible = !found || visible;
             if (nowVisible != slot.concertVisible)
             {
@@ -1993,38 +1940,10 @@ namespace DanceLab.Runtime
                         || routineTime - lastAppliedRoutineTime > 0.5;
                     if (isNewClip)
                     {
-                        var previousClipName = slot.activeClip;
-                        var previousClipTime = slot.activeClipTime;
-                        var previousClipSpeed = slot.activeClipSpeed;
-                        var previousClipLoop = slot.activeClipLoop;
                         slot.activeClip = activeSeg.clip;
-                        slot.activeFallbackClip = null;
-                        if (discontinuous)
-                        {
-                            slot.member.CancelSeamBlend();
-                            slot.seamBlendActive = false;
-                            slot.seamOutgoingClipName = null;
-                        }
-                        else
-                        {
-                            // carry the outgoing clip into the incoming one
-                            // across the practice-room seam window so the turn
-                            // reads as motion instead of a snap
-                            slot.seamBlendActive = true;
-                            slot.seamBlendStartTime = routineTime;
-                            slot.seamOutgoingClipName = previousClipName;
-                            slot.seamOutgoingTime = previousClipTime;
-                            slot.seamOutgoingSpeed = previousClipSpeed;
-                            slot.seamOutgoingLoop = previousClipLoop;
-                            slot.member.HoldRootAcrossSeam(routineTime);
-                        }
                         // a new clip starts a new root track, so the previous clip's
                         // snap repair must not ride onto it
                         slot.member.ResetRootTracking();
-                        // find the planted foot height across the whole new clip
-                        // before playback, so a clip that opens in midair keeps
-                        // its jump instead of learning the raised pose as the floor
-                        slot.member.PrepareStance(clipTable[sci]);
                         // the new clip's root track starts the performer at her
                         // own place in it, so she changes place in one frame.
                         // that is the concert switching her motion, so the
@@ -2060,12 +1979,6 @@ namespace DanceLab.Runtime
                             slot.member.ClearTravelOrigin();
                         }
                     }
-                    // the clip's own time is tracked every frame, so the seam
-                    // blend has the outgoing clip's true time at the switch
-                    slot.activeClipTime = (float)segClipTime;
-                    slot.activeClipSpeed = activeSeg.speed;
-                    slot.activeClipLoop = activeSeg.loop;
-
                     if (isNewClip)
                     {
                         Debug.Log($"[dancelab] SEGMENT member={slot.member.bodyBundleName} " +
@@ -2073,30 +1986,23 @@ namespace DanceLab.Runtime
                                   $"head={activeSeg.head} length={activeSeg.length} speed={activeSeg.speed:F2}");
                     }
 
-                    // carry the outgoing clip into the incoming one across the
-                    // practice-room seam window so the turn reads as motion
-                    // instead of a snap. the blend itself runs inside the pose
-                    // write, so every correction sees the same pose
                     PoseOnMember(slot.member, clipTable[sci], (float)segClipTime, slot, activeSeg.loop);
 
-                    // the practice-room seam window carries the outgoing clip
-                    // into the incoming one, so the seam is a turn rather than
-                    // a snap. the root jump at the switch is not locomotion to repair
+                    // the game blends across a clip switch for half a second
+                    // (UseSecondMotion), so a segment seam is not a snap: the root
+                    // jump at the switch is the blend, not locomotion to repair
+                    if (isNewClip)
+                    {
+                        slot.member.HoldRootAcrossSeam();
+                    }
+
                     return;
                 }
             }
 
             // the unscheduled fallback holds one clip for the whole routine, which
             // is the loop the worksheet would have asked for itself
-            var fallbackClip = clipTable[fallbackIndex];
-            if (slot.activeFallbackClip != fallbackClip)
-            {
-                slot.activeFallbackClip = fallbackClip;
-                slot.member.ResetRootTracking();
-                slot.member.PrepareStance(fallbackClip);
-            }
-
-            PoseOnMember(slot.member, fallbackClip, (float)routineTime, slot, true);
+            PoseOnMember(slot.member, clipTable[fallbackIndex], (float)routineTime, slot, true);
         }
 
         /// <summary>
@@ -2396,12 +2302,6 @@ namespace DanceLab.Runtime
             }
 
             var root = slot.member.BindRoot;
-            // a dancer the clip is carrying off the stage is not clamped, the
-            // same rule the dynamic path applies every frame
-            if (slot.member.offStage)
-            {
-                return;
-            }
             var clamped = ClampMemberToRoom(slot.member, root.position);
             if ((clamped - root.position).sqrMagnitude > 0.000001f)
             {
@@ -2425,45 +2325,6 @@ namespace DanceLab.Runtime
             // regardless of legacy Animation state bookkeeping
             clip.SampleAnimation(member.Instance, ClipSampleTime(clip, clipTime, loop));
 
-            // carry the outgoing clip into the incoming one across the
-            // practice-room seam window so the turn reads as motion instead of
-            // a snap. the outgoing clip is sampled at its own time on every
-            // frame of the window, so it keeps moving instead of being frozen
-            // at the switch
-            if (slot != null && slot.seamBlendActive)
-            {
-                var elapsed = routineTime - slot.seamBlendStartTime;
-                var progress = Mathf.Clamp01((float)(elapsed / GameCharacter.SeamBlendSeconds));
-                var outgoingIndex = IndexOfClip(slot.seamOutgoingClipName);
-                var outgoingClip = outgoingIndex >= 0 && clips != null ? clips[outgoingIndex] : null;
-                if (outgoingClip != null)
-                {
-                    slot.seamOutgoingTime +=
-                        (float)(routineTime - lastAppliedRoutineTime) * slot.seamOutgoingSpeed;
-                    member.ApplySeamBlend(
-                        outgoingClip,
-                        slot.seamOutgoingTime,
-                        slot.seamOutgoingLoop,
-                        Mathf.SmoothStep(0f, 1f, progress));
-                }
-
-                if (progress >= 1f)
-                {
-                    slot.seamBlendActive = false;
-                    slot.seamOutgoingClipName = null;
-                }
-            }
-
-            // the raw root is the clip's own track, with no repair on top of it.
-            // it is read before the correction is put back, because the repair
-            // has to be measured and stored against the raw value. deriving it
-            // from the corrected position instead made the correction subtract
-            // itself, which turned one real snap into an every-frame flicker
-            // and pinned the dancer in place.
-            var rawRootPos = member.BindRoot != null
-                ? member.BindRoot.position
-                : Vector3.zero;
-
             // the clip wrote the root from its own track, so the correction that
             // repaired an earlier snap is put back on top of it
             if (member.BindRoot != null && member.RootCorrection != Vector3.zero)
@@ -2481,69 +2342,28 @@ namespace DanceLab.Runtime
             // the worksheet's own stage moves are the concert's staging and are
             // not snaps, so the formation's contribution is taken back out before
             // the jump is measured
-            // lane mode keeps the clip's own walk: PlaceInLane and
-            // ApplyTravelFromStart own the world spot, so a root correction
-            // measured against the lane mark would cancel the very travel
-            // the mode exists to keep. the lane floor snap is the only
-            // correction that runs here.
-            var laneTravel = placementMode == PlacementMode.FixedLane;
-            if (laneTravel)
+            if (member.BindRoot != null)
             {
-                member.PrevRootWorldPos = member.BindRoot.position;
-                member.HasPrevRootPos = true;
-                member.PrevRawRootWorldPos = rawRootPos;
-                member.HasPrevRawRootPos = true;
-            }
-            else if (member.BindRoot != null)
-            {
-                // a concert's walk-off and exit runs bake a stage traversal far
-                // wider than the practice room. rather than pin her to the wall
-                // with a correction that grows every frame, she leaves the stage:
-                // hidden while the clip's own root track carries her past the
-                // room's edge, shown again if it brings her back inside. the test
-                // is on the clip's raw root, before any correction, so it reads
-                // the concert's own travel and not our repair of it. it runs here,
-                // above the seam branch, so a clip switch mid walk-off cannot
-                // clamp her to the wall for the length of the blend.
-                UpdateDanceRoomBounds();
-                var offStage = rawRootPos.x < danceRoomMin.x || rawRootPos.x > danceRoomMax.x
-                    || rawRootPos.z < danceRoomMin.z || rawRootPos.z > danceRoomMax.z;
-                member.offStage = offStage;
-                member.SetVisible(!offStage);
-                // the camera frames off slot.visible, so it is synced in the same
-                // frame the off-stage flag is set, never a frame late
-                if (slot != null)
-                {
-                    slot.visible = !offStage;
-                }
-
                 // while a clip-switch blend is running the root jump at the seam
                 // is the blend, not a snap, so the snap check is suspended and the
                 // position is only held inside the room
-                var inSeam = member.InSeamBlend(routineTime);
+                var inSeam = member.InSeamBlend;
                 var currPos = member.BindRoot.position;
                 if (inSeam)
                 {
                     member.PrevRootWorldPos = currPos;
                     member.HasPrevRootPos = true;
-                    member.PrevRawRootWorldPos = rawRootPos;
-                    member.HasPrevRawRootPos = true;
                     if (slot != null && slot.hasFormationOffset)
                     {
                         member.PrevFormationOffset = slot.formationOffset;
                     }
 
-                    // an off-stage dancer is not clamped, even across a seam:
-                    // the clip is carrying her off the stage, not into a wall
-                    if (!offStage)
+                    var seamHeld = ClampMemberToRoom(member, currPos);
+                    if ((seamHeld - currPos).sqrMagnitude > 0.000001f)
                     {
-                        var seamHeld = ClampMemberToRoom(member, currPos);
-                        if ((seamHeld - currPos).sqrMagnitude > 0.000001f)
-                        {
-                            member.SetRootCorrection(seamHeld - rawRootPos);
-                            member.BindRoot.position = seamHeld;
-                            member.PrevRootWorldPos = seamHeld;
-                        }
+                        member.SetRootCorrection(seamHeld - currPos);
+                        member.BindRoot.position = seamHeld;
+                        member.PrevRootWorldPos = seamHeld;
                     }
 
                     member.CancelRootOffset();
@@ -2552,11 +2372,7 @@ namespace DanceLab.Runtime
 
                 if (member.HasPrevRootPos)
                 {
-                    // the jump is judged on the clip's OWN root, with the
-                    // concert's staging taken out. judging the corrected
-                    // position instead read the previous repair as a fresh
-                    // jump, because the correction was still on it, so one
-                    // real snap kept re-triggering itself every frame.
+                    var delta = Vector3.Distance(member.PrevRootWorldPos, currPos);
                     var stageOffset = new StageOffset();
                     if (slot != null && slot.hasFormationOffset)
                     {
@@ -2565,16 +2381,33 @@ namespace DanceLab.Runtime
                         stageOffset.IsSet = true;
                     }
 
-                    var delta = Vector3.Distance(member.PrevRawRootWorldPos, rawRootPos);
                     if (stageOffset.IsSet)
                     {
                         // the stage track's own move is the concert's staging, so
                         // it is taken back out before the clip's travel is judged;
                         // what is left is the clip's own root travel, which is
                         // the dancer's walk and must stay intact
-                        delta = Vector3.Distance(
-                            member.PrevRawRootWorldPos - stageOffset.Previous,
-                            rawRootPos - stageOffset.Current);
+                        var clipDelta = Vector3.Distance(
+                            member.PrevRootWorldPos - stageOffset.Previous,
+                            currPos - stageOffset.Current);
+                        if (clipDelta <= teleportClampThreshold)
+                        {
+                            member.PrevRootWorldPos = currPos;
+                            member.HasPrevRootPos = true;
+                            member.PrevFormationOffset = slot.formationOffset;
+                            member.CancelRootOffset();
+                            // still clamp the live position: the clip can carry
+                            // the root past the room without a per-frame snap
+                            var held = ClampMemberToRoom(member, currPos);
+                            if ((held - currPos).sqrMagnitude > 0.000001f)
+                            {
+                                member.SetRootCorrection(held - currPos);
+                                member.BindRoot.position = held;
+                                currPos = held;
+                                member.PrevRootWorldPos = held;
+                            }
+                            return;
+                        }
                     }
 
                     if (delta > teleportClampThreshold)
@@ -2587,16 +2420,8 @@ namespace DanceLab.Runtime
                         // clip's root every frame from now on, so the clip's
                         // later travel still carries her from that held place.
                         // clamping only to the room let an in-room snap through.
-                        //
-                        // the correction is measured against the clip's OWN
-                        // root, not against the position the correction is
-                        // already on. measuring it against the corrected
-                        // position subtracted the old correction a second
-                        // time, so the correction flipped sign every frame and
-                        // the dancer was pinned to the held spot instead of
-                        // walking.
                         var held = ClampMemberToRoom(member, member.PrevRootWorldPos);
-                        var correction = held - rawRootPos;
+                        var correction = held - currPos;
 
                         member.SetRootCorrection(correction);
                         member.BindRoot.position = held;
@@ -2609,8 +2434,6 @@ namespace DanceLab.Runtime
                 }
                 member.PrevRootWorldPos = currPos;
                 member.HasPrevRootPos = true;
-                member.PrevRawRootWorldPos = rawRootPos;
-                member.HasPrevRawRootPos = true;
                 if (slot != null && slot.hasFormationOffset)
                 {
                     member.PrevFormationOffset = slot.formationOffset;
@@ -2618,30 +2441,17 @@ namespace DanceLab.Runtime
 
                 // the room is enforced on every frame, not only on snaps: the
                 // clip re-applies its baked travel each frame and a single
-                // snap repair does not hold against it. an off-stage dancer is
-                // not clamped, because the clip is carrying her off the stage.
-                if (!offStage)
+                // snap repair does not hold against it
+                var roomHeld = ClampMemberToRoom(member, currPos);
+                if ((roomHeld - currPos).sqrMagnitude > 0.000001f)
                 {
-                    var roomHeld = ClampMemberToRoom(member, currPos);
-                    if ((roomHeld - currPos).sqrMagnitude > 0.000001f)
-                    {
-                        member.SetRootCorrection(roomHeld - rawRootPos);
-                        member.BindRoot.position = roomHeld;
-                        member.PrevRootWorldPos = roomHeld;
-                    }
+                    member.SetRootCorrection(roomHeld - currPos);
+                    member.BindRoot.position = roomHeld;
+                    member.PrevRootWorldPos = roomHeld;
                 }
             }
 
-            // lane mode keeps the clip's own walk, so the root freeze would
-            // erase the very travel the mode exists to preserve
-            if (laneTravel)
-            {
-                member.RefreshPlantedAnchor();
-            }
-            else
-            {
-                member.CancelRootOffset();
-            }
+            member.CancelRootOffset();
 
             // the lane layout sets the body position itself, so the slot hold would
             // pull her back onto her spawn mark
