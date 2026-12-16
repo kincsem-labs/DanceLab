@@ -101,11 +101,21 @@ def ref_jumps(ref_rows, tmax):
     return ref
 
 
-def analyse(path, tmax=None, ref=None):
+def analyse(path, tmax=None, ref=None, ref_tmax=None):
     rows, events = load(path)
     fails = warns = 0
     tag = f"  vs-ref={ref}" if ref else ""
     print(f"### {path.split('/')[-1]}" + (f"  t<={tmax:g}s" if tmax else "") + tag)
+    # A reference that does not cover the candidate window cannot classify jumps
+    # past its end; say so up front instead of mislabelling them "NEW vs reference".
+    cand_tmax = max((d[0] for s in rows for d in rows[s]), default=0.0)
+    if ref is None:
+        print("  NOTE: no --ref supplied; off-cut correction jumps cannot be "
+              "classified pre-existing vs new and are reported UNVERIFIED.")
+    elif ref_tmax is not None and cand_tmax > ref_tmax + 1e-6:
+        print(f"  WARNING: reference ends at t={ref_tmax:.2f}s but candidate runs to "
+              f"t={cand_tmax:.2f}s; jumps beyond t={ref_tmax:.2f}s are UNVERIFIED, "
+              f"not confirmed regressions. Supply a full-length reference.")
     vis = {}
     for slot in sorted(rows):
         data = [d for d in rows[slot] if d[1] == 1 and (tmax is None or d[0] <= tmax)]
@@ -150,9 +160,16 @@ def analyse(path, tmax=None, ref=None):
             elif at_cut:
                 pass  # motion within the cut window is concert-driven (accepted)
             elif dh < 0.15 * dw and dc >= 0.5 * dw:
+                covered = ref is not None and (ref_tmax is None or t <= ref_tmax + 1e-6)
                 if in_ref:
                     warns += 1
                     print(f"  {slot:7s} WARN  t={t:7.3f} correction jump {dw:.2f} m — present in the accepted reference (pre-existing)")
+                elif not covered:
+                    # no reference, or the reference ends before this jump: not a
+                    # valid comparison, so unverifiable rather than a confirmed regression.
+                    warns += 1
+                    why = "no reference supplied" if ref is None else f"reference ends t={ref_tmax:.2f}s"
+                    print(f"  {slot:7s} WARN  t={t:7.3f} world={dw:.2f} m host={dh:.2f} corr={dc:.2f} — off-cut correction-clamp jump UNVERIFIED ({why}); not a confirmed regression")
                 else:
                     fails += 1
                     print(f"  {slot:7s} FAIL  t={t:7.3f} world={dw:.2f} m host={dh:.2f} corr={dc:.2f} — off-cut correction-clamp jump NEW vs reference")
@@ -239,10 +256,12 @@ if __name__ == "__main__":
         print(__doc__)
         sys.exit(2)
     ref = None
+    ref_tmax = None
     if ref_path:
         ref_rows, _ = load(ref_path)
         ref = ref_jumps(ref_rows, tmax)
+        ref_tmax = max((d[0] for s in ref_rows for d in ref_rows[s]), default=None)
     total = 0
     for p in args:
-        total += analyse(p, tmax, ref)
+        total += analyse(p, tmax, ref, ref_tmax)
     sys.exit(1 if total else 0)
