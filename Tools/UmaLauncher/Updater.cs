@@ -178,7 +178,9 @@ namespace UmaLauncher
                 {
                     if (!pending.Contains(entry.FullName)) continue;
                     if (Path.GetFileName(entry.FullName) == "UmaLauncher.exe") continue;
-                    string target = Path.Combine(appDir, entry.FullName);
+                    // skip entries whose resolved path escapes the app folder
+                    string target = Path.GetFullPath(Path.Combine(appDir, entry.FullName));
+                    if (!target.StartsWith(Path.GetFullPath(appDir + Path.DirectorySeparatorChar), StringComparison.Ordinal)) continue;
                     Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                     entry.ExtractToFile(target, true);
                 }
@@ -235,7 +237,9 @@ namespace UmaLauncher
             using ZipArchive archive = ZipFile.OpenRead(zipPath);
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
-                string target = Path.Combine(appDir, entry.FullName);
+                // skip entries whose resolved path escapes the app folder
+                string target = Path.GetFullPath(Path.Combine(appDir, entry.FullName));
+                if (!target.StartsWith(Path.GetFullPath(appDir + Path.DirectorySeparatorChar), StringComparison.Ordinal)) continue;
                 if (entry.FullName.EndsWith('/'))
                 {
                     Directory.CreateDirectory(target);
