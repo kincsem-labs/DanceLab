@@ -71,7 +71,7 @@ namespace Gallop.Live.Cutt
         public byte loop;
         public byte _isTimescaleDisabled;
         public byte isMotionHeadFrameAll;
-        public int[] motionHeadFrameSeparetes;
+        public vector[] motionHeadFrameSeparetes;
         public byte _isUseRunMode;
         public float _runModeMotionSpeed;
         public float _runModeBlendRate;
@@ -133,13 +133,13 @@ namespace Gallop.Live.Cutt
         public float backChrMotNoiseRange;
         public float backChrMotNoiseFrequency;
         public byte isNegativeCheck;
-        public int[] cySpringGravityScaleType;
-        public float[] cySpringGravityScale;
-        public string[] cySpringGravityScaleBoneName;
-        public float[] cySpringExpressionKneeCollisionRadius;
-        public float[] cySpringExpressionAnkleCollisionRadius;
-        public float[] cySpringExpressionInfluenceAngle;
-        public float[] cySpringExpressionInfluenceMaxAngle;
+        public vector[] cySpringGravityScaleType;
+        public vector[] cySpringGravityScale;
+        public vector[] cySpringGravityScaleBoneName;
+        public vector[] cySpringExpressionKneeCollisionRadius;
+        public vector[] cySpringExpressionAnkleCollisionRadius;
+        public vector[] cySpringExpressionInfluenceAngle;
+        public vector[] cySpringExpressionInfluenceMaxAngle;
     }
     [Serializable]
     public class LiveTimelineMiniCharaMotionData

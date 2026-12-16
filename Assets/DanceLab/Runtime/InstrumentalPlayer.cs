@@ -62,9 +62,6 @@ namespace DanceLab.Runtime
         /// </summary>
         public float SourceTime => Source != null && Source.clip != null ? Source.time : 0f;
 
-        /// <summary>How many times the playhead has been moved by hand.</summary>
-        public int SeekCount => seekCount;
-
 
         /// <summary>
         /// Pauses or resumes the music with the routine. The pause is kept as a
@@ -127,7 +124,6 @@ namespace DanceLab.Runtime
         private bool playingRequested;
         private bool pauseRequested;
         private bool pausedByUs;
-        private int seekCount;
 
         private void Awake()
         {
@@ -302,15 +298,6 @@ namespace DanceLab.Runtime
             }
         }
 
-        /// <summary>Matches music speed and pitch to the dance transport.</summary>
-        public void SetPlaybackRate(float rate)
-        {
-            if (Source != null)
-            {
-                Source.pitch = Mathf.Clamp(rate, 0.25f, 2f);
-            }
-        }
-
         private void Update()
         {
             if (decodeTask == null)
@@ -443,34 +430,23 @@ namespace DanceLab.Runtime
                 return;
             }
 
-            var expected = (float)(routine_time + startOffsetSeconds);
-
-            // the device's own playhead is the measurement while it is running.
-            // the player's clock is only a stand-in for a device that never
-            // opened, and measuring against it made every frame look in sync.
-            var heard = Playing ? SourceTime : AudioTime;
-            var drift = expected - heard;
-
+            var expected = routine_time + startOffsetSeconds;
+            var drift = expected - AudioTime;
             if (Math.Abs(drift) <= syncToleranceSeconds)
             {
-                // close enough, so the source is left alone. the old path wrote
-                // Source.time here on every frame, which seeks the playhead
-                // once per frame and is what made the track crackle
-                AudioTime = expected;
+                // already on the routine's song time, but the clock still has to
+                // move with it: a source that never ran leaves the music frozen
+                // at the moment it was released
                 anchored = false;
-                if (!Playing)
-                {
-                    // a device that opened late, or never opened, still gets
-                    // the song time and a restart request
-                    ApplySourceTime();
-                }
+                AudioTime = (float)expected;
+                ApplySourceTime();
                 return;
             }
 
             // a big jump means the transport moved: land on the target directly.
             if (!anchored || Math.Abs(drift) > 1f)
             {
-                AudioTime = expected;
+                AudioTime = (float)expected;
                 anchored = true;
                 ApplySourceTime();
                 return;
@@ -478,7 +454,7 @@ namespace DanceLab.Runtime
 
             // a small drift eases out over a few frames instead of clicking.
             var pull = (float)drift * syncStrength;
-            AudioTime = heard + pull;
+            AudioTime += pull;
             ApplySourceTime();
         }
 
@@ -515,7 +491,6 @@ namespace DanceLab.Runtime
             if (!Mathf.Approximately(Source.time, target))
             {
                 Source.time = target;
-                seekCount++;
             }
 
             // a source that stopped on its own is restarted, so a device that

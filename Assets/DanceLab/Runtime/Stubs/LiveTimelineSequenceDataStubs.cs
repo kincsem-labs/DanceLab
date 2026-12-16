@@ -12,8 +12,8 @@ namespace Gallop.Live.Cutt
     {
         public string name;
         public LiveTimelineKeyBgColor1DataList keys;
-        public int[] _targetCharaIdArray;
-        public int[] _targetDressIdArray;
+        public vector[] _targetCharaIdArray;
+        public vector[] _targetDressIdArray;
     }
     [Serializable]
     public class LiveTimelineBgColor2Data

@@ -10,7 +10,7 @@ namespace Gallop.Live.Cutt
     [Serializable]
     public class AnimationCurve
     {
-        public Keyframe[] m_Curve;
+        public vector[] m_Curve;
         public int m_PreInfinity;
         public int m_PostInfinity;
         public int m_RotationOrder;
@@ -225,7 +225,7 @@ namespace Gallop.Live.Cutt
         public float _verticalAngleWidth;
         public float _horizontalAngleWidth;
         public int _partsMask;
-        public float[] _powerScaleArray;
+        public vector[] _powerScaleArray;
         public Vector3f _direction;
         public Vector3f _right;
         public byte _isLocalDirection;

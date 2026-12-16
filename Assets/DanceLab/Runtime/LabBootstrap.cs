@@ -14,15 +14,6 @@ namespace DanceLab.Runtime
         /// <summary>Scroll-wheel zoom factor; 1 is the auto-framed view.</summary>
         public float zoomFactor = 1f;
 
-        /// <summary>Degrees of camera tilt added by one unit of scroll-wheel input.</summary>
-        public float cameraPitchScrollDegrees = 90f;
-
-        /// <summary>The fixed camera's distance from the centre of the cast.</summary>
-        public float staticCameraDistance = EnvFloat("DANCE_CAM_STATIC_DISTANCE", 8f);
-
-        private bool cameraPitchOverridden;
-        private float cameraPitchDegrees;
-
         /// <summary>
         /// How far above the floor the fixed practice camera sits. The raised
         /// view is what tells a dancer who is in front and who is behind, which
@@ -75,7 +66,7 @@ namespace DanceLab.Runtime
             Dynamic,
         }
 
-        private CameraMode cameraMode = CameraMode.Dynamic;
+        private CameraMode cameraMode = CameraMode.Static;
 
         /// <summary>The point the camera frames, which is the dance room's centre.</summary>
         private Vector3 cameraFocus = Vector3.zero;
@@ -106,7 +97,7 @@ namespace DanceLab.Runtime
             Application.targetFrameRate = 60;
             Screen.fullScreenMode = FullScreenMode.Windowed;
 
-            // an audio listener is required for any AudioSource to produce sound
+            // audio listener required for any AudioSource to produce sound
             if (FindObjectOfType<AudioListener>() == null)
             {
                 var go = new GameObject("AudioListener");
@@ -685,15 +676,97 @@ namespace DanceLab.Runtime
             return 12f;
         }
 
-        private Vector3 StaticCameraPosition(float focusX, float focusZ, float distance)
+        /// <summary>
+        /// The closest camera distance at which every corner of the dancers'
+        /// reachable box still projects inside the frame. The fixed view is
+        /// solved by the real frustum instead of a guessed pull-back, so the
+        /// dancers fill as much of the frame as they can while every one of
+        /// them stays in shot.
+        /// </summary>
+        private float FitStaticDistance(float focusX, float focusZ, Vector3 min, Vector3 max)
         {
-            var pitch = cameraPitchDegrees * Mathf.Deg2Rad;
-            var horizontal = Mathf.Cos(pitch);
-            var vertical = Mathf.Sin(pitch);
-            return new Vector3(
-                focusX,
-                0.9f + distance * vertical,
-                focusZ + distance * horizontal);
+            var corners = new Vector3[8];
+            var n = 0;
+            for (var xi = 0; xi < 2; xi++)
+            {
+                for (var zi = 0; zi < 2; zi++)
+                {
+                    for (var yi = 0; yi < 2; yi++)
+                    {
+                        corners[n++] = new Vector3(
+                            xi == 0 ? min.x : max.x,
+                            yi == 0 ? min.y : max.y,
+                            zi == 0 ? min.z : max.z);
+                    }
+                }
+            }
+
+            var fits = new Func<float, bool>(distance =>
+            {
+                var pos = new Vector3(focusX, cameraHeight, focusZ + distance);
+                var look = new Vector3(focusX, 0.9f, focusZ);
+                var forward = look - pos;
+                var up = Vector3.up;
+                var right = Vector3.Cross(up, forward.normalized).normalized;
+                var realUp = Vector3.Cross(forward.normalized, right).normalized;
+
+                var tanVertical = Mathf.Tan(labCamera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+                var aspect = labCamera.aspect > 0.1f ? labCamera.aspect : 16f / 9f;
+                var tanHorizontal = tanVertical * aspect;
+
+                for (var i = 0; i < corners.Length; i++)
+                {
+                    var rel = corners[i] - pos;
+                    var z = Vector3.Dot(rel, forward.normalized);
+                    if (z <= 0.05f)
+                    {
+                        return false;
+                    }
+
+                    var x = Vector3.Dot(rel, right);
+                    var y = Vector3.Dot(rel, realUp);
+                    if (Mathf.Abs(x) > z * tanHorizontal || Mathf.Abs(y) > z * tanVertical)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            });
+
+            // the fit tightens as the camera comes closer, so a scan finds the
+            // first distance that works and the search narrows from there
+            var step = 0.25f;
+            var found = -1f;
+            for (var d = 2f; d <= 200f; d += step)
+            {
+                if (fits(d))
+                {
+                    found = d;
+                    break;
+                }
+            }
+
+            if (found < 0f)
+            {
+                return 200f;
+            }
+
+            var low = Mathf.Max(2f, found - step);
+            for (var i = 0; i < 12; i++)
+            {
+                var mid = (low + found) * 0.5f;
+                if (fits(mid))
+                {
+                    found = mid;
+                }
+                else
+                {
+                    low = mid;
+                }
+            }
+
+            return found;
         }
 
         /// <summary>
@@ -729,32 +802,23 @@ namespace DanceLab.Runtime
                 extents.Add(new Vector3(0.6f, 0.9f, 0.3f));
             }
 
-            // a fixed camera centres on the lane marks, so the whole group stays
-            // in the middle of frame even when the walks reach further to one
-            // side. the lock-pan view still uses the reachable extent because it
-            // has to hold every performer.
+            // in lined-up mode the dancer's own walk is kept, so the spawn layout
+            // alone leaves her outside the shot. the framing is the widest extent
+            // the line and its walks have reached, so the fixed view holds the
+            // whole rehearsal without pumping in and out as one dancer walks
             if (driver != null &&
-                (cameraMode == CameraMode.Static || cameraMode == CameraMode.LockPan))
+                driver.placementMode == RoutineDriver.PlacementMode.FixedLane)
             {
                 var live = new List<Vector3>();
-                if (cameraMode == CameraMode.Static)
-                {
-                    driver.CollectCastMarks(live);
-                }
-                else
-                {
-                    driver.CollectFramingPlaces(live);
-                }
-
-                if (live.Count > 0)
+                driver.CollectFramingPlaces(live);
+                if (live.Count == 2)
                 {
                     centers.Clear();
                     extents.Clear();
-                    foreach (var place in live)
-                    {
-                        centers.Add(place + new Vector3(0f, 0.9f, 0f));
-                        extents.Add(new Vector3(0.6f, 0.9f, 0.3f));
-                    }
+                    centers.Add(live[0] + new Vector3(0f, 0.9f, 0f));
+                    centers.Add(live[1] + new Vector3(0f, 0.9f, 0f));
+                    extents.Add(new Vector3(0.6f, 0.9f, 0.3f));
+                    extents.Add(new Vector3(0.6f, 0.9f, 0.3f));
                 }
             }
 
@@ -820,16 +884,24 @@ namespace DanceLab.Runtime
 
             if (cameraMode == CameraMode.Static)
             {
-                // the fixed view sits a constant distance from the centre of
-                // the cast, so one concert cannot leave its dancers far away
-                // from the lens. zoom changes that distance without changing
-                // the centre, so the dancers stay centred.
-                var fit = Mathf.Max(2f, staticCameraDistance / Mathf.Max(0.35f, zoomFactor));
-                labCamera.transform.position = StaticCameraPosition(focusX, focusZ, fit);
-                var look = new Vector3(focusX, 0.9f, focusZ);
-                var up = cameraPitchDegrees >= 89.99f ? Vector3.forward : Vector3.up;
-                labCamera.transform.rotation = Quaternion.LookRotation(
-                    look - labCamera.transform.position, up);
+                // a fixed view from the audience side, which puts the world's
+                // larger x on screen left and keeps every performer in frame. the
+                // camera looks at the centre of what it framed, so a dancer who
+                // walked up-stage stays inside the shot instead of ending up
+                // behind the back wall.
+                //
+                // the view is raised, because a flat view from the audience
+                // cannot tell a dancer who is in front from one who is behind,
+                // and the raised view is what keeps the line readable.
+                var reach = new Vector3(minX, 0f, minZ);
+                var reachMax = new Vector3(maxX, 1.8f, maxZ);
+                var fit = FitStaticDistance(focusX, focusZ, reach, reachMax);
+                // the scroll wheel tightens the solved frame, so the learner can
+                // pull in on the line without the camera ever moving on its own
+                fit /= Mathf.Max(0.35f, zoomFactor);
+                labCamera.transform.position =
+                    new Vector3(focusX, cameraHeight, focusZ + fit);
+                labCamera.transform.LookAt(new Vector3(focusX, 0.9f, focusZ));
                 RefreshRoomBounds();
                 return;
             }
@@ -856,8 +928,7 @@ namespace DanceLab.Runtime
             if (driver != null &&
                 (driver.placementMode == RoutineDriver.PlacementMode.AuthoredTrack ||
                  driver.placementMode == RoutineDriver.PlacementMode.FixedLane ||
-                 cameraMode == CameraMode.LockPan ||
-                 cameraMode == CameraMode.Static))
+                 cameraMode == CameraMode.LockPan))
             {
                 AimCameraAtCast();
             }
@@ -886,309 +957,8 @@ namespace DanceLab.Runtime
             return count;
         }
 
-        /// <summary>The centre of the cast's lane marks.</summary>
-        private Vector3 LaneCentre()
-        {
-            var sum = Vector3.zero;
-            var count = 0;
-            foreach (var member in castMembers)
-            {
-                if (member.Instance == null)
-                {
-                    continue;
-                }
-                sum += member.CurrentSlot;
-                count++;
-            }
-            return count > 0 ? sum / count : Vector3.zero;
-        }
-
         /// <summary>
-        /// A fixed shot that follows the cast sideways instead of breathing.
-        /// The distance and pitch are solved once from the cast's assembled
-        /// spread and then held, so only the pan moves while the dancers do.
-        /// The zoom wheel still scales the one solved distance. A slow border
-        /// zoom adds a widening floor on top of it when the cast spreads wide
-        /// enough to push a hip toward the frame's edge.
-        /// </summary>
-        private void AimFixedDistanceFollow(Vector3 rawMin, Vector3 rawMax)
-        {
-            var spreadX = Mathf.Max(0f, rawMax.x - rawMin.x);
-            var spreadZ = Mathf.Max(0f, rawMax.z - rawMin.z);
-            if (!dynamicFixedDistanceSeeded)
-            {
-                // the locked shot holds the cast's assembled spread with a
-                // small buffer. a full-song scan would lock the shot to the
-                // widest formation the concert ever reaches, which shrinks
-                // the opening line to a few percent of the frame; the buffer
-                // is the zoom-out limit the fixed shot is meant to have
-                spreadX = Mathf.Max(spreadX, dynamicPitchLockSpread) + 1.0f;
-                spreadZ = spreadZ + 0.75f;
-            }
-            // the opening line's spread is the shot's floor, so a dancer who
-            // walks out of it does not drag the camera backwards
-            spreadX = Mathf.Max(spreadX, dynamicPitchLockSpread);
-            if (!dynamicFixedDistanceSeeded && spreadX >= dynamicPitchLockSpread)
-            {
-                var pitch = SolveSpreadPitch(driver.CastMedianBodyHeight(),
-                    Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad),
-                    Mathf.Max(0f, cameraHeight - dynamicAimHeight));
-                if (pitch > 0f)
-                {
-                    dynamicCameraPitch = pitch;
-                    dynamicPitchTarget = pitch;
-                    dynamicPitchLocked = true;
-                    pitchFollower.Seed(pitch);
-                }
-                dynamicFixedDistanceValue = FitStaticDistance(spreadX, spreadZ);
-                dynamicFixedDistanceSeeded = true;
-                Debug.Log($"[dancelab] FIXEDCAM lock spread={spreadX:F2}x{spreadZ:F2} " +
-                          $"dist={dynamicFixedDistanceValue:F3} pitch={dynamicCameraPitch * Mathf.Rad2Deg:F2}");
-            }
-
-            if (!dynamicFixedDistanceSeeded)
-            {
-                // the opening solo has no spread yet, so the shot waits at the
-                // fixed camera's own distance until the cast has assembled.
-                dynamicFixedDistanceValue = FitStaticDistance(spreadX, spreadZ);
-                dynamicCameraPitch = cameraPitchDegrees * Mathf.Deg2Rad;
-            }
-
-            var lockedDistance = dynamicFixedDistanceValue / Mathf.Max(0.35f, zoomFactor);
-            // the focus is the lane centre, not the live spread's middle: a
-            // dancer who walks far to one side must not drag the shot off the
-            // other dancers. the lane centre is where the cast was lined up
-            var laneCentre = LaneCentre();
-            var focusTarget = laneCentre;
-            if (driver.placementMode != RoutineDriver.PlacementMode.FixedLane)
-            {
-                focusTarget = new Vector3((rawMin.x + rawMax.x) * 0.5f, 0f, (rawMin.z + rawMax.z) * 0.5f);
-            }
-            // the border zoom solves its widening against the same focus the
-            // shot will use, before the focus follower steps: the widening
-            // target describes where the cast sits in the settled shot, not
-            // where it happens to be mid-pan.
-            dynamicCameraDistance = SolveBorderZoomDistance(lockedDistance, focusTarget, cameraFollowStep);
-            focusFollower.Step(focusTarget, cameraFollowStep);
-            var focus = new Vector3(focusFollower.Position.x, dynamicAimHeight, focusFollower.Position.z);
-            var ray = new Vector3(0f, Mathf.Sin(dynamicCameraPitch), Mathf.Cos(dynamicCameraPitch));
-            var position = focus + ray * dynamicCameraDistance;
-            position = CapCameraTravel(position);
-            labCamera.transform.position = position;
-            var up = Mathf.Abs(dynamicCameraPitch) > 89.99f * Mathf.Deg2Rad ? Vector3.forward : Vector3.up;
-            labCamera.transform.rotation = Quaternion.LookRotation(-ray, up);
-            cameraFocus = new Vector3(focus.x, 0f, focus.z);
-            RefreshRoomBounds();
-            LogFraming(spreadX, spreadZ);
-        }
-
-        /// <summary>
-        /// The distance that holds a cast of this spread inside the lens, with a
-        /// margin so a step sideways does not ask the shot to widen again.
-        /// </summary>
-        private float FitStaticDistance(float spreadX, float spreadZ)
-        {
-            var aspect = labCamera.aspect;
-            if (aspect <= 0.1f)
-            {
-                aspect = 16f / 9f;
-            }
-            var tanVertical = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
-            var tanHorizontal = tanVertical * aspect;
-            var needed = Mathf.Max(
-                (spreadX * 0.5f + 0.8f) / tanHorizontal,
-                (1.8f * 0.5f + 0.4f) / tanVertical);
-            // the bias brings the shot closer to the cast; the buffer keeps
-            // it from zooming out when the spread grows
-            return Mathf.Max(2f, (needed + spreadZ * 0.75f + 0.5f) * dynamicFixedDistanceBias);
-        }
-
-        /// <summary>
-        /// The border zoom-out: a floor on the locked shot's distance.
-        ///
-        /// the locked shot holds one solved distance for the whole song, so a
-        /// cast that spreads wide late in the concert left its corners off
-        /// frame. when the widest hip centre reaches the trigger share of the
-        /// frame's half width, the shot widens by just the extra distance that
-        /// brings her back to the safe share, and eases home when the cast
-        /// closes up again.
-        ///
-        /// the widening is solved from the dancers' live positions alone, never
-        /// from the camera's own current framing, so there is no feedback path
-        /// and the shot cannot hunt the border. the follower carries the
-        /// widening amount through a critically damped, speed- and
-        /// acceleration-capped move that is the same in both directions, so the
-        /// pull out and the pull back are each one deliberate move that never
-        /// overshoots and snaps back.
-        /// </summary>
-        private float SolveBorderZoomDistance(float lockedDistance, Vector3 focus, float step)
-        {
-            if (!dynamicBorderZoom || !dynamicFixedDistanceSeeded)
-            {
-                return lockedDistance;
-            }
-
-            var places = new List<Vector3>();
-            driver.CollectLivePlaces(places);
-
-            var tanVertical = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
-            var aspect = labCamera.aspect > 0.1f ? labCamera.aspect : 16f / 9f;
-            var tanHorizontal = tanVertical * aspect;
-            var sinPitch = Mathf.Sin(dynamicCameraPitch);
-            var cosPitch = Mathf.Cos(dynamicCameraPitch);
-
-            // the widest hip's share of the frame's half width at the LOCKED
-            // distance, and the distance that brings that hip back to the safe
-            // share. a dancer behind the lens at the locked distance is left
-            // out: no distance frames her from the front, and chasing her would
-            // drag the shot across the room.
-            var widestFill = 0f;
-            var solvedDistance = lockedDistance;
-            foreach (var place in places)
-            {
-                var dx = place.x - focus.x;
-                var dy = place.y - dynamicAimHeight;
-                var dz = place.z - focus.z;
-                var depth = lockedDistance - sinPitch * dy - cosPitch * dz;
-                if (depth <= 0.5f)
-                {
-                    continue;
-                }
-
-                widestFill = Mathf.Max(widestFill, Mathf.Abs(dx) / (depth * tanHorizontal));
-                solvedDistance = Mathf.Max(solvedDistance,
-                    sinPitch * dy + cosPitch * dz + Mathf.Abs(dx) / (dynamicBorderSafeFill * tanHorizontal));
-            }
-
-            // the latch. the trigger is checked only while the shot sits at the
-            // locked distance and the release only while it is widened, so the
-            // two can never both be true in one frame, and the trigger share
-            // always sits outside the safe share: after a release the fill is at
-            // most the safe share, so the shot cannot re-widen until the cast has
-            // genuinely spread out again.
-            if (!dynamicBorderWidened && widestFill >= dynamicBorderTriggerFill)
-            {
-                dynamicBorderWidened = true;
-            }
-            else if (dynamicBorderWidened && solvedDistance <= lockedDistance)
-            {
-                // the cast has closed up far enough that the locked shot already
-                // holds every hip inside the safe share. at this exact distance
-                // both sides of the latch ask for the same shot, so the easing
-                // home is continuous.
-                dynamicBorderWidened = false;
-            }
-
-            var target = dynamicBorderWidened
-                ? Mathf.Max(0f, solvedDistance - lockedDistance)
-                : 0f;
-
-            if (target <= 0f && !borderZoomFollower.Seeded)
-            {
-                // the shot has never widened and nothing is easing home
-                return lockedDistance;
-            }
-
-            if (!borderZoomFollower.Seeded)
-            {
-                borderZoomFollower.Seed(0f);
-            }
-
-            borderZoomFollower.response = dynamicBorderZoomResponse;
-            borderZoomFollower.maxSpeed = dynamicBorderZoomMaxSpeed;
-            borderZoomFollower.maxAcceleration = dynamicBorderZoomMaxAccel;
-            var widened = borderZoomFollower.Step(target, step);
-            dynamicBorderDistance = Mathf.Max(0f, widened);
-            return lockedDistance + dynamicBorderDistance;
-        }
-
-        /// <summary>Caps the composed camera move in world space.</summary>
-        private Vector3 CapCameraTravel(Vector3 position)
-        {
-            if (!dynamicCameraWorldSeeded)
-            {
-                dynamicCameraWorldSeeded = true;
-                dynamicCameraWorldVelocity = Vector3.zero;
-            }
-            else if (cameraFollowStep <= 0f)
-            {
-                dynamicCameraWorldPos = position;
-                return dynamicCameraWorldPos;
-            }
-            else
-            {
-                var travel = (position - dynamicCameraWorldPos) / cameraFollowStep;
-                var rateLimit = dynamicCameraWorldMaxAccel * cameraFollowStep;
-                var delta = travel - dynamicCameraWorldVelocity;
-                if (delta.magnitude > rateLimit && delta.magnitude > 0.000001f)
-                {
-                    travel = dynamicCameraWorldVelocity + delta.normalized * rateLimit;
-                }
-                if (travel.magnitude > dynamicCameraWorldMaxSpeed)
-                {
-                    travel = travel.normalized * dynamicCameraWorldMaxSpeed;
-                }
-                position = dynamicCameraWorldPos + travel * cameraFollowStep;
-                dynamicCameraWorldVelocity = travel;
-            }
-            dynamicCameraWorldPos = position;
-            return position;
-        }
-
-        /// <summary>Writes the framing measurements for the capture gate.</summary>
-        private void LogFraming(float spreadX, float spreadZ)
-        {
-            if (Time.frameCount % 15 != 0)
-            {
-                return;
-            }
-            var bodyFraction = 0f;
-            var fractions = new List<float>();
-            var perDancer = new List<string>();
-            var framed = 0;
-            var offFrame = 0;
-            foreach (var slot in driver.ensemble)
-            {
-                if (slot.member?.Instance == null || !slot.visible)
-                {
-                    continue;
-                }
-                framed++;
-                slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
-                if (bodyMax == bodyMin)
-                {
-                    continue;
-                }
-                var mid = (bodyMin + bodyMax) * 0.5f;
-                var top = labCamera.WorldToViewportPoint(new Vector3(mid.x, bodyMax.y, mid.z));
-                var bottom = labCamera.WorldToViewportPoint(new Vector3(mid.x, bodyMin.y, mid.z));
-                var sideA = labCamera.WorldToViewportPoint(new Vector3(bodyMin.x, mid.y, mid.z));
-                var sideB = labCamera.WorldToViewportPoint(new Vector3(bodyMax.x, mid.y, mid.z));
-                var centre = labCamera.WorldToViewportPoint(mid);
-                var fraction = Mathf.Abs(top.y - bottom.y);
-                fractions.Add(fraction);
-                bodyFraction = Mathf.Max(bodyFraction, fraction);
-                var inside = centre.z > 0f && Mathf.Max(top.y, bottom.y) <= 1f &&
-                             Mathf.Min(top.y, bottom.y) >= 0f &&
-                             Mathf.Min(sideA.x, sideB.x) >= -1f && Mathf.Max(sideA.x, sideB.x) <= 1f;
-                if (!inside)
-                {
-                    offFrame++;
-                }
-                perDancer.Add($"vp=({centre.x:F2},{centre.y:F2}) h={fraction:F3} {(inside ? "in" : "OUT")}");
-            }
-            fractions.Sort();
-            var median = fractions.Count > 0 ? fractions[fractions.Count / 2] : 0f;
-            Debug.Log("[dancelab] DANCER " + string.Join(" ", perDancer));
-            Debug.Log($"[dancelab] CONTAIN framed={framed} offFrame={offFrame}");
-            var euler = labCamera.transform.rotation.eulerAngles;
-            Debug.Log($"[dancelab] DYNCAM x={cameraFocus.x:F3} z={cameraFocus.z:F3} dist={dynamicCameraDistance:F3} " +
-                      $"body={bodyFraction:F3} median={median:F3} pitch={dynamicCameraPitch * Mathf.Rad2Deg:F2} " +
-                      $"yaw={euler.y:F2} roll={euler.z:F2} spread={spreadX:F3}x{spreadZ:F3} " +
-                      $"locked={dynamicFixedDistanceSeeded} widen={dynamicBorderDistance:F2} n={fractions.Count}");
-        }
-
-        /// <summary>The dynamic framing: the five dancers' bounding box every frame, the
+        /// The dynamic framing: the five dancers' bounding box every frame, the
         /// target the group's centre, the distance solved so the whole group
         /// holds in the frame and a body fills the target fraction of the frame
         /// height. The follow is damped so a formation change reads as a pull
@@ -1237,11 +1007,6 @@ namespace DanceLab.Runtime
                 dynamicCeilingSeeded = false;
                 dynamicClearanceSeeded = false;
                 dynamicFramingHeld = false;
-                dynamicCameraWorldSeeded = false;
-                dynamicCameraWorldVelocity = Vector3.zero;
-                borderZoomFollower.Reset();
-                dynamicBorderWidened = false;
-                dynamicBorderDistance = 0f;
             }
             else
             {
@@ -1253,7 +1018,6 @@ namespace DanceLab.Runtime
             focusFollower.response = dynamicFollowResponse;
             focusFollower.maxSpeed = new Vector3(
                 dynamicFollowMaxSpeed, dynamicFollowMaxSpeed, dynamicFollowMaxSpeed);
-            focusFollower.maxSpeedMagnitude = dynamicFollowMaxSpeed;
             focusFollower.maxAcceleration = new Vector3(
                 dynamicFollowMaxAcceleration, dynamicFollowMaxAcceleration, dynamicFollowMaxAcceleration);
             focusFollower.feedforward = dynamicFollowFeedforward;
@@ -1293,12 +1057,6 @@ namespace DanceLab.Runtime
             {
                 rawMin = Vector3.Min(rawMin, places[i]);
                 rawMax = Vector3.Max(rawMax, places[i]);
-            }
-
-            if (dynamicFixedDistance)
-            {
-                AimFixedDistanceFollow(rawMin, rawMax);
-                return;
             }
 
             // the group's box is an envelope, not a per-frame reading. the
@@ -1522,14 +1280,6 @@ namespace DanceLab.Runtime
                 dynamicCameraPitch = pitchFollower.Step(dynamicPitchTarget, cameraFollowStep);
             }
 
-            if (cameraPitchOverridden)
-            {
-                // the wheel owns the angle once it has been used, so the
-                // dynamic view can move from the front to the top view too.
-                dynamicPitchTarget = cameraPitchDegrees * Mathf.Deg2Rad;
-                dynamicCameraPitch = dynamicPitchTarget;
-            }
-
             // the distance at which one body fills the target fraction of the
             // frame height, so the framing target is a body rather than a
             // guessed pull-back.
@@ -1678,6 +1428,7 @@ namespace DanceLab.Runtime
             var distance = Mathf.Max(bodyDistance, fit);
 
             distance = Mathf.Max(distance, readableDistance);
+            distance /= Mathf.Max(0.35f, zoomFactor);
             distance = Mathf.Max(2f, distance);
 
             // the smallest body the shot may show is a limit on how far the
@@ -1696,8 +1447,7 @@ namespace DanceLab.Runtime
             if (smallestBodyDistance > 0f)
             {
                 var bodyDrivenDistance = Mathf.Max(bodyDistance, readableDistance);
-                distance = Mathf.Max(fit / Mathf.Max(0.35f, zoomFactor),
-                    Mathf.Min(bodyDrivenDistance, smallestBodyDistance) / Mathf.Max(0.35f, zoomFactor));
+                distance = Mathf.Max(fit, Mathf.Min(bodyDrivenDistance, smallestBodyDistance));
             }
 
             // the lens has to stay in front of the nearest dancer. the near
@@ -1813,10 +1563,7 @@ namespace DanceLab.Runtime
             // guarantee for a few frames rather than teleporting the lens.
             // the margin carries the floor slightly outside the constraint so
             // the common case never reaches that bound.
-            var containmentFloor = Mathf.Max(
-                rawFit / Mathf.Max(0.35f, zoomFactor),
-                readableDistance / Mathf.Max(0.35f, zoomFactor),
-                dynamicClearanceFloor);
+            var containmentFloor = Mathf.Max(rawFit, readableDistance, dynamicClearanceFloor);
             if (containmentFloor > 0f)
             {
                 if (!dynamicCeilingSeeded || dynamicCutPending)
@@ -1840,13 +1587,8 @@ namespace DanceLab.Runtime
                     // reaction rather than a glide.
                     var floorDelta = containmentFloor - dynamicCeilingFloor;
                     var floorRate = cameraFollowStep > 0f ? floorDelta / cameraFollowStep : 0f;
-                    // the floor may not outrun the camera's own speed limit. a
-                    // floor that moves faster than the lens can is what made
-                    // the composed camera exceed its cap, because the floor
-                    // overrides the dolly outright.
-                    var floorLimit = Mathf.Min(dynamicCeilingMaxSpeed, dynamicCameraWorldMaxSpeed);
                     var floorStep = cameraFollowStep * Mathf.Min(
-                        Mathf.Abs(floorRate), floorLimit);
+                        Mathf.Abs(floorRate), dynamicCeilingMaxSpeed);
                     dynamicCeilingFloor += Mathf.Sign(floorDelta) * floorStep;
                 }
             }
@@ -1863,68 +1605,8 @@ namespace DanceLab.Runtime
             var focus = new Vector3(dynamicCameraX, dynamicAimHeight, dynamicCameraZ);
             var position = focus + ray * dynamicCameraDistance;
 
-            // THE CAMERA'S OWN MOVE IS CAPPED IN WORLD SPACE.
-            //
-            // every follower below has a speed cap, but the camera's position
-            // is not the sum of those followers: the containment floor can
-            // override the dolly, and the focus and the dolly can both move
-            // at once. the composed move reached 2.14 m/s on 1004, which is
-            // what read as a fast pan and a jittery zoom when a performer
-            // stepped out of frame.
-            //
-            // so the composed position is the one that is capped. the camera
-            // may not travel further than the limit in one step, and the
-            // limit on how fast that travel may grow keeps the move from
-            // arriving at the cap in a single frame.
-            if (dynamicCameraWorldSeeded)
-            {
-                if (cameraFollowStep > 0f)
-                {
-                    var move = position - dynamicCameraWorldPos;
-                    var travel = move / cameraFollowStep;
-
-                    // the speed may only grow by the acceleration limit, so a
-                    // change of direction cannot turn into a jolt
-                    var rateLimit = dynamicCameraWorldMaxAccel * cameraFollowStep;
-                    var travelDelta = travel - dynamicCameraWorldVelocity;
-                    if (travelDelta.magnitude > rateLimit && travelDelta.magnitude > 0.000001f)
-                    {
-                        travel = dynamicCameraWorldVelocity + travelDelta.normalized * rateLimit;
-                    }
-
-                    // the speed cap is applied LAST, because the acceleration
-                    // clamp adds to the held velocity and can push the speed
-                    // back over the limit on a change of direction
-                    if (travel.magnitude > dynamicCameraWorldMaxSpeed)
-                    {
-                        travel = travel.normalized * dynamicCameraWorldMaxSpeed;
-                    }
-
-                    position = dynamicCameraWorldPos + travel * cameraFollowStep;
-                    dynamicCameraWorldVelocity = travel;
-                }
-                else
-                {
-                    // a frame that does not advance the song must not move the
-                    // camera. the capture asks for the framing twice per frame,
-                    // and rewriting the unclamped solver position on the second
-                    // ask bypassed the speed cap and moved the anchor with it
-                    position = dynamicCameraWorldPos;
-                }
-            }
-            else
-            {
-                dynamicCameraWorldSeeded = true;
-                dynamicCameraWorldVelocity = Vector3.zero;
-            }
-
-            dynamicCameraWorldPos = position;
-
             labCamera.transform.position = position;
-            var cameraUp = Mathf.Abs(dynamicCameraPitch) > 89.99f * Mathf.Deg2Rad
-                ? Vector3.forward
-                : Vector3.up;
-            labCamera.transform.rotation = Quaternion.LookRotation(-ray, cameraUp);
+            labCamera.transform.rotation = Quaternion.LookRotation(-ray, Vector3.up);
             cameraFocus = new Vector3(focusX, 0f, focusZ);
             RefreshRoomBounds();
 
@@ -1951,7 +1633,6 @@ namespace DanceLab.Runtime
                 }
 
                 Debug.Log($"[dancelab] CAMTRACE ct={driver.RoutineTime:F4} step={cameraFollowStep:F4} " +
-                          $"camPX={labCamera.transform.position.x:F3} camPY={labCamera.transform.position.y:F3} camPZ={labCamera.transform.position.z:F3} " +
                           $"fx={focusX:F3} fz={focusZ:F3} camX={dynamicCameraX:F3} camZ={dynamicCameraZ:F3} " +
                           $"fit={fit:F3} rawFit={rawFit:F3} bodyD={bodyDistance:F3} readD={readableDistance:F3} " +
                           $"visible={visiblePerformers} " +
@@ -2022,10 +1703,7 @@ namespace DanceLab.Runtime
                     }
 
                     framed++;
-                    // the check is against the body that is actually rendered,
-                    // so an outstretched arm counts as being outside the
-                    // picture rather than being excused by the core rule.
-                    slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                    slot.member.MeasureCoreBody(out var bodyMin, out var bodyMax);
                     if (bodyMax == bodyMin)
                     {
                         continue;
@@ -2756,13 +2434,7 @@ namespace DanceLab.Runtime
                 // past her own centre, and a shot that framed the hand
                 // zoomed and panned every time she turned. the core holds
                 // still through a turn, so the shot holds still with it.
-                //
-                // the AIM and the width rule use that core, but the box the
-                // fit has to hold inside the frame is the body that is
-                // actually rendered. a core box that reaches the edge of the
-                // picture leaves an outstretched arm outside it, so the
-                // rendered body is what the constraint is solved against.
-                slot.member.MeasureLiveBody(out var bodyMin, out var bodyMax);
+                slot.member.MeasureCoreBody(out var bodyMin, out var bodyMax);
                 if (bodyMax == bodyMin)
                 {
                     continue;
@@ -2793,12 +2465,6 @@ namespace DanceLab.Runtime
         private double cameraFollowSongTime = -1.0;
         private float cameraFollowStep;
 
-        // the camera's own composed move, held so the world-space speed cap
-        // can measure one frame against the last
-        private Vector3 dynamicCameraWorldPos;
-        private Vector3 dynamicCameraWorldVelocity;
-        private bool dynamicCameraWorldSeeded;
-
         private readonly List<Vector3> predictedMins = new List<Vector3>();
         private readonly List<Vector3> predictedMaxs = new List<Vector3>();
         private readonly List<Vector3> predictedCentres = new List<Vector3>();
@@ -2809,88 +2475,6 @@ namespace DanceLab.Runtime
         private bool dynamicClearanceSeeded;
         private float dynamicCameraDistance;
         private float dynamicCameraPitch;
-
-        // the fixed-distance follow keeps one distance for the whole song.
-        private static bool dynamicFixedDistance =
-            EnvFloat("DANCE_DYNAMIC_ZOOM", 0f) < 0.5f;
-        private bool dynamicFixedDistanceSeeded;
-        private float dynamicFixedDistanceValue;
-
-        /// <summary>How tightly the locked shot frames the assembled cast.</summary>
-        private static float dynamicFixedDistanceBias =
-            EnvFloat("DANCE_FIXED_DISTANCE_BIAS", 0.82f);
-
-        // the border zoom-out: when a dancer's hip centre reaches a share of
-        // the frame's half width, the shot widens slowly to bring her back in.
-        // the locked shot holds one solved distance for the whole song, so a
-        // cast that spreads wide late in the concert left its corners off frame.
-        //
-        // anti-seesaw design, four parts:
-        //
-        // 1. the widening amount is solved from the dancers' LIVE positions
-        //    alone (the extra distance that brings the widest hip back to the
-        //    safe share), never from the camera's own current framing. there
-        //    is no feedback from the camera back into the target, so the shot
-        //    cannot hunt the border: widen, re-measure, narrow, re-widen.
-        //
-        // 2. the follower carries the widening AMOUNT on top of the locked
-        //    distance, never an absolute distance, so the zoom wheel's feel is
-        //    unchanged and the release target is continuous in both
-        //    directions.
-        //
-        // 3. the latch: the trigger is checked only while the shot sits at the
-        //    locked distance and the release only while it is widened, so the
-        //    two can never both be true in one frame. the release happens
-        //    exactly when the solved distance falls back to the locked
-        //    distance - equivalently, when the widest hip is back inside the
-        //    safe share at the locked distance - so at that instant both sides
-        //    of the latch ask for the SAME distance and the shot eases home
-        //    instead of snapping. the trigger share always sits outside the
-        //    safe share, so after a release the shot cannot re-widen until the
-        //    cast has genuinely spread out again.
-        //
-        // 4. the follower is critically damped with a slow response and speed
-        //    and acceleration caps that are the same in both directions, so
-        //    the pull out and the pull back are each one deliberate move that
-        //    never overshoots and snaps back the other way.
-        private static bool dynamicBorderZoom =
-            EnvFloat("DANCE_CAM_BORDER_ZOOM", 1f) >= 0.5f;
-
-        /// <summary>
-        /// The share of the half width a hip may reach before the shot widens.
-        /// swept against song 1081's wide late cast: 0.85 holds the widest hip
-        /// essentially at the border during the fastest walk-out (peak 1.01 of
-        /// the half width) where 0.875 let it reach 1.05, and it sits inside
-        /// the 85-90 percent band the shot is meant to hold.
-        /// </summary>
-        private static float dynamicBorderTriggerFill =
-            EnvFloat("DANCE_CAM_BORDER_TRIGGER", 0.85f);
-
-        /// <summary>The share of the half width the widened shot brings a hip back to.</summary>
-        private static float dynamicBorderSafeFill =
-            EnvFloat("DANCE_CAM_BORDER_SAFE", 0.72f);
-
-        /// <summary>
-        /// The spring frequency of the widened shot. low on purpose: the pull
-        /// back is a slow deliberate move, and a stiff spring would snap to
-        /// the new distance and read as a zoom lurch. critically damped, so
-        /// it never overshoots and snaps back the other way.
-        /// </summary>
-        private static float dynamicBorderZoomResponse =
-            EnvFloat("DANCE_CAM_BORDER_RESPONSE", 0.9f);
-
-        /// <summary>The fastest the widened shot may move, in metres per second.</summary>
-        private static float dynamicBorderZoomMaxSpeed =
-            EnvFloat("DANCE_CAM_BORDER_MAX_SPEED", 1f);
-
-        /// <summary>The largest acceleration the widened shot may apply.</summary>
-        private static float dynamicBorderZoomMaxAccel =
-            EnvFloat("DANCE_CAM_BORDER_MAX_ACCEL", 0.8f);
-
-        // the widened shot's state
-        private bool dynamicBorderWidened;
-        private float dynamicBorderDistance;
-        private readonly CameraFollower borderZoomFollower = new CameraFollower();
 
         // the locked angle is settled once the cast has assembled, and it
         // holds for the rest of the concert
@@ -2924,13 +2508,11 @@ namespace DanceLab.Runtime
         /// so a rule that framed the reach zoomed and panned every time
         /// somebody turned.
         ///
-        /// a value of 0.85 puts each corner dancer's centre at 85 percent of
-        /// the way from the frame's middle to its edge, which leaves 15
-        /// percent of the half width as margin past each of them. that
-        /// margin has to cover the dancer's own width as well as the empty
-        /// space, because a dancer's centre is not her edge.
+        /// a value of 0.9 puts each corner dancer's centre at 90 percent of
+        /// the way from the frame's middle to its edge, which leaves 10
+        /// percent of the half width as margin past each of them.
         /// </summary>
-        private static float dynamicCastSpanFill = EnvFloat("DANCE_CAM_SPAN_FILL", 0.80f);
+        private static float dynamicCastSpanFill = EnvFloat("DANCE_CAM_SPAN_FILL", 0.9f);
 
         /// <summary>
         /// How wide a performer's body is, as a share of her standing height.
@@ -3044,26 +2626,6 @@ namespace DanceLab.Runtime
         /// shot read as a series of jumps rather than a camera.
         /// </summary>
         private static float dynamicCeilingMaxSpeed = EnvFloat("DANCE_CAM_CEILING_MAX_SPEED", 2f);
-
-        /// <summary>
-        /// The fastest the camera may travel through the world, in metres per
-        /// second. this bounds the camera's COMPOSED move, which is not the
-        /// same as any one follower's move: the focus and the dolly can both
-        /// be moving, and the containment floor can override the dolly
-        /// outright. the measured build reached 2.14 m/s that way, and that
-        /// is the fast pan and jittery zoom when a performer steps out.
-        /// </summary>
-        private static float dynamicCameraWorldMaxSpeed =
-            EnvFloat("DANCE_CAM_WORLD_MAX_SPEED", 1.2f);
-
-        /// <summary>
-        /// The fastest the camera's speed may grow, in metres per second
-        /// squared. without it the camera can arrive at its speed cap in a
-        /// single frame, which reads as a jolt rather than a move.
-        /// </summary>
-        private static float dynamicCameraWorldMaxAccel =
-            EnvFloat("DANCE_CAM_WORLD_MAX_ACCEL", 3f);
-
         private static float dynamicPitchResponse = EnvFloat("DANCE_CAM_PITCH_RESPONSE", 2f);
         private static float dynamicPitchMaxSpeed = EnvFloat("DANCE_CAM_PITCH_MAX_SPEED", 0.6f);
         private static float dynamicPitchMaxAcceleration = EnvFloat("DANCE_CAM_PITCH_MAX_ACCEL", 3f);
@@ -3151,12 +2713,6 @@ namespace DanceLab.Runtime
 
         /// <summary>True once the room has been anchored to the cast's opening.</summary>
         private bool roomAnchored;
-
-        /// <summary>
-        /// the cast mode the ui toggle chose, so loading the next routine keeps
-        /// it instead of falling back to the env or default selection
-        /// </summary>
-        private RoutineDriver.PlacementMode? userPlacementMode;
 
         /// <summary>
         /// The pose count when the placement mode was last changed. The room
@@ -3666,14 +3222,6 @@ namespace DanceLab.Runtime
                 zoomFactor = Mathf.Clamp(zoomValue, 0.35f, 3f);
             }
 
-            var staticDistance = System.Environment.GetEnvironmentVariable("DANCE_CAM_STATIC_DISTANCE");
-            if (!string.IsNullOrEmpty(staticDistance) &&
-                float.TryParse(staticDistance, System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out var staticDistanceValue))
-            {
-                staticCameraDistance = Mathf.Clamp(staticDistanceValue, 2f, 40f);
-            }
-
             // viewer-facing default: mirrored-tutorial convention flips the frame so
             // the performer's left/right matches the viewer copying on screen; the M
             // key or DANCE_MIRROR=0 flips back to the raw concert orientation
@@ -3695,15 +3243,8 @@ namespace DanceLab.Runtime
             // formation=authored lets the concert's own stage track own the placement
             // entirely, which is what the dance practice room uses
             var modeBefore = driver.placementMode;
-
-            // a manual ui toggle wins over the env/default selection, so the
-            // cast mode the viewer chose survives loading the next routine
             var placement = System.Environment.GetEnvironmentVariable("DANCE_PLACEMENT");
-            if (userPlacementMode.HasValue)
-            {
-                driver.placementMode = userPlacementMode.Value;
-            }
-            else if (!string.IsNullOrEmpty(placement))
+            if (!string.IsNullOrEmpty(placement))
             {
                 var lowered = placement.ToLowerInvariant();
                 if (lowered == "authored")
@@ -3768,13 +3309,9 @@ namespace DanceLab.Runtime
                 {
                     cameraMode = CameraMode.Dynamic;
                 }
-                else if (lowered == "static")
-                {
-                    cameraMode = CameraMode.Static;
-                }
                 else
                 {
-                    cameraMode = CameraMode.Dynamic;
+                    cameraMode = CameraMode.Static;
                 }
             }
 
@@ -4071,7 +3608,6 @@ namespace DanceLab.Runtime
             // two drift apart.
             if (musicPlayer != null && driver != null)
             {
-                musicPlayer.SetPlaybackRate(driver.rate);
                 musicPlayer.SetPaused(driver.paused);
                 if (!driver.paused && !driver.holdForMusic && !captureDriving)
                 {
@@ -4084,7 +3620,6 @@ namespace DanceLab.Runtime
                               $"audio={musicPlayer.AudioTime:F3} " +
                               $"source={musicPlayer.SourceTime:F3} " +
                               $"playing={musicPlayer.Playing} " +
-                              $"seeks={musicPlayer.SeekCount} " +
                               $"drift={musicPlayer.DriftAgainst(driver.RoutineTime):F3} " +
                               $"aligned={musicPlayer.AlignedWith(driver.RoutineTime)}");
                 }
@@ -4092,22 +3627,7 @@ namespace DanceLab.Runtime
             var wheel = Input.GetAxis("Mouse ScrollWheel");
             if (Mathf.Abs(wheel) > 0.0001f)
             {
-                if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))
-                {
-                    zoomFactor = Mathf.Clamp(zoomFactor + wheel * 0.35f, 0.35f, 3f);
-                }
-                else
-                {
-                    if (!cameraPitchOverridden)
-                    {
-                        cameraPitchDegrees = labCamera != null
-                            ? Mathf.Asin(Mathf.Clamp(-labCamera.transform.forward.y, -1f, 1f)) * Mathf.Rad2Deg
-                            : 0f;
-                        cameraPitchOverridden = true;
-                    }
-                    cameraPitchDegrees = Mathf.Clamp(
-                        cameraPitchDegrees + wheel * cameraPitchScrollDegrees, 0f, 90f);
-                }
+                zoomFactor = Mathf.Clamp(zoomFactor - wheel * 0.35f, 0.35f, 3f);
             }
             if (Input.GetKeyDown(KeyCode.R))
             {
@@ -4294,8 +3814,7 @@ namespace DanceLab.Runtime
             // not pan after anyone
             else if (driver.placementMode == RoutineDriver.PlacementMode.AuthoredTrack ||
                 driver.placementMode == RoutineDriver.PlacementMode.FixedLane ||
-                cameraMode == CameraMode.LockPan ||
-                cameraMode == CameraMode.Static)
+                cameraMode == CameraMode.LockPan)
             {
                 AimCameraAtCast();
             }
@@ -4375,7 +3894,7 @@ namespace DanceLab.Runtime
             driver.Configure(routines[routineIndex], table, dancer, rigPaths);
         }
 
-        private void OnGUI()
+        private        void OnGUI()
         {
             // headless captures set DANCE_HIDE_GUI so the transport panel does not land in the frames
             if (System.Environment.GetEnvironmentVariable("DANCE_HIDE_GUI") == "1")
@@ -4399,7 +3918,7 @@ namespace DanceLab.Runtime
             }
 
             float w = Mathf.Min(Screen.width - 20f, 560f);
-            float h = 128f;
+            float h = 96f;
             var box = new Rect(10, 10, w, h);
             GUI.Box(box, GUIContent.none, transportFont);
 
@@ -4421,86 +3940,6 @@ namespace DanceLab.Runtime
             GUI.Label(new Rect(box.x + 10, box.y + 44, 90, 24), $"{t:0.00}/{dur:0.00}s");
             var ns = GUI.HorizontalSlider(new Rect(box.x + 105, box.y + 50, w - 120, 16), (float)t, 0f, dur);
             if (Mathf.Abs(ns - (float)t) > 1e-4f && driver != null) driver.Seek(ns);
-
-            var staticCamera = GUI.Toggle(
-                new Rect(box.x + 10, box.y + 82, 150, 28),
-                cameraMode == CameraMode.Static,
-                "static camera");
-            if (staticCamera != (cameraMode == CameraMode.Static))
-            {
-                cameraMode = staticCamera ? CameraMode.Static : CameraMode.Dynamic;
-                if (staticCamera)
-                {
-                    AimCameraAtCast();
-                }
-                else
-                {
-                    ResetDynamicCameraFollowers();
-                }
-            }
-
-            // cast mode: static lines the cast up and holds them in place except
-            // for jumps and the clip's own small stance motion, dynamic lets the
-            // choreography move them around the room
-            var isStaticCast = driver != null &&
-                driver.placementMode == RoutineDriver.PlacementMode.FixedLane;
-            var wantStatic = GUI.Toggle(
-                new Rect(box.x + 170, box.y + 82, 90, 28),
-                isStaticCast,
-                "static");
-            if (wantStatic != isStaticCast && wantStatic)
-            {
-                SetPlacementMode(RoutineDriver.PlacementMode.FixedLane);
-            }
-            var wantDynamic = GUI.Toggle(
-                new Rect(box.x + 265, box.y + 82, 100, 28),
-                !isStaticCast,
-                "dynamic");
-            if (wantDynamic != !isStaticCast && wantDynamic)
-            {
-                SetPlacementMode(RoutineDriver.PlacementMode.AuthoredTrack);
-            }
-        }
-
-        /// <summary>
-        /// switches the cast between the lined-up static view and the
-        /// choreography's dynamic staging, and re-anchors the room on the new
-        /// arrangement the same way startup does when it picks a placement mode
-        /// </summary>
-        private void SetPlacementMode(RoutineDriver.PlacementMode mode)
-        {
-            if (driver == null || driver.placementMode == mode)
-            {
-                return;
-            }
-            userPlacementMode = mode;
-            driver.placementMode = mode;
-            roomAnchored = false;
-            roomPoseBaseline = driver.PoseCount;
-            driver.ComputeRoomCentringOffset();
-            Debug.Log($"[dancelab] placement -> {mode}");
-        }
-
-        private void ResetDynamicCameraFollowers()
-        {
-            cameraFollowSongTime = driver != null ? driver.RoutineTime : 0.0;
-            cameraFollowStep = 0f;
-            focusFollower.Reset();
-            distanceFollower.Reset();
-            clearanceFollower.Reset();
-            boxFollower.Reset();
-            pitchFollower.Reset();
-            dynamicCameraSeeded = false;
-            dynamicCeilingSeeded = false;
-            dynamicClearanceSeeded = false;
-            dynamicFramingHeld = false;
-            dynamicCameraWorldSeeded = false;
-            dynamicCameraWorldVelocity = Vector3.zero;
-            dynamicFixedDistanceSeeded = false;
-            dynamicFixedDistanceValue = 0f;
-            borderZoomFollower.Reset();
-            dynamicBorderWidened = false;
-            dynamicBorderDistance = 0f;
         }
 
         private void TogglePause()
