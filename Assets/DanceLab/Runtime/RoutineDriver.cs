@@ -126,6 +126,9 @@ namespace DanceLab.Runtime
         [Tooltip("Root delta per keyframe above this is treated as an engine-side teleport snap and clamped to the dance room bounds.")]
         public float teleportClampThreshold = 0.5f;
 
+        [Tooltip("Consecutive oversized root frames after which the demand counts as the clip's own travel and the hold releases, so a fast sample rate cannot latch the clamp onto one spot forever. A real snap is a one-frame event.")]
+        public int sustainedDemandReleaseFrames = 4;
+
         [Header("Placement anchor")]
         [Tooltip("Largest frame-local formation change the anchor follows. Anything bigger is a concert relocation and the dancer holds her place.")]
         public float anchorMaxDrift = 0.05f;
@@ -1192,14 +1195,13 @@ namespace DanceLab.Runtime
                 // them at the top of the frame and crops them.
                 PlantFeetAndFacing();
 
-                // the line's own marks can bring two performers onto the same
-                // spot, so they are spread apart. the concert's authored
-                // places are not touched, because they are the concert's own
-                // staging and moving them breaks it.
-                if (placementMode == PlacementMode.FixedLane)
-                {
-                    RelaxOverlaps();
-                }
+                // performers stay separated in BOTH placement modes: the lane's
+                // own marks can stack two dancers, and the concert's authored
+                // tracks cross (two groups share the same spot mid-song). the
+                // separation only nudges bodies apart horizontally and skips
+                // anyone the concert has taken off-stage, so it enforces the
+                // non-overlap rule without rewriting the staging.
+                RelaxOverlaps();
 
                 // one row per slot after every placement write has landed, so a
                 // teleport in the picture maps to the channel that wrote it
@@ -1881,7 +1883,10 @@ namespace DanceLab.Runtime
             var placed = new List<EnsembleSlot>(ensemble.Count);
             foreach (var s in ensemble)
             {
-                if (s.member != null && s.member.Instance != null)
+                // a performer the concert has taken off-stage keeps her spot;
+                // pulling her back toward the cast would drag her through the
+                // room wall on the way back in
+                if (s.member != null && s.member.Instance != null && s.concertVisible)
                 {
                     placed.Add(s);
                 }
@@ -2331,6 +2336,13 @@ namespace DanceLab.Runtime
             // regardless of legacy Animation state bookkeeping
             clip.SampleAnimation(member.Instance, ClipSampleTime(clip, clipTime, loop));
 
+            // the clip's own root position for this frame, taken BEFORE the
+            // standing repair is added on top. Snap detection measures the
+            // clip's step against the previous clip step: measuring the
+            // composed position feeds every repair back into the next frame's
+            // delta and latches the clamp onto one spot forever.
+            var rawRootPos = member.BindRoot != null ? member.BindRoot.position : Vector3.zero;
+
             // the clip wrote the root from its own track, so the correction that
             // repaired an earlier snap is put back on top of it
             if (member.BindRoot != null && member.RootCorrection != Vector3.zero)
@@ -2359,6 +2371,8 @@ namespace DanceLab.Runtime
                 {
                     member.PrevRootWorldPos = currPos;
                     member.HasPrevRootPos = true;
+                    member.PrevRawRootPos = rawRootPos;
+                    member.HasPrevRawRootPos = true;
                     if (slot != null && slot.hasFormationOffset)
                     {
                         member.PrevFormationOffset = slot.formationOffset;
@@ -2387,59 +2401,97 @@ namespace DanceLab.Runtime
                         stageOffset.IsSet = true;
                     }
 
-                    if (stageOffset.IsSet)
+                    // the snap check rides on the clip's OWN raw root step, taken
+                    // before any repair correction is added on top. measuring the
+                    // composed position feeds every hold's correction back into
+                    // the next frame's delta and latches the clamp onto one spot
+                    // for the rest of the song (the frozen-dancer defect); the raw
+                    // channel is never touched by a correction, so it cannot feed
+                    // back. the stage track's own move is taken back out first, so
+                    // the concert's staging is not mistaken for a clip snap.
+                    var rawClipStep = member.HasPrevRawRootPos
+                        ? Vector3.Distance(rawRootPos, member.PrevRawRootPos)
+                        : 0f;
+                    if (stageOffset.IsSet && member.HasPrevRawRootPos)
                     {
-                        // the stage track's own move is the concert's staging, so
-                        // it is taken back out before the clip's travel is judged;
-                        // what is left is the clip's own root travel, which is
-                        // the dancer's walk and must stay intact
-                        var clipDelta = Vector3.Distance(
-                            member.PrevRootWorldPos - stageOffset.Previous,
-                            currPos - stageOffset.Current);
-                        if (clipDelta <= teleportClampThreshold)
+                        rawClipStep = Vector3.Distance(
+                            rawRootPos - stageOffset.Current,
+                            member.PrevRawRootPos - stageOffset.Previous);
+                    }
+
+                    // a real engine snap is a ONE-frame raw jump. a streak of
+                    // oversized raw steps is the clip carrying fast travel at a
+                    // high sample rate, and the clamp releases instead of pinning
+                    // her to the spot forever. the counter decays on calm frames,
+                    // so one release does not re-arm into a hitch cycle while the
+                    // fast travel is still running: the streak has to fully stop
+                    // before the clamp will hold again.
+                    var oversized = rawClipStep > teleportClampThreshold;
+                    if (oversized)
+                    {
+                        member.OverThresholdFrames = Math.Min(member.OverThresholdFrames + 1, 64);
+                    }
+                    else if (member.OverThresholdFrames > 0)
+                    {
+                        member.OverThresholdFrames -= 1;
+                    }
+                    var release = oversized && member.OverThresholdFrames >= sustainedDemandReleaseFrames;
+
+                    if (!oversized || release)
+                    {
+                        if (release)
                         {
-                            member.PrevRootWorldPos = currPos;
-                            member.HasPrevRootPos = true;
-                            member.PrevFormationOffset = slot.formationOffset;
-                            member.CancelRootOffset();
-                            // still clamp the live position: the clip can carry
-                            // the root past the room without a per-frame snap
-                            var held = ClampMemberToRoom(member, currPos);
-                            if ((held - currPos).sqrMagnitude > 0.000001f)
-                            {
-                                member.SetRootCorrection(held - currPos);
-                                member.BindRoot.position = held;
-                                currPos = held;
-                                member.PrevRootWorldPos = held;
-                            }
-                            return;
+                            PositioningDebugLog.Event(
+                                routineTime,
+                                slot != null ? slot.slotGroup : "",
+                                "clamp-release",
+                                $"rawStep={rawClipStep:F3} frames={member.OverThresholdFrames} " +
+                                $"held=({currPos.x:F2},{currPos.z:F2})");
                         }
+                        member.PrevRootWorldPos = currPos;
+                        member.HasPrevRootPos = true;
+                        if (slot != null && slot.hasFormationOffset)
+                        {
+                            member.PrevFormationOffset = slot.formationOffset;
+                        }
+                        member.PrevRawRootPos = rawRootPos;
+                        member.HasPrevRawRootPos = true;
+                        member.CancelRootOffset();
+                        // still clamp the live position: the clip can carry
+                        // the root past the room without a per-frame snap
+                        var held = ClampMemberToRoom(member, currPos);
+                        if ((held - currPos).sqrMagnitude > 0.000001f)
+                        {
+                            member.SetRootCorrection(held - currPos);
+                            member.BindRoot.position = held;
+                            currPos = held;
+                            member.PrevRootWorldPos = held;
+                        }
+                        return;
                     }
 
-                    if (delta > teleportClampThreshold)
-                    {
-                        var before = currPos;
+                    // oversized and not yet sustained: a genuine one-frame snap.
+                    // she stays where she was standing, and the correction that
+                    // cancels the jump rides on top of the clip's root every frame
+                    // from now on, so the clip's later travel still carries her
+                    // from that held place. clamping only to the room let an
+                    // in-room snap through.
+                    var before = currPos;
+                    var heldSnap = ClampMemberToRoom(member, member.PrevRootWorldPos);
+                    var correction = heldSnap - currPos;
 
-                        // a root jump this large in one frame is not a step she
-                        // took. she stays where she was standing, and the
-                        // correction that cancels the jump rides on top of the
-                        // clip's root every frame from now on, so the clip's
-                        // later travel still carries her from that held place.
-                        // clamping only to the room let an in-room snap through.
-                        var held = ClampMemberToRoom(member, member.PrevRootWorldPos);
-                        var correction = held - currPos;
-
-                        member.SetRootCorrection(correction);
-                        member.BindRoot.position = held;
-                        Debug.Log($"[dancelab] ROOT_HOLD member={member.bodyBundleName} delta={delta:F3} " +
-                                  $"from=({member.PrevRootWorldPos.x:F2},{member.PrevRootWorldPos.z:F2}) " +
-                                  $"to=({before.x:F2},{before.z:F2}) held=({held.x:F2},{held.z:F2}) " +
-                                  $"correction=({correction.x:F2},{correction.z:F2})");
-                        currPos = held;
-                    }
+                    member.SetRootCorrection(correction);
+                    member.BindRoot.position = heldSnap;
+                    Debug.Log($"[dancelab] ROOT_HOLD member={member.bodyBundleName} rawStep={rawClipStep:F3} delta={delta:F3} " +
+                              $"from=({member.PrevRootWorldPos.x:F2},{member.PrevRootWorldPos.z:F2}) " +
+                              $"to=({before.x:F2},{before.z:F2}) held=({heldSnap.x:F2},{heldSnap.z:F2}) " +
+                              $"correction=({correction.x:F2},{correction.z:F2})");
+                    currPos = heldSnap;
                 }
                 member.PrevRootWorldPos = currPos;
                 member.HasPrevRootPos = true;
+                member.PrevRawRootPos = rawRootPos;
+                member.HasPrevRawRootPos = true;
                 if (slot != null && slot.hasFormationOffset)
                 {
                     member.PrevFormationOffset = slot.formationOffset;

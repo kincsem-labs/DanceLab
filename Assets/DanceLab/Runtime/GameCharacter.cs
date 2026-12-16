@@ -46,6 +46,24 @@ namespace DanceLab.Runtime
         public bool HasPrevRootPos { get; set; }
 
         /// <summary>
+        /// Previous frame's RAW clip root position, sampled before the standing
+        /// correction is added on top. Snap detection must measure the clip's own
+        /// per-frame step: measuring against the corrected (possibly held) position
+        /// feeds the repair back into the next frame's delta and latches the clamp
+        /// on forever once a single snap holds.
+        /// </summary>
+        public Vector3 PrevRawRootPos { get; set; }
+        /// <summary>Whether a previous raw clip root position has been recorded.</summary>
+        public bool HasPrevRawRootPos { get; set; }
+
+        /// <summary>
+        /// Consecutive frames where the clip's own root step exceeded the snap
+        /// threshold. A snap is a one-frame event; a streak means the clip is
+        /// carrying real travel and the clamp must release instead of pinning.
+        /// </summary>
+        public int OverThresholdFrames { get; set; }
+
+        /// <summary>
         /// The correction kept on top of the clip's own root track. The clip writes
         /// the root every frame, so a snap is repaired by adding to this offset
         /// rather than by overwriting the sampled value, which the clip would undo
@@ -81,6 +99,9 @@ namespace DanceLab.Runtime
         {
             HasPrevRootPos = false;
             PrevRootWorldPos = Vector3.zero;
+            HasPrevRawRootPos = false;
+            PrevRawRootPos = Vector3.zero;
+            OverThresholdFrames = 0;
             RootCorrection = Vector3.zero;
             seamHoldFrames = 0;
         }
