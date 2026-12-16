@@ -1806,12 +1806,34 @@ namespace DanceLab.Runtime
                     drift.y = 0f;
                     if (drift.magnitude > anchorMaxDrift)
                     {
-                        PositioningDebugLog.Event(
-                            time,
-                            slot.slotGroup,
-                            "authored-held",
-                            $"dist={drift.magnitude:F2} held=({target.x:F2},{target.z:F2}) " +
-                            $"authored=({authored.x:F2},{authored.z:F2})");
+                        // A held-key formation cut is the concert asking the dancer
+                        // to change place in one frame. The camera already cuts on
+                        // these, so the anchor must snap to the authored position
+                        // rather than hold it. Without this, the anchor-hold rejects
+                        // all formation cuts >5cm and the dancer never reaches her
+                        // concert spot, causing both the stuck-dancer defect and the
+                        // overlap defect.
+                        if (FormationCutLandsNow(slot))
+                        {
+                            var held = target;
+                            slot.lastShown = authored;
+                            target = authored;
+                            PositioningDebugLog.Event(
+                                time,
+                                slot.slotGroup,
+                                "authored-cut-snap",
+                                $"dist={drift.magnitude:F2} held=({held.x:F2},{held.z:F2}) " +
+                                $"authored=({authored.x:F2},{authored.z:F2})");
+                        }
+                        else
+                        {
+                            PositioningDebugLog.Event(
+                                time,
+                                slot.slotGroup,
+                                "authored-held",
+                                $"dist={drift.magnitude:F2} held=({target.x:F2},{target.z:F2}) " +
+                                $"authored=({authored.x:F2},{authored.z:F2})");
+                        }
                     }
                     else
                     {
@@ -1855,6 +1877,19 @@ namespace DanceLab.Runtime
             // plus the clip's own root, which is her walk.
             var local = member.Instance.transform.localPosition;
             var authoredHost = new Vector3(target.x - local.x, target.y, target.z - local.z);
+
+            // the teleport clamp in PoseOnMember measures the clip's own root
+            // travel between frames and holds the dancer back when the root
+            // jumps, because a jump in the clip is an engine-side snap. the
+            // concert's formation is the stage the clip rides on, so the held
+            // anchor is published as the stage offset and the stage's own move
+            // is taken back out of the snap measurement. without it a held-key
+            // cut snap -- the one-frame change of place the concert asked for
+            // and the camera cuts on -- reads as a teleport and is held back,
+            // which is the stuck-dancer defect.
+            slot.formationOffset = target;
+            slot.hasFormationOffset = true;
+
             member.MoveSlot(target);
             host.position = authoredHost;
             host.rotation = Quaternion.Euler(0f, rotY, 0f);
@@ -2390,7 +2425,15 @@ namespace DanceLab.Runtime
                         var clipDelta = Vector3.Distance(
                             member.PrevRootWorldPos - stageOffset.Previous,
                             currPos - stageOffset.Current);
-                        if (clipDelta <= teleportClampThreshold)
+                        // the concert's own held key changes the dancer's place in
+                        // one frame. that jump is the staging, not a snap in the
+                        // clip's root track, so when the stage track itself moved
+                        // this far the snap check is suspended and the dancer lands
+                        // on the concert's new place instead of being held at the
+                        // old one. without it the anchor snap is cancelled by the
+                        // clamp on every formation cut.
+                        var formationJump = Vector3.Distance(stageOffset.Previous, stageOffset.Current);
+                        if (clipDelta <= teleportClampThreshold || formationJump > teleportClampThreshold)
                         {
                             member.PrevRootWorldPos = currPos;
                             member.HasPrevRootPos = true;
