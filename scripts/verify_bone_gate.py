@@ -64,6 +64,10 @@ SLIDE_RUN      = 10    # consecutive dragged frames = drag
 STUCK_WIN      = 10.0  # s
 STUCK_PATH     = 0.5   # m body path inside the window counted as frozen
 STUCK_DEMAND   = 1.0   # m authored-formation span demanding travel
+LOCK_MAX_SPAN  = 6.0   # s longest pinned window a slot may hold (accepted ref max 4.5 s)
+LOCK_PATH_CAP  = 0.10  # m hip travel budget inside the window; a clamp-pinned dancer is
+                       # mathematically frozen (~0.000 m) while a live held pose still sways
+LOCK_WINDOW    = 12.0  # s widest window scanned, so a fully pinned slot reads its true span
 FLOAT_LIMIT    = 0.9   # m lowest-foot height counting as floating
 HOVER_MAX_S    = 2.0   # s float run longer than this must descend to be staged
 HOVER_BAND     = 0.5   # m descent marking a staged entrance, not a parked hover
@@ -287,6 +291,32 @@ def analyse(path, tmax=None, ref=None, ref_tmax=None):
             fails += 1
             print(f"  {slot:7s} FAIL  stuck t={t0:6.2f}-{t1:6.2f} bodyPath={plen:.2f} m "
                   f"while formation demands {demand:.2f} m")
+
+        # --- lock: pinned-dancer detection -----------------------------------
+        # the STUCK check above only fires when the authored formation demands
+        # travel, so a dancer pinned by the teleport clamp slips through. this
+        # measures the longest window in which the RENDERED HIP travels at most
+        # LOCK_PATH_CAP meters: a clamp-pinned dancer is mathematically frozen
+        # (~0.000 m of hip travel) while a live held pose keeps swaying enough to
+        # exceed the cap, so only true pins can trip it. accepted-reference max
+        # is 4.5 s; anything past LOCK_MAX_SPAN is a latched dancer.
+        quiet = 0.0; q_t0 = q_t1 = data[0][0]
+        acc = 0.0; lo = 0
+        for hi in range(1, n):
+            acc += math.dist((data[hi][BX], data[hi][BZ]),
+                             (data[hi-1][BX], data[hi-1][BZ]))
+            while lo < hi and (acc > LOCK_PATH_CAP
+                               or data[hi][0] - data[lo][0] > LOCK_WINDOW):
+                acc -= math.dist((data[lo][BX], data[lo][BZ]),
+                                 (data[lo+1][BX], data[lo+1][BZ]))
+                lo += 1
+            span = data[hi][0] - data[lo][0]
+            if span > quiet:
+                quiet = span; q_t0 = data[lo][0]; q_t1 = data[hi][0]
+        if quiet > LOCK_MAX_SPAN:
+            fails += 1
+            print(f"  {slot:7s} FAIL  locked t={q_t0:6.2f}-{q_t1:6.2f} hip travel "
+                  f"<={LOCK_PATH_CAP:.2f} m for {quiet:.2f}s (> {LOCK_MAX_SPAN:.1f}s ref max)")
 
         # --- float / parked hover -------------------------------------------
         start = None; sh = None; prev = None
