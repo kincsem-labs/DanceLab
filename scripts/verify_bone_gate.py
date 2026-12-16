@@ -76,6 +76,13 @@ OVERLAP_FRAMES = 60    # consecutive frames
 CUT_MATCH_S    = 0.15  # s timestamp match for reference jumps
 BLEND_NET      = 0.35  # m max net displacement of a single-frame clip-seam blend;
                        # a sustained move never nets back inside this budget
+EXCURSION_OUT  = 0.30  # m single-frame body hop that marks an excursion
+EXCURSION_NET  = 0.35  # m return budget: hopping OUT then landing back NET inside
+                       # this proves a transient. A placement write PERSISTS; the
+                       # accepted reference contains ZERO returning excursions
+                       # (place_w2restore_1081.log, 60 s, verified), so any
+                       # returning hop is a clip-seam correction transient the
+                       # runtime must carry instead — flicker, not choreography.
 NEED = {"t","slot","authored_x","authored_z","has_authored","visible",
         "host_x","host_z","corr_x","corr_z","body_x","body_z",
         "footL_x","footL_y","footL_z","footR_x","footR_y","footR_z",
@@ -193,6 +200,30 @@ def analyse(path, tmax=None, ref=None, ref_tmax=None):
                 print(f"  {slot:7s} FAIL  t={data[i][0]:7.3f} HOST relocated {dh:.2f} m "
                       f"in one frame (accepted max 0.04 m)")
 
+        # --- excursion: returning single-frame hop = flicker ------------------
+        # owner rule: position may change ONLY as a PERSISTENT instant snap at a
+        # concert cut. A body hop OUT of more than EXCURSION_OUT that LANDS BACK
+        # NET inside EXCURSION_NET is a clip-seam correction transient — the
+        # dancer flickers away for one frame and pops back while her choreography
+        # continues. Attribution-blind by design: whatever channel produced it
+        # (correction, clip root, mixed), the accepted reference contains ZERO of
+        # these (verified across place_w2restore_1081.log, 60 s), so none ships.
+        # The seam carry must ride the standing anchor across continuous switches.
+        for i in range(1, n):
+            dt = data[i][0] - data[i-1][0]
+            if dt <= 0 or dt > 0.25:
+                continue
+            db = math.dist((data[i][BX], data[i][BZ]),
+                           (data[i-1][BX], data[i-1][BZ]))
+            if db <= EXCURSION_OUT or i + 1 >= n:
+                continue
+            back = math.dist((data[i+1][BX], data[i+1][BZ]),
+                             (data[i-1][BX], data[i-1][BZ]))
+            if back <= EXCURSION_NET:
+                fails += 1
+                print(f"  {slot:7s} FAIL  t={data[i][0]:7.3f} EXCURSION body hopped {db:.2f} m "
+                      f"one frame and returned (net {back:.2f} m) — flicker; carry the anchor")
+
         # --- body step decomposition ---------------------------------------
         for i in range(1, n):
             dt = data[i][0] - data[i-1][0]
@@ -236,20 +267,12 @@ def analyse(path, tmax=None, ref=None, ref_tmax=None):
             elif dh < 0.15*db and dc < 0.15*db:
                 pass  # continuous clip-root travel
             else:
-                # single-frame clip-seam blend: the game blends across a motion
-                # switch, so the root steps once and the very next frame returns.
-                # a placement write PERSISTS across frames; a blend does not. the
-                # return must be measured, not assumed: any sustained move (real
-                # drag, real relocation, latch) never nets back within BLEND_NET.
-                back = (math.dist((data[i+1][BX], data[i+1][BZ]), (a[BX], a[BZ]))
-                        if i + 1 < n else 99.0)
-                if dh < 0.15*db and back <= BLEND_NET:
-                    warns += 1
-                    print(f"  {slot:7s} WARN  t={t:7.3f} clip-seam blend {db:.2f} m "
-                          f"out-and-back net={back:.2f} m — concert-native, pre-existing in reference")
-                else:
-                    fails += 1
-                    print(f"  {slot:7s} FAIL  t={t:7.3f} body={db:.2f} host={dh:.2f} corr={dc:.2f} root={dr:.2f} — mixed/unattributed")
+                # anything unexplained by host, correction or clip-root channels.
+                # returning excursions already failed in the attribution-blind
+                # loop above; what lands here sustains its move and is the same
+                # relocation class HOSTMOVE guards on the placement channel.
+                fails += 1
+                print(f"  {slot:7s} FAIL  t={t:7.3f} body={db:.2f} host={dh:.2f} corr={dc:.2f} root={dr:.2f} — mixed/unattributed")
 
         # --- drag: body carried while the clip root stays still --------------
         # choreography runs have rootSpd ~= hipSpd (the clip carries the body);
