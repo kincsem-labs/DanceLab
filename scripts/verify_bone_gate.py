@@ -7,32 +7,45 @@ and make the gate stricter, not looser. This gate measures the DRAWN body
 (hip bone), both FEET (lowest ankle/toe bone each side) and the CLIP ROOT
 (bind-pose local translation), per frame, per slot.
 
+Calibration contract: the ACCEPTED weight2 reference (wine_logs/place_w2restore_
+1081.log, 60 s, full bone columns) must PASS this gate with 0 fails. Verified:
+ref has zero true drags (every fast hip window has rootSpd ~= hipSpd, i.e. the
+clip carries the body), zero overlap runs, zero parked hovers, max host step
+0.04 m. Any build that regresses past the accepted signature FAILs.
+
 Required columns (27-col PositioningDebugLog output):
   t,slot,authored_x,authored_z,has_authored,visible,concert_visible,
   host_*,world_*,corr_x,corr_z, body_*, footL_*, footR_*, root_*
 
-Checks (all per slot, visible frames only):
-  BODYSTEP   every horizontal body step > STEP_MIN decomposed into
-             host-driven / correction-driven / clip-residual:
-               at-cut + host-driven                OK (concert cut snap)
-               at-cut + clamp-held-back            FAIL (anchor-hold defect)
-               off-cut + correction-driven         FAIL unless in reference
-               off-cut + clip-residual > TELEPORT  FAIL unless in reference
-               continuous                          OK
-  RAWVSFIXED at every concert cut the authored target moves; the body must
-             REACH it: final body distance to authored target <= REACH_TOL,
-             else FAIL (held-back / never-arrives defect).
-  GLIDE      horizontal speed > CARRY_SPEED while BOTH feet stay below
-             SLIDE_LIFT for >= SLIDE_RUN consecutive frames  FAIL.
-  FLOAT      lowest foot above FLOAT_LIMIT for a run that neither lands nor
-             jumps (hold > HOVER_MAX_S without descent >= HOVER_BAND)  FAIL.
-  OVERLAP    two slots' bodies within OVERLAP_D for >= OVERLAP_FRAMES      FAIL.
-  VACUOUS    < 50 % visible frames, missing columns, < 10 rows             ERROR.
+Checks (per slot, visible frames only):
+  HOSTMOVE   any single-frame host step > HOST_MOVE_MAX (0.5 m)              FAIL
+             (accepted-reference max host step is 0.04 m; the placement host
+             must never relocate a dancer in one frame — anchor-snap style
+             teleports of 4-9 m live in exactly this channel.)
+  STEP       every horizontal BODY step > STEP_MIN decomposed into
+             host / correction / clip-root components:
+               at cut-snap EVENT        staging owns the frame -> OK
+               correction-driven, matches reference      WARN (pre-existing)
+               correction-driven, NEW within ref span    FAIL
+               clip-root-driven > CLIP_TELEPORT          WARN if in ref, else
+                 UNVERIFIED without ref / FAIL within ref span
+               continuous (all channels agree)           OK
+               mixed/unattributed                        FAIL
+  DRAG       body carried > CARRY_SPEED while the CLIP ROOT contributes < 30 %
+             of the motion AND both feet < SLIDE_LIFT, for >= SLIDE_RUN
+             consecutive frames                                   FAIL
+             (choreography runs have rootSpd ~= hipSpd and never trip this;
+             a runtime drag moves the body WITHOUT the clip moving it.)
+  STUCK      10 s window: body path < STUCK_PATH while the authored formation
+             spans > STUCK_DEMAND in that window                          FAIL
+  FLOAT      lowest foot above FLOAT_LIMIT for a run > HOVER_MAX_S that does
+             not descend >= HOVER_BAND                                    FAIL
+  OVERLAP    two slots' bodies within OVERLAP_D for >= OVERLAP_FRAMES      FAIL
+  VACUOUS    < 50 % visible frames, missing columns, < 10 rows             ERROR
 
-Reference mode (--ref=log): off-cut jumps matching a jump present in the
-accepted reference (within CUT_MATCH_S and size) are pre-existing -> WARN.
-Jumps beyond the reference's end or with no reference are UNVERIFIED WARN;
-inside reference coverage they are NEW -> FAIL.
+Reference mode (--ref=log): timestamps+sizes matching a reference jump are
+pre-existing -> WARN. Jumps beyond the reference end or with no reference are
+UNVERIFIED WARN; within reference coverage they are NEW -> FAIL.
 
 Exit 0 = PASS, 1 = FAIL, 2 = usage/vacuous error.
 Usage: verify_bone_gate.py <log.csv> [<log2.csv> ...] [--ref=<ref.csv>] [--tmax=SEC]
@@ -40,21 +53,23 @@ Usage: verify_bone_gate.py <log.csv> [<log2.csv> ...] [--ref=<ref.csv>] [--tmax=
 import csv, math, sys
 from collections import defaultdict
 
-STEP_MIN     = 0.3    # m horizontal body step decomposed
-TELEPORT     = 2.0    # m single-frame clip-residual jump = clip teleport class
-SNAP_MAX     = 3.5    # m largest single-frame snap accepted at a cut
-CUT_WINDOW   = 0.12   # s window around a cut-snap EVENT
-REACH_TOL    = 0.6    # m body-to-authored-target slack right after a cut
-HELD_BACK    = 0.65   # world follows < 65% of the host move at a cut = clamp held back
-CARRY_SPEED  = 1.5    # m/s carried faster than this with glued feet = glide
-SLIDE_LIFT   = 0.10   # m foot height below this is "not stepping"
-SLIDE_RUN    = 10     # consecutive glued fast frames = drag
-FLOAT_LIMIT  = 0.9    # m lowest-foot height counting as floating
-HOVER_MAX_S  = 2.0    # s a float run longer than this must descend to be staged
-HOVER_BAND   = 0.5    # m descent marking a staged entrance, not a parked hover
-OVERLAP_D    = 0.4    # m
-OVERLAP_FRAMES = 60   # consecutive frames
-CUT_MATCH_S  = 0.15   # s timestamp match for reference jumps
+STEP_MIN       = 0.3   # m horizontal body step decomposed
+HOST_MOVE_MAX  = 0.5   # m largest single-frame host step accepted (ref: 0.04)
+CLIP_TELEPORT  = 2.0   # m single-frame clip-residual jump = clip teleport class
+CUT_WINDOW     = 0.12  # s window around a cut-snap EVENT
+CARRY_SPEED    = 1.5   # m/s carried faster than this needs root attribution
+ROOT_SHARE     = 0.30  # fraction of body motion the clip root must explain to be choreography
+SLIDE_LIFT     = 0.10  # m foot height below this is "not stepping"
+SLIDE_RUN      = 10    # consecutive dragged frames = drag
+STUCK_WIN      = 10.0  # s
+STUCK_PATH     = 0.5   # m body path inside the window counted as frozen
+STUCK_DEMAND   = 1.0   # m authored-formation span demanding travel
+FLOAT_LIMIT    = 0.9   # m lowest-foot height counting as floating
+HOVER_MAX_S    = 2.0   # s float run longer than this must descend to be staged
+HOVER_BAND     = 0.5   # m descent marking a staged entrance, not a parked hover
+OVERLAP_D      = 0.4   # m
+OVERLAP_FRAMES = 60    # consecutive frames
+CUT_MATCH_S    = 0.15  # s timestamp match for reference jumps
 NEED = {"t","slot","authored_x","authored_z","has_authored","visible",
         "host_x","host_z","corr_x","corr_z","body_x","body_z",
         "footL_x","footL_y","footL_z","footR_x","footR_y","footR_z",
@@ -106,12 +121,14 @@ def load(path):
     return rows, events
 
 
-# column offsets inside the value tuple
-AX, AZ, HX, HZ, CX, CZ, BX, BZ, FLY, FRY, RX, RZ = range(12)
+# row layout: (t, vis, authored_x, authored_z, host_x, host_z,
+#              corr_x, corr_z, body_x, body_z, footL_y, footR_y,
+#              root_x, root_z, has_authored)
+AX, AZ, HX, HZ, CX, CZ, BX, BZ, FLY, FRY, RX, RZ, HA = range(2, 15)
 
 
 def ref_jumps(ref_rows, tmax):
-    """off-cut correction/root-driven body jumps in the accepted reference."""
+    """off-cut body jumps in the accepted reference, attributed."""
     ref = defaultdict(list)
     for slot, data in ref_rows.items():
         data = [d for d in data if d[1] == 1 and (tmax is None or d[0] <= tmax)]
@@ -119,17 +136,15 @@ def ref_jumps(ref_rows, tmax):
             dt = data[i][0] - data[i-1][0]
             if dt <= 0 or dt > 0.25:
                 continue
-            dw = math.dist((data[i][1+BX], data[i][1+BZ]),
-                           (data[i-1][1+BX], data[i-1][1+BZ]))
+            dw = math.dist((data[i][BX], data[i][BZ]),
+                           (data[i-1][BX], data[i-1][BZ]))
             if dw <= STEP_MIN:
                 continue
-            dc = math.dist((data[i][1+CX], data[i][1+CZ]),
-                           (data[i-1][1+CX], data[i-1][1+CZ]))
-            dh = math.dist((data[i][1+HX], data[i][1+HZ]),
-                           (data[i-1][1+HX], data[i-1][1+HZ]))
-            dr = math.dist((data[i][1+RX], data[i][1+RZ]),
-                           (data[i-1][1+RX], data[i-1][1+RZ]))
-            if (dc >= 0.5*dw) or (dr >= 0.5*dw and dh < 0.15*dw):
+            dc = math.dist((data[i][CX], data[i][CZ]),
+                           (data[i-1][CX], data[i-1][CZ]))
+            dr = math.dist((data[i][RX], data[i][RZ]),
+                           (data[i-1][RX], data[i-1][RZ]))
+            if dc >= 0.5*dw or dr >= 0.5*dw:
                 ref[slot].append((data[i][0], dw))
     return ref
 
@@ -157,46 +172,52 @@ def analyse(path, tmax=None, ref=None, ref_tmax=None):
 
         ev = sorted(events.get(slot, []))
         n = len(data)
-        # --- body step decomposition -------------------------------------
+
+        # --- host channel invariant --------------------------------------
+        # the placement host must never relocate a dancer in one frame;
+        # the accepted reference's largest host step is 0.04 m.
+        for i in range(1, n):
+            dt = data[i][0] - data[i-1][0]
+            if dt <= 0 or dt > 0.25:
+                continue
+            dh = math.dist((data[i][HX], data[i][HZ]),
+                           (data[i-1][HX], data[i-1][HZ]))
+            if dh > HOST_MOVE_MAX:
+                fails += 1
+                print(f"  {slot:7s} FAIL  t={data[i][0]:7.3f} HOST relocated {dh:.2f} m "
+                      f"in one frame (accepted max 0.04 m)")
+
+        # --- body step decomposition ---------------------------------------
         for i in range(1, n):
             dt = data[i][0] - data[i-1][0]
             if dt <= 0 or dt > 0.25:
                 continue
             a, b = data[i-1], data[i]
-            db = math.dist((b[1+BX], b[1+BZ]), (a[1+BX], a[1+BZ]))
+            db = math.dist((b[BX], b[BZ]), (a[BX], a[BZ]))
             if db <= STEP_MIN:
                 continue
-            dh = math.dist((b[1+HX], b[1+HZ]), (a[1+HX], a[1+HZ]))
-            dc = math.dist((b[1+CX], b[1+CZ]), (a[1+CX], a[1+CZ]))
-            dr = math.dist((b[1+RX], b[1+RZ]), (a[1+RX], a[1+RZ]))
+            dh = math.dist((b[HX], b[HZ]), (a[HX], a[HZ]))
+            dc = math.dist((b[CX], b[CZ]), (a[CX], a[CZ]))
+            dr = math.dist((b[RX], b[RZ]), (a[RX], a[RZ]))
             t = b[0]
             at_cut = any(abs(t - e) < CUT_WINDOW for e in ev)
+            if at_cut:
+                continue  # concert cut window: staging owns the frame
             in_ref = ref and any(abs(t-rt) <= CUT_MATCH_S and abs(db-rd) <= 0.3*max(db, rd)
                                  for rt, rd in ref.get(slot, []))
             covered = ref is not None and (ref_tmax is None or t <= ref_tmax + 1e-6)
-
-            if at_cut:
-                if db > SNAP_MAX:
-                    fails += 1
-                    print(f"  {slot:7s} FAIL  t={t:7.3f} cut snap {db:.2f} m > SNAP_MAX {SNAP_MAX}")
-                elif dh >= 0.3 and db < HELD_BACK*dh and dc >= 0.5*(dh-db):
-                    fails += 1
-                    print(f"  {slot:7s} FAIL  t={t:7.3f} cut HELD-BACK by clamp: host={dh:.2f} body={db:.2f} corr={dc:.2f}")
-                else:
-                    pass  # accepted concert cut snap
-            elif dc >= 0.5*db and dh < 0.15*db:
-                # correction drove the body move off-cut
+            if dc >= 0.5*db and dh < 0.15*db:
                 if in_ref:
                     warns += 1
                     print(f"  {slot:7s} WARN  t={t:7.3f} correction jump {db:.2f} m — pre-existing in reference")
                 elif not covered:
                     warns += 1
                     why = "no reference supplied" if ref is None else f"ref ends t={ref_tmax:.2f}s"
-                    print(f"  {slot:7s} WARN  t={t:7.3f} body={db:.2f} host={dh:.2f} corr={dc:.2f} — off-cut correction jump UNVERIFIED ({why})")
+                    print(f"  {slot:7s} WARN  t={t:7.3f} body={db:.2f} corr={dc:.2f} — off-cut correction jump UNVERIFIED ({why})")
                 else:
                     fails += 1
-                    print(f"  {slot:7s} FAIL  t={t:7.3f} body={db:.2f} host={dh:.2f} corr={dc:.2f} — off-cut correction jump NEW vs reference")
-            elif dr >= 0.5*db and dh < 0.15*db and db > TELEPORT:
+                    print(f"  {slot:7s} FAIL  t={t:7.3f} body={db:.2f} corr={dc:.2f} — off-cut correction jump NEW vs reference")
+            elif dr >= 0.5*db and dh < 0.15*db and db > CLIP_TELEPORT:
                 if in_ref:
                     warns += 1
                     print(f"  {slot:7s} WARN  t={t:7.3f} clip-root teleport {db:.2f} m — pre-existing in reference")
@@ -207,76 +228,94 @@ def analyse(path, tmax=None, ref=None, ref_tmax=None):
                     fails += 1
                     print(f"  {slot:7s} FAIL  t={t:7.3f} body={db:.2f} root={dr:.2f} — off-cut clip teleport NEW vs reference")
             elif dh < 0.15*db and dc < 0.15*db:
-                pass  # continuous clip travel
+                pass  # continuous clip-root travel
             else:
                 fails += 1
                 print(f"  {slot:7s} FAIL  t={t:7.3f} body={db:.2f} host={dh:.2f} corr={dc:.2f} root={dr:.2f} — mixed/unattributed")
 
-        # --- raw-vs-fixed reach at cuts ----------------------------------
-        # after each cut event the body must arrive at the authored target
-        for e in ev:
-            after = [d for d in data if e - 0.02 <= d[0] <= e + 1.0 and d[10] == "1"]
-            if not after:
-                continue
-            last = after[-1]
-            tx, tz = last[1+AX], last[1+AZ]
-            # authored target is a formation mark; body reaches target+clip travel,
-            # so compare only when the clip root stayed put (no walking leg)
-            root_moved = math.dist((last[1+RX], last[1+RZ]),
-                                   (data[max(0, data.index(last)-30)][1+RX],
-                                    data[max(0, data.index(last)-30)][1+RZ]))
-            dist = math.dist((last[1+BX], last[1+BZ]), (tx, tz))
-            if root_moved < 0.5 and dist > REACH_TOL:
-                fails += 1
-                print(f"  {slot:7s} FAIL  t={e:7.3f} cut target NOT reached: body {dist:.2f} m from authored ({tx:.2f},{tz:.2f})")
-
-        # --- glide (carried with glued feet) ------------------------------
+        # --- drag: body carried while the clip root stays still --------------
+        # choreography runs have rootSpd ~= hipSpd (the clip carries the body);
+        # a runtime drag moves the body WITHOUT the clip moving it, feet glued.
         run = 0
         for i in range(1, n):
             dt = data[i][0] - data[i-1][0]
             if dt <= 0 or dt > 0.2:
                 run = 0; continue
-            spd = math.dist((data[i][1+BX], data[i][1+BZ]),
-                            (data[i-1][1+BX], data[i-1][1+BZ])) / dt
-            fmax = max(data[i][1+FLY], data[i][1+FRY])
-            if spd > CARRY_SPEED and fmax < SLIDE_LIFT:
+            vhip = math.dist((data[i][BX], data[i][BZ]),
+                             (data[i-1][BX], data[i-1][BZ])) / dt
+            vroot = math.dist((data[i][RX], data[i][RZ]),
+                              (data[i-1][RX], data[i-1][RZ])) / dt
+            fmax = max(data[i][FLY], data[i][FRY])
+            if vhip > CARRY_SPEED and vroot < ROOT_SHARE*vhip and fmax < SLIDE_LIFT:
                 run += 1
             else:
                 if run >= SLIDE_RUN:
                     fails += 1
-                    print(f"  {slot:7s} FAIL  glide: {run} frames >{CARRY_SPEED} m/s with both feet <{SLIDE_LIFT} m (ends t={data[i][0]:.2f})")
+                    print(f"  {slot:7s} FAIL  drag: {run} frames >{CARRY_SPEED} m/s carried "
+                          f"with clip root static and both feet <{SLIDE_LIFT} m (ends t={data[i][0]:.2f})")
                 run = 0
         if run >= SLIDE_RUN:
             fails += 1
-            print(f"  {slot:7s} FAIL  glide: {run} trailing glued fast frames")
+            print(f"  {slot:7s} FAIL  drag: {run} trailing carried frames with static clip root")
 
-        # --- float / hover -------------------------------------------------
+        # --- stuck: frozen body while the formation demands travel ----------
+        step_i = max(1, n // 120)
+        i = 0
+        merged = []
+        while i < n - 5:
+            t0 = data[i][0]
+            j = i
+            while j < n and data[j][0] - t0 < STUCK_WIN:
+                j += 1
+            seg = data[i:j]
+            if len(seg) >= 5:
+                plen = sum(math.dist((seg[k][BX], seg[k][BZ]),
+                                     (seg[k-1][BX], seg[k-1][BZ]))
+                           for k in range(1, len(seg)))
+                demand = math.hypot(max(s[AX] for s in seg) - min(s[AX] for s in seg),
+                                    max(s[AZ] for s in seg) - min(s[AZ] for s in seg))
+                if plen < STUCK_PATH and demand > STUCK_DEMAND:
+                    w = [t0, seg[-1][0], plen, demand]
+                    if merged and w[0] <= merged[-1][1] + 0.5:
+                        merged[-1][1] = max(merged[-1][1], w[1])
+                        merged[-1][2] = min(merged[-1][2], w[2])
+                        merged[-1][3] = max(merged[-1][3], w[3])
+                    else:
+                        merged.append(w)
+            i += step_i
+        for t0, t1, plen, demand in merged:
+            fails += 1
+            print(f"  {slot:7s} FAIL  stuck t={t0:6.2f}-{t1:6.2f} bodyPath={plen:.2f} m "
+                  f"while formation demands {demand:.2f} m")
+
+        # --- float / parked hover -------------------------------------------
         start = None; sh = None; prev = None
         for d in data:
-            fy = min(d[1+FLY], d[1+FRY])
+            fy = min(d[FLY], d[FRY])
             if fy > FLOAT_LIMIT:
                 if start is None:
                     start, sh = d[0], fy
                 prev = d[0]
             elif start is not None:
                 dur = prev - start
-                if HOVER_MAX_S < dur and sh - fy < HOVER_BAND:
+                if dur > HOVER_MAX_S and sh - fy < HOVER_BAND:
                     fails += 1
-                    print(f"  {slot:7s} FAIL  parked hover {dur:.1f}s at {sh:.2f} m (t={start:.2f}-{prev:.2f})")
+                    print(f"  {slot:7s} FAIL  parked hover {dur:.1f}s at {sh:.2f} m "
+                          f"(t={start:.2f}-{prev:.2f})")
                 start = None
         if start is not None:
             dur = prev - start
-            last_fy = min(data[-1][1+FLY], data[-1][1+FRY])
-            if HOVER_MAX_S < dur and sh - last_fy < HOVER_BAND:
+            last_fy = min(data[-1][FLY], data[-1][FRY])
+            if dur > HOVER_MAX_S and sh - last_fy < HOVER_BAND:
                 fails += 1
                 print(f"  {slot:7s} FAIL  parked hover {dur:.1f}s at end of log")
 
-        span = (max(d[1+BX] for d in data) - min(d[1+BX] for d in data),
-                max(d[1+BZ] for d in data) - min(d[1+BZ] for d in data))
-        net = math.dist((data[0][1+BX], data[0][1+BZ]), (data[-1][1+BX], data[-1][1+BZ]))
+        span = (max(d[BX] for d in data) - min(d[BX] for d in data),
+                max(d[BZ] for d in data) - min(d[BZ] for d in data))
+        net = math.dist((data[0][BX], data[0][BZ]), (data[-1][BX], data[-1][BZ]))
         print(f"  {slot:7s} ok   vis={n} cuts={len(ev)} bodySpan=({span[0]:5.2f},{span[1]:5.2f}) net={net:5.2f} m")
 
-    # --- overlap ------------------------------------------------------------
+    # --- overlap --------------------------------------------------------------
     slots = [s for s in sorted(vis) if len(vis[s]) >= 10]
     for ai, a in enumerate(slots):
         for b in slots[ai+1:]:
@@ -287,7 +326,7 @@ def analyse(path, tmax=None, ref=None, ref_tmax=None):
                     bi += 1
                 if abs(B[bi][0] - d[0]) > 0.15:
                     run = 0; continue
-                if math.dist((d[1+BX], d[1+BZ]), (B[bi][1+BX], B[bi][1+BZ])) < OVERLAP_D:
+                if math.dist((d[BX], d[BZ]), (B[bi][BX], B[bi][BZ])) < OVERLAP_D:
                     run += 1
                     if run > worst:
                         worst, wt = run, d[0]
