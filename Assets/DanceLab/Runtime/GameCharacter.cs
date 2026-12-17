@@ -1138,6 +1138,32 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// Extra per-frame geometry beyond root/body/feet, logged beside the
+        /// positioning row so a POSE-level pop (silhouette moves, root does
+        /// not) can be attributed to a writer instead of inferred: the top of
+        /// the drawn mesh bounds, which a deep fold lowers without moving the
+        /// root, and the instance yaw that PlantFeetAndFacing writes every
+        /// frame — a one-frame yaw flicker swings the drawn arms and head
+        /// dozens of pixels while the root sits perfectly still.
+        /// </summary>
+        public void MeasurePoseExtras(out float topBoundsY, out float instanceYawDeg)
+        {
+            topBoundsY = float.NaN;
+            instanceYawDeg = float.NaN;
+            if (Instance == null)
+            {
+                return;
+            }
+
+            instanceYawDeg = Instance.transform.rotation.eulerAngles.y;
+            var smr = Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+            if (smr != null)
+            {
+                topBoundsY = smr.bounds.max.y;
+            }
+        }
+
+        /// <summary>
         /// The lower of the ankle and toe bones on one side, in world space, so
         /// the logged foot is the point that actually reaches the floor.
         /// </summary>

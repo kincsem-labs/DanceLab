@@ -1278,6 +1278,8 @@ namespace DanceLab.Runtime
                         var corr = slot.member.RootCorrection;
                         Vector3 body, footL, footR, clipRoot;
                         slot.member.MeasureRenderedPose(out body, out footL, out footR, out clipRoot);
+                        float topY, instYaw;
+                        slot.member.MeasurePoseExtras(out topY, out instYaw);
                         PositioningDebugLog.Row(
                             routineTime,
                             slot.slotGroup,
@@ -1290,7 +1292,9 @@ namespace DanceLab.Runtime
                             body,
                             footL,
                             footR,
-                            clipRoot);
+                            clipRoot,
+                            topY,
+                            instYaw);
                     }
                 }
 
