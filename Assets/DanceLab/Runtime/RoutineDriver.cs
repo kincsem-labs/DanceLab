@@ -90,13 +90,14 @@ namespace DanceLab.Runtime
         public PlacementMode placementMode = PlacementMode.FixedLane;
 
         /// <summary>
-        /// Starts an authored (dynamic) rehearsal on the practice room's even
-        /// lane line instead of wherever each member's formation data opens
-        /// them. The choreography itself is untouched: every clip still rides
-        /// on top of this seed and held-key relocations still cut the same.
-        /// This only moves where the dance BEGINS.
+        /// Starts an authored (dynamic) rehearsal with all members lined up on
+        /// the practice room's even row — owner's settled opening rule: the
+        /// cast STARTS evenly lined up left-to-right, then simply does its
+        /// choreography from there. Raw position only; poses and clips are
+        /// untouched. Set DANCE_EVEN_OPENING=0 to get the concert's own
+        /// scattered authored opening back.
         /// </summary>
-        public bool evenOpeningLineup;
+        public bool evenOpeningLineup = true;
 
         /// <summary>Lateral spacing between lanes, in metres.</summary>
         public float laneSpacing = 2.2f;
@@ -586,15 +587,20 @@ namespace DanceLab.Runtime
             public bool hasLastShown;
 
             /// <summary>
-            /// Experiment bookkeeping: whether this member's one-time even-row
-            /// rebase (DANCE_EVEN_OPENING) has been applied yet. The clip's own
-            /// root motion carries an opening offset baked into it, so seeding
-            /// the anchor alone only SHIFTS the scattered cluster; measuring
-            /// where she actually landed after the first pose and shifting the
-            /// anchor by exactly (row target - landed spot) forces her onto the
-            /// line whatever the clip carries.
+            /// Experiment bookkeeping: pose budget remaining for the even-row
+            /// opening servo (DANCE_EVEN_OPENING). Measured on 1081 v5: a
+            /// ONE-SHOT correction lands the body on the row inside its own
+            /// pose but a downstream writer (plant / separation / correction
+            /// reset) undoes it before the frame ends, so the cast reverted to
+            /// the scattered opening. A bounded per-frame servo cannot lose
+            /// that race: every pose it measures the RENDERED body against the
+            /// row and steers the anchor by exactly the residual, re-asserted
+            /// through poseHeldThisFrame. It converges in a couple of frames
+            /// and then never runs again, so it cannot latch. -1 means armed
+            /// but not yet initialised (the first servo call sets the budget);
+            /// 0 means settled or disabled.
             /// </summary>
-            public bool evenRebased;
+            public int evenSettleFrames = -1;
 
             /// <summary>
             /// The composed root world position the member occupied right before a
@@ -771,9 +777,9 @@ namespace DanceLab.Runtime
                 slot.hasSeamAnchor = false;
                 slot.seamAnchor = Vector3.zero;
 
-                // the even-row rebase is per routine, so a new concert gets a
-                // fresh one instead of inheriting the last cast's shift
-                slot.evenRebased = false;
+                // the even-row servo is per routine: -1 arms it for the next
+                // pose so a new concert converges onto its own opening row
+                slot.evenSettleFrames = -1;
             }
 
             if (proxyA != null)
@@ -1977,25 +1983,40 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// One-time even-row rebase for DANCE_EVEN_OPENING. The composition
-        /// rule is world = anchor + the clip's own baked root contribution,
-        /// and every concert clip opens at a different place (measured on 1081:
-        /// left2's clip carries +4.4 m, right1's about -2.5 m), so seeding the
-        /// anchor with the lane mark only SHIFTS the scattered cluster instead
-        /// of putting anyone on the line. After the first composed pose this
-        /// measures where she actually rendered and shifts the anchor by
-        /// exactly (row target - landed spot), which cancels the clip's baked
-        /// opening whatever it is. From the next frame the choreography's own
-        /// drift rides on top of the row position. One rebase per member per
-        /// routine, logged as an EVENT so the log proves it ran.
+        /// Even-row opening servo for DANCE_EVEN_OPENING. Measured facts on
+        /// 1081 drove this design:
+        /// - world = anchor + the clip's own baked root contribution, and every
+        ///   concert clip opens somewhere else (left2 +4.4 m, right1 -2.5 m),
+        ///   so seeding the anchor alone only SHIFTED the scattered cluster;
+        /// - a ONE-SHOT correction lands the body on the row inside its own
+        ///   pose but a downstream writer (plant / separation / correction
+        ///   reset) undoes it before the frame ends — v5 settled back to the
+        ///   scattered opening with corr=(0,0).
+        /// A bounded per-frame servo cannot lose that race: every pose it reads
+        /// the RENDERED body, steers the anchor by exactly the residual onto
+        /// the row, cancels the clip's baked offset through the standing
+        /// correction channel (measured against the RAW root, so it is
+        /// idempotent and cannot feed back into the snap check), and registers
+        /// the spot in poseHeldThisFrame so the post-plant re-assert protects
+        /// it. Budget 10 poses, released early once within 2 cm: convergence in
+        /// one or two frames is the norm, and it can never latch.
         /// </summary>
         private void EvenOpeningRebase(EnsembleSlot slot)
         {
-            if (!evenOpeningLineup || slot.evenRebased || slot.member?.Instance == null)
+            if (!evenOpeningLineup || slot.member?.Instance == null)
             {
                 return;
             }
-
+            if (slot.evenSettleFrames < 0)
+            {
+                // armed but not yet measured: give the servo its full budget on
+                // the first pose it runs, so a fresh routine starts converging
+                slot.evenSettleFrames = 10;
+            }
+            if (slot.evenSettleFrames == 0)
+            {
+                return;
+            }
             if (!slot.hasLaneMark)
             {
                 LayoutLanes();
@@ -2007,37 +2028,74 @@ namespace DanceLab.Runtime
 
             var target = openingArrangementCentre + new Vector3(slot.laneMark.x, 0f, slot.laneMark.z);
 
-            // measure the RENDERED body, not the host: the clip bakes its
-            // opening offset inside the rig too, so the host alone lies
+            // measure the RENDERED body: the host and the anchor both lie while
+            // the clip's baked opening is still composing on top
             Vector3 body, footL, footR, clipRoot;
             slot.member.MeasureRenderedPose(out body, out footL, out footR, out clipRoot);
 
-            var shiftX = target.x - body.x;
-            var shiftZ = target.z - body.z;
-            if (!(shiftX * shiftX + shiftZ * shiftZ > 1e-6f))
+            var errX = target.x - body.x;
+            var errZ = target.z - body.z;
+            var errSq = errX * errX + errZ * errZ;
+
+            if (errSq <= 0.0004f) // within 2 cm of her row spot
             {
-                slot.evenRebased = true;
+                slot.evenSettleFrames = 0;
+                PositioningDebugLog.Event(
+                    (float)routineTime,
+                    slot.slotGroup,
+                    "even-open-settled",
+                    $"body=({body.x:F2},{body.z:F2}) row=({target.x:F2},{target.z:F2}) " +
+                    $"budgetLeft={slot.evenSettleFrames}");
                 return;
             }
 
-            slot.lastShown += new Vector3(shiftX, 0f, shiftZ);
+            // The seed in PlaceOnAuthoredSpot ALREADY put lastShown on the row,
+            // so the anchor is correct — do NOT add the residual to it (that
+            // doubled it to (-10.08,1.74) and the clamp fought it every frame,
+            // measured on v3/v5). What is missing is only the clip's baked
+            // opening offset carrying the RENDERED body off the row. Cancel it
+            // by translating the bind root by exactly err this frame and holding
+            // the row spot as the frame's held position, so the post-plant
+            // re-assert protects it as the last writer. The standing correction
+            // is computed against the RAW root channel (untouched by corrections,
+            // so recomputing every frame is idempotent and the snap check never
+            // sees feedback), and the clip's own travel still accumulates on top.
+            if (slot.member.BindRoot != null)
+            {
+                // Translating the composed root by exactly the measured residual
+                // moves the rendered body rigidly: body + err lands ON the row
+                // spot. The same residual becomes the STANDING correction, which
+                // the pipeline re-adds on top of every future clip sample, so
+                // from the next frame she walks her choreography starting FROM
+                // the row instead of from the clip's scattered baked opening.
+                // The trackers are fed the POST-move composed position itself
+                // (root coordinates are not body coordinates — the rig offset
+                // between them must stay intact), so the next frame's delta
+                // check sees a plain clip step and no false snap is born.
+                var moved = slot.member.BindRoot.position + new Vector3(errX, 0f, errZ);
+                slot.member.BindRoot.position = moved;
+                slot.member.SetRootCorrection(new Vector3(errX, 0f, errZ));
+                slot.member.PrevRootWorldPos = moved;
+                slot.member.HasPrevRootPos = true;
+                // registered so the post-plant re-assert restores THIS frame's
+                // translated spot as the last writer instead of letting the
+                // feet-and-facing plant shove her back off the row
+                poseHeldThisFrame[slot.member] = moved;
+            }
+
+            var dbgRoot = slot.member.BindRoot != null ? slot.member.BindRoot.position : Vector3.zero;
+            var dbgHost = slot.member.Instance != null ? slot.member.Instance.transform.position : Vector3.zero;
+            var dbgCorr = slot.member.RootCorrection;
             PositioningDebugLog.Event(
                 (float)routineTime,
                 slot.slotGroup,
-                "even-open-rebase",
-                $"body=({body.x:F2},{body.z:F2}) -> row=({target.x:F2},{target.z:F2}) " +
-                $"shift=({shiftX:F2},{shiftZ:F2})");
+                "even-open-servo",
+                $"body=({body.x:F3},{body.z:F3}) -> row=({target.x:F2},{target.z:F2}) " +
+                $"err=({errX:F2},{errZ:F2}) budget={slot.evenSettleFrames} " +
+                $"anchor=({slot.lastShown.x:F2},{slot.lastShown.z:F2}) root=({dbgRoot.x:F3},{dbgRoot.z:F3}) " +
+                $"host=({dbgHost.x:F3},{dbgHost.z:F3}) corr=({dbgCorr.x:F3},{dbgCorr.z:F3})");
 
-            // the anchor now carries her onto the row, so rewrite this frame's
-            // composed host to match instead of waiting a frame
-            var local = slot.member.Instance.transform.localPosition;
-            var authoredHost = new Vector3(
-                slot.lastShown.x - local.x,
-                slot.lastShown.y,
-                slot.lastShown.z - local.z);
-            slot.member.MoveSlot(slot.lastShown);
-            slot.member.transform.position = authoredHost;
-            slot.evenRebased = true;
+            slot.evenSettleFrames--;
         }
 
         /// <summary>
