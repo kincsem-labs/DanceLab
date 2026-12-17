@@ -4044,9 +4044,21 @@ namespace DanceLab.Runtime
                     wordWrap = false,
                     normal = { textColor = Color.white },
                 };
-                if (GUI.skin.font != null)
+                // a platform whose imgui skin carries no font (wine heads do)
+                // would leave every label invisible, so fall back to unity's
+                // builtin before giving up on text entirely
+                var skinFont = GUI.skin != null ? GUI.skin.font : null;
+                if (skinFont == null)
                 {
-                    transportFont.font = GUI.skin.font;
+                    skinFont = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+                }
+                if (skinFont == null)
+                {
+                    skinFont = Resources.GetBuiltinResource<Font>("Arial.ttf");
+                }
+                if (skinFont != null)
+                {
+                    transportFont.font = skinFont;
                 }
             }
 
