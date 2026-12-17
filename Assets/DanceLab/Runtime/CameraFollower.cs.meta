@@ -1,5 +1,9 @@
 fileFormatVersion: 2
+<<<<<<<< HEAD:Assets/DanceLab/Runtime/CameraFollower.cs.meta
 guid: 1f9b4124a50557b0b14a45bcb5e9bcb1
+========
+guid: c98b83cdcca7ed6c3808712f93bbef5e
+>>>>>>>> origin/stable:Assets/DanceLab/Runtime/GameStageLocator.cs.meta
 MonoImporter:
   externalObjects: {}
   serializedVersion: 2
