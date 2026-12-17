@@ -1,0 +1,17 @@
+# Dependabot version updates — GIT_ORG_PLAN.md #8.
+# Unity C# assets have no dependabot ecosystem; this repo's only supported
+# surface is GitHub Actions. Minor+patch bumps bundle into one PR; majors
+# stay individual for human review.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - "minor"
+          - "patch"
