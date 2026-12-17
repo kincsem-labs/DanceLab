@@ -66,7 +66,9 @@ namespace DanceLab.Runtime
             Dynamic,
         }
 
-        private CameraMode cameraMode = CameraMode.Static;
+        // the settled product default is the dynamic cast-following framing;
+        // DANCE_CAM and the in-app camera toggle (key C) override it
+        private CameraMode cameraMode = CameraMode.Dynamic;
 
         /// <summary>The point the camera frames, which is the dance room's centre.</summary>
         private Vector3 cameraFocus = Vector3.zero;
@@ -3358,12 +3360,12 @@ namespace DanceLab.Runtime
             }
             else if (runtimeRoutineReady)
             {
-                // a concert built straight from the install is a practice
-                // rehearsal, so the dancers hold the room's lane line and keep
-                // their own walk on top of it. the authored placement is not
-                // what a learner copies from, and it lets the dancers leave
-                // the room's floor.
-                driver.placementMode = RoutineDriver.PlacementMode.FixedLane;
+                // settled product default: a concert built straight from the
+                // install rehearses on the concert's own formation (dynamic
+                // placement, even-row opening). the lane hold stays one
+                // toggle away (key V, the in-app placement button), not the
+                // silent fallback a bare exe launch used to land on.
+                driver.placementMode = RoutineDriver.PlacementMode.AuthoredTrack;
             }
 
             if (driver.placementMode != modeBefore)
@@ -3705,6 +3707,14 @@ namespace DanceLab.Runtime
                     ? RoutineDriver.PlayStyle.Humanized
                     : RoutineDriver.PlayStyle.Official;
             }
+            if (Input.GetKeyDown(KeyCode.C))
+            {
+                ToggleCameraMode();
+            }
+            if (Input.GetKeyDown(KeyCode.V))
+            {
+                TogglePlacementMode();
+            }
             if (Input.GetKeyDown(KeyCode.Space))
             {
                 driver.paused = !driver.paused;
@@ -3716,6 +3726,9 @@ namespace DanceLab.Runtime
             if (musicPlayer != null && driver != null)
             {
                 musicPlayer.SetPaused(driver.paused);
+                // the transport rate couples to the music's pitch: slowing the
+                // dance lowers the pitch instead of time-stretching the track
+                musicPlayer.ApplyPlaybackRate(driver.rate);
                 if (!driver.paused && !driver.holdForMusic && !captureDriving)
                 {
                     musicPlayer.SyncTo(driver.RoutineTime);
@@ -3728,6 +3741,8 @@ namespace DanceLab.Runtime
                               $"source={musicPlayer.SourceTime:F3} " +
                               $"playing={musicPlayer.Playing} " +
                               $"drift={musicPlayer.DriftAgainst(driver.RoutineTime):F3} " +
+                              $"resnaps={musicPlayer.ResnapCount} worst={musicPlayer.WorstResnapDrift:F3} " +
+                              $"pitch={musicPlayer.SourcePitch:F2} " +
                               $"aligned={musicPlayer.AlignedWith(driver.RoutineTime)}");
                 }
             }
@@ -4001,10 +4016,21 @@ namespace DanceLab.Runtime
             driver.Configure(routines[routineIndex], table, dancer, rigPaths);
         }
 
-        private        void OnGUI()
+        private bool guiHidden;
+
+        private void OnGUI()
         {
             // headless captures set DANCE_HIDE_GUI so the transport panel does not land in the frames
             if (System.Environment.GetEnvironmentVariable("DANCE_HIDE_GUI") == "1")
+            {
+                return;
+            }
+
+            if (Input.GetKeyDown(KeyCode.Tab))
+            {
+                guiHidden = !guiHidden;
+            }
+            if (guiHidden)
             {
                 return;
             }
@@ -4025,7 +4051,7 @@ namespace DanceLab.Runtime
             }
 
             float w = Mathf.Min(Screen.width - 20f, 560f);
-            float h = 96f;
+            float h = 124f;
             var box = new Rect(10, 10, w, h);
             GUI.Box(box, GUIContent.none, transportFont);
 
@@ -4047,12 +4073,56 @@ namespace DanceLab.Runtime
             GUI.Label(new Rect(box.x + 10, box.y + 44, 90, 24), $"{t:0.00}/{dur:0.00}s");
             var ns = GUI.HorizontalSlider(new Rect(box.x + 105, box.y + 50, w - 120, 16), (float)t, 0f, dur);
             if (Mathf.Abs(ns - (float)t) > 1e-4f && driver != null) driver.Seek(ns);
+
+            // camera + placement: one checkbox per axis, keys C/V do the same
+            var staticOn = cameraMode == CameraMode.Static;
+            var nowStatic = GUI.Toggle(new Rect(box.x + 10, box.y + 82, 130, 24), staticOn,
+                "static camera", transportFont);
+            if (nowStatic != staticOn)
+                ToggleCameraMode();
+
+            var laneOn = driver != null &&
+                         driver.placementMode == RoutineDriver.PlacementMode.FixedLane;
+            var nowLane = GUI.Toggle(new Rect(box.x + 150, box.y + 82, 130, 24), laneOn,
+                "hold lanes", transportFont);
+            if (nowLane != laneOn)
+                TogglePlacementMode();
         }
 
         private void TogglePause()
         {
             if (driver == null) return;
             driver.paused = !driver.paused;
+        }
+
+        /// <summary>
+        /// Flips between the fixed frontal framing and the cast-following
+        /// dynamic framing. The env var picks the startup mode; this is the
+        /// in-session switch (key C, panel button).
+        /// </summary>
+        private void ToggleCameraMode()
+        {
+            cameraMode = cameraMode == CameraMode.Static
+                ? CameraMode.Dynamic
+                : CameraMode.Static;
+            Debug.Log($"[dancelab] cam={cameraMode}");
+        }
+
+        /// <summary>
+        /// Flips between the two placement modes: the lane hold (learning)
+        /// and the concert's own formation (staging). Same re-anchor path a
+        /// startup override takes, so the room reseeds on the new mode's
+        /// opening arrangement (key V, panel button).
+        /// </summary>
+        private void TogglePlacementMode()
+        {
+            if (driver == null) return;
+            driver.placementMode = driver.placementMode == RoutineDriver.PlacementMode.FixedLane
+                ? RoutineDriver.PlacementMode.AuthoredTrack
+                : RoutineDriver.PlacementMode.FixedLane;
+            roomAnchored = false;
+            roomPoseBaseline = driver.PoseCount;
+            Debug.Log($"[dancelab] placement={driver.placementMode}");
         }
 
         [System.Serializable]
