@@ -89,6 +89,15 @@ namespace DanceLab.Runtime
         /// </summary>
         public PlacementMode placementMode = PlacementMode.FixedLane;
 
+        /// <summary>
+        /// Starts an authored (dynamic) rehearsal on the practice room's even
+        /// lane line instead of wherever each member's formation data opens
+        /// them. The choreography itself is untouched: every clip still rides
+        /// on top of this seed and held-key relocations still cut the same.
+        /// This only moves where the dance BEGINS.
+        /// </summary>
+        public bool evenOpeningLineup;
+
         /// <summary>Lateral spacing between lanes, in metres.</summary>
         public float laneSpacing = 2.2f;
 
@@ -327,6 +336,15 @@ namespace DanceLab.Runtime
         {
             openingArrangementCentre = Vector3.zero;
             if (placementMode != PlacementMode.AuthoredTrack || formation == null)
+            {
+                return;
+            }
+
+            // with the even-opening experiment on, the cast opens on the
+            // room's own lane line, which LayoutLanes already centres, so
+            // the arrangement must NOT be re-centred around itself: the
+            // room stays put and the line stands in its middle.
+            if (evenOpeningLineup)
             {
                 return;
             }
@@ -1866,9 +1884,16 @@ namespace DanceLab.Runtime
                 var authored = new Vector3(pos.x, 0f, pos.z);
                 if (!slot.hasLastShown)
                 {
-                    slot.lastShown = authored;
+                    // even-opening experiment: open the rehearsal on the room's
+                    // even lane line (where static mode stands) instead of the
+                    // concert's scattered authored opening, then let the clip's
+                    // own walk and the formation cuts carry her from there.
+                    var seed = evenOpeningLineup && slot.hasLaneMark
+                        ? openingArrangementCentre + new Vector3(slot.laneMark.x, 0f, slot.laneMark.z)
+                        : authored;
+                    slot.lastShown = seed;
                     slot.hasLastShown = true;
-                    target = authored;
+                    target = seed;
                 }
                 else
                 {
