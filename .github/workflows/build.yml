@@ -58,7 +58,7 @@ jobs:
           if ((dotnet --version) -notmatch '^8\.0\.') { Write-Error "sdk pin failed"; exit 1 }
 
       - name: Cache Unity Library
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: Library
           key: Library-${{ runner.os }}-Unity-2022.3.62f3-StandaloneWindows64
