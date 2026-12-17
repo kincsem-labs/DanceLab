@@ -57,6 +57,16 @@ namespace DanceLab.Runtime
         public bool HasPrevRawRootPos { get; set; }
 
         /// <summary>
+        /// This frame's RAW clip root position, written by the pose pass right
+        /// after the clip sample and before any repair correction is added on
+        /// top. Consumers that must compose against the clip's own demand (the
+        /// even-row opening bake) read this instead of reverse-engineering it
+        /// from the composed root minus the correction, which is ambiguous
+        /// whenever a clamp hold rewrote the correction earlier the same frame.
+        /// </summary>
+        public Vector3 LastSampledRawRoot { get; set; }
+
+        /// <summary>
         /// Consecutive frames where the clip's own root step exceeded the snap
         /// threshold. A snap is a one-frame event; a streak means the clip is
         /// carrying real travel and the clamp must release instead of pinning.
