@@ -31,13 +31,10 @@ namespace DanceLab.Runtime
         [Range(0f, 1f)] public float volume = 1f;
 
         /// <summary>
-        /// How far the audio may drift from the routine clock before it is nudged
-        /// back, in seconds. Zero disables the correction entirely.
+        /// How close the device must be to the routine clock before the player
+        /// stops caring, in seconds. Zero disables the correction entirely.
         /// </summary>
         public float syncToleranceSeconds = 0.08f;
-
-        /// <summary>How hard the nudge pulls the audio back onto the routine clock.</summary>
-        [Range(0f, 1f)] public float syncStrength = 0.25f;
 
         /// <summary>The source the music plays through.</summary>
         public AudioSource Source { get; private set; }
@@ -55,7 +52,18 @@ namespace DanceLab.Runtime
         public bool Playing => Source != null && Source.clip != null && Source.isPlaying;
 
         /// <summary>
-        /// The audio source's own reported position, in seconds. This is the
+        /// Count of genuine resnap seeks performed since launch. The staticky
+        /// audio defect was one seek per frame; a healthy run keeps this small.
+        /// </summary>
+        public int ResnapCount { get; private set; }
+
+        /// <summary>
+        /// Largest |drift| a resnap had to cover, in seconds.
+        /// </summary>
+        public float WorstResnapDrift { get; private set; }
+
+        /// <summary>
+        /// The source's own reported position, in seconds. This is the
         /// measurement of whether a real device is running: it stays pinned at
         /// the release point when the device refused to open, whereas AudioTime
         /// is the song time the player intends.
@@ -101,6 +109,9 @@ namespace DanceLab.Runtime
         /// routine's own song time, which is the one clock the two must share.
         /// </summary>
         public float AudioTime { get; private set; }
+
+        /// <summary>The source's current playback pitch — follows the transport rate.</summary>
+        public float SourcePitch => Source != null ? Source.pitch : 1f;
 
         /// <summary>Sample rate of the decoded bank, in hertz.</summary>
         public int SampleRate { get; private set; }
@@ -358,6 +369,9 @@ namespace DanceLab.Runtime
             Source.loop = false;
             Source.playOnAwake = false;
             Source.volume = volume;
+            // the transport rate couples to playback pitch, so a decode that
+            // lands mid-song at 0.75x starts at 0.75x and not back at 1x
+            Source.pitch = desiredPitch;
 
             var target = Mathf.Clamp(startOffsetSeconds, 0f, Mathf.Max(0f, Clip.length - 0.001f));
             Source.time = target;
@@ -416,6 +430,36 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
+        /// How far the DEVICE may fall behind the routine clock before it is
+        /// pulled back with one seek. Seek-writing a playing AudioSource flushes
+        /// its mix buffer and audibly clicks, so the source free-runs inside this
+        /// band and only gets corrected once it has genuinely drifted out of it.
+        /// </summary>
+        public float resnapThresholdSeconds = 0.35f;
+
+        private float desiredPitch = 1f;
+        private double lastPlayRetry;
+        private double lastSnapTime = -10.0;
+
+        /// <summary>
+        /// Couples the playback pitch to the transport rate: slowing the dance
+        /// lowers the music's pitch instead of time-stretching the track. Written
+        /// only when it changes enough to hear, so slider drags do not zip.
+        /// </summary>
+        public void ApplyPlaybackRate(float rate)
+        {
+            desiredPitch = Mathf.Clamp(rate, 0.05f, 4f);
+            if (Source == null || Source.clip == null)
+            {
+                return;
+            }
+            if (Mathf.Abs(Source.pitch - desiredPitch) > 0.002f)
+            {
+                Source.pitch = desiredPitch;
+            }
+        }
+
+        /// <summary>
         /// Pulls the audio back toward the routine clock. The routine driver owns the
         /// choreography time, so this only corrects drift; it never advances the song.
         /// </summary>
@@ -425,37 +469,89 @@ namespace DanceLab.Runtime
             {
                 return;
             }
+
+            var expected = routine_time + startOffsetSeconds;
+
+            // the intent clock tracks the routine's song time one-for-one
+            AudioTime = (float)expected;
+
+            if (Source == null || Source.clip == null)
+            {
+                return;
+            }
+
+            // a source that stopped on its own is restarted at most once a
+            // second, so a device that opened late does not leave the music
+            // silent for the rest of the concert without spamming Play()
+            if (!Source.isPlaying && playingRequested && !pauseRequested &&
+                Time.time - lastPlayRetry >= 1.0)
+            {
+                lastPlayRetry = Time.time;
+                Source.Play();
+            }
+
             if (syncToleranceSeconds <= 0f)
             {
                 return;
             }
 
-            var expected = routine_time + startOffsetSeconds;
-            var drift = expected - AudioTime;
-            if (Math.Abs(drift) <= syncToleranceSeconds)
+            // a source that is not producing sound cannot click, so the chase
+            // below is skipped entirely until it is actually playing; that also
+            // keeps the resnap counters honest on machines with no audio device
+            if (!Source.isPlaying)
             {
-                // already on the routine's song time, but the clock still has to
-                // move with it: a source that never ran leaves the music frozen
-                // at the moment it was released
-                anchored = false;
-                AudioTime = (float)expected;
-                ApplySourceTime();
                 return;
             }
 
-            // a big jump means the transport moved: land on the target directly.
-            if (!anchored || Math.Abs(drift) > 1f)
+            // seek-writing a PLAYING source flushes its buffer and clicks, so
+            // the device free-runs inside the resnap band and is corrected
+            // with ONE write only when it has really drifted out of it (or
+            // jumped more than a second, which means the transport moved).
+            // correcting every frame was the staticky-audio defect. snaps are
+            // also rate-limited so a device whose readback lags cannot be
+            // chase-seeked into a crackle storm.
+            var drift = (float)(SourceTime - expected);
+            if (Mathf.Abs(drift) <= syncToleranceSeconds)
             {
-                AudioTime = (float)expected;
+                return;
+            }
+            var target = Mathf.Clamp((float)expected, 0f, Mathf.Max(0f, Clip.length - 0.001f));
+            if (Mathf.Abs(drift) > 1f)
+            {
+                // the transport jumped (seek/scrub/next song): land directly,
+                // the listener already knows something discontinuous happened
+                CountResnap(drift);
                 anchored = true;
-                ApplySourceTime();
+                lastSnapTime = Time.time;
+                Source.time = target;
+                return;
+            }
+            if (Mathf.Abs(drift) < resnapThresholdSeconds && anchored)
+            {
+                return;
+            }
+            // inside the micro-band, rate-limit the chase so a lagging
+            // readback cannot be chased into a crackle storm
+            if (Time.time - lastSnapTime < 0.25)
+            {
                 return;
             }
 
-            // a small drift eases out over a few frames instead of clicking.
-            var pull = (float)drift * syncStrength;
-            AudioTime += pull;
-            ApplySourceTime();
+            CountResnap(drift);
+            lastSnapTime = Time.time;
+            anchored = true;
+            Source.time = target;
+        }
+
+        /// <summary>Bookkeeping for the periodic sync log: how many seeks and how big.</summary>
+        private void CountResnap(float drift)
+        {
+            ResnapCount++;
+            var mag = Mathf.Abs(drift);
+            if (mag > WorstResnapDrift)
+            {
+                WorstResnapDrift = mag;
+            }
         }
 
         /// <summary>
