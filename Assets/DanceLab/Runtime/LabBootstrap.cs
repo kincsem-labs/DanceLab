@@ -25,7 +25,6 @@ namespace DanceLab.Runtime
         private List<Routine> routines;
         private int routineIndex;
         private string[] rigPaths;
-        private GUIStyle transportFont;
         private Transform dancer;
         private Transform roomRoot;
         private readonly List<GameCharacter> castMembers = new List<GameCharacter>();
@@ -4016,7 +4015,109 @@ namespace DanceLab.Runtime
             driver.Configure(routines[routineIndex], table, dancer, rigPaths);
         }
 
+        // ------------------------------------------------------------------
+        // transport HUD. Every control is a declarative item gathered from
+        // LIVE state each frame; the renderer measures the items, flows them
+        // into one bottom-anchored bar, and derives all geometry from a
+        // single unit `u` tied to screen height. Nothing is pixel-hardcoded,
+        // so the bar rescales on any window size, and ADDING A SETTING IS
+        // ONE LINE in BuildHudItems() - no layout math touches it.
+        // ------------------------------------------------------------------
+
         private bool guiHidden;
+        private bool hudPinned;
+        private bool hudPinChecked;
+        private float hudAlpha = 0f;
+        private GUIStyle hudTextStyle, hudButtonStyle, hudChipOnStyle, hudChipOffStyle, hudBarStyle;
+        private Texture2D hudBarTex, hudBtnTex, hudBtnDownTex, hudChipOnTex, hudChipOffTex;
+        private Font hudFont;
+        private int hudStylesWidth = -1, hudStylesHeight = -1;
+
+        private enum HudKind { Text, Button, Chip, Slider }
+
+        private struct HudItem
+        {
+            public HudKind kind;
+            public string label;                 // button/chip caption, text sample for sliders
+            public float value, minValue, maxValue, weight;
+            public string valueSample;           // widest expected slider readout ("1.00x")
+            public bool on;                      // chip highlight state
+            public Action onClick;               // button/chip action
+            public Func<float> readValue;        // live numeric source (sliders)
+            public Action<float> writeValue;     // numeric sink (sliders)
+            public Func<string> textFn;          // live text source (readouts)
+        }
+
+        /// <summary>One UI unit: 1.0 at 720p, scaling with the window.</summary>
+        private float UiUnit => Mathf.Clamp(Screen.height / 720f, 0.8f, 2.0f);
+
+        private static Texture2D SolidTex(Color c)
+        {
+            var t = new Texture2D(1, 1) { hideFlags = HideFlags.DontSave };
+            t.SetPixel(0, 0, c);
+            t.Apply();
+            return t;
+        }
+
+        private void EnsureHudStyles()
+        {
+            if (hudStylesWidth == Screen.width && hudStylesHeight == Screen.height &&
+                hudBarStyle != null)
+            {
+                return;
+            }
+            hudStylesWidth = Screen.width;
+            hudStylesHeight = Screen.height;
+
+            // a platform whose imgui skin carries no font (wine heads do)
+            // would leave every label invisible, so fall back to unity's
+            // builtin before giving up on text entirely
+            if (hudFont == null)
+            {
+                hudFont = GUI.skin != null ? GUI.skin.font : null;
+                if (hudFont == null) hudFont = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+                if (hudFont == null) hudFont = Resources.GetBuiltinResource<Font>("Arial.ttf");
+            }
+            if (hudBarTex == null)
+            {
+                hudBarTex = SolidTex(new Color(0.063f, 0.067f, 0.078f, 0.92f));
+                hudBtnTex = SolidTex(new Color(0.157f, 0.165f, 0.196f, 1f));
+                hudBtnDownTex = SolidTex(new Color(0.235f, 0.247f, 0.29f, 1f));
+                hudChipOnTex = SolidTex(new Color(0.204f, 0.216f, 0.259f, 1f));
+                hudChipOffTex = SolidTex(new Color(0.133f, 0.137f, 0.161f, 1f));
+            }
+
+            var fs = Mathf.RoundToInt(12.5f * UiUnit);
+            var ink = new Color(0.91f, 0.914f, 0.925f, 1f);
+            var dim = new Color(0.59f, 0.596f, 0.627f, 1f);
+
+            hudTextStyle = new GUIStyle { font = hudFont, fontSize = fs, alignment = TextAnchor.MiddleLeft };
+            hudTextStyle.normal.textColor = ink;
+
+            hudButtonStyle = new GUIStyle { font = hudFont, fontSize = fs, alignment = TextAnchor.MiddleCenter };
+            hudButtonStyle.normal.background = hudBtnTex;
+            hudButtonStyle.normal.textColor = ink;
+            hudButtonStyle.active.background = hudBtnDownTex;
+            hudButtonStyle.active.textColor = ink;
+            hudButtonStyle.hover.background = hudBtnDownTex;
+            hudButtonStyle.hover.textColor = ink;
+
+            hudChipOnStyle = new GUIStyle { font = hudFont, fontSize = fs, alignment = TextAnchor.MiddleCenter };
+            hudChipOnStyle.normal.background = hudChipOnTex;
+            hudChipOnStyle.normal.textColor = ink;
+            hudChipOnStyle.active.background = hudBtnDownTex;
+            hudChipOnStyle.active.textColor = ink;
+
+            hudChipOffStyle = new GUIStyle { font = hudFont, fontSize = fs, alignment = TextAnchor.MiddleCenter };
+            hudChipOffStyle.normal.background = hudChipOffTex;
+            hudChipOffStyle.normal.textColor = dim;
+            hudChipOffStyle.active.background = hudBtnDownTex;
+            hudChipOffStyle.active.textColor = ink;
+
+            hudBarStyle = new GUIStyle { font = hudFont, fontSize = fs };
+            hudBarStyle.normal.background = hudBarTex;
+            hudBarStyle.normal.textColor = ink;
+        }
 
         private void OnGUI()
         {
@@ -4029,76 +4130,248 @@ namespace DanceLab.Runtime
             if (Input.GetKeyDown(KeyCode.Tab))
             {
                 guiHidden = !guiHidden;
+                hudPinned = false;
             }
             if (guiHidden)
             {
                 return;
             }
 
-            if (transportFont == null)
+            DrawTransportHud();
+        }
+
+        /// <summary>Live control set: one entry per setting, sourced from current state.</summary>
+        private List<HudItem> BuildHudItems()
+        {
+            var items = new List<HudItem>(8);
+            if (driver == null)
             {
-                transportFont = new GUIStyle(GUI.skin.box)
+                items.Add(new HudItem { kind = HudKind.Text, textFn = () => "loading" });
+                return items;
+            }
+
+            var d = driver;
+            items.Add(new HudItem
+            {
+                kind = HudKind.Button,
+                label = d.paused ? "play" : "pause",
+                onClick = TogglePause,
+            });
+            items.Add(new HudItem
+            {
+                kind = HudKind.Text,
+                textFn = () =>
                 {
-                    fontSize = 16,
-                    alignment = TextAnchor.UpperLeft,
-                    wordWrap = false,
-                    normal = { textColor = Color.white },
-                };
-                // a platform whose imgui skin carries no font (wine heads do)
-                // would leave every label invisible, so fall back to unity's
-                // builtin before giving up on text entirely
-                var skinFont = GUI.skin != null ? GUI.skin.font : null;
-                if (skinFont == null)
+                    var t = (float)d.RoutineTime;
+                    var dur = Mathf.Max(d.Duration, 0.001f);
+                    return $"{(int)t / 60}:{(int)(t % 60):02} / {(int)dur / 60}:{(int)(dur % 60):02}";
+                },
+            });
+            items.Add(new HudItem
+            {
+                kind = HudKind.Slider,
+                readValue = () => (float)d.RoutineTime,
+                writeValue = v => d.Seek(v),
+                minValue = 0f,
+                maxValue = Mathf.Max(d.Duration, 0.001f),
+                weight = 3f,
+            });
+            items.Add(new HudItem
+            {
+                kind = HudKind.Slider,
+                readValue = () => d.rate,
+                writeValue = v => d.rate = v,
+                minValue = 0.25f,
+                maxValue = 2f,
+                weight = 1f,
+                label = "x",
+                valueSample = "1.00x",
+            });
+            var camStatic = cameraMode == CameraMode.Static;
+            items.Add(new HudItem
+            {
+                kind = HudKind.Chip,
+                label = camStatic ? "static" : "dynamic",
+                on = !camStatic,
+                onClick = ToggleCameraMode,
+            });
+            items.Add(new HudItem
+            {
+                kind = HudKind.Chip,
+                label = "lanes",
+                on = d.placementMode == RoutineDriver.PlacementMode.FixedLane,
+                onClick = TogglePlacementMode,
+            });
+            return items;
+        }
+
+        private void DrawTransportHud()
+        {
+            EnsureHudStyles();
+
+            // verification knob: DANCE_HUD_PIN=1 forces the bar open so a
+            // headless capture can frame it without simulating a hover
+            if (!hudPinChecked)
+            {
+                hudPinChecked = true;
+                if (System.Environment.GetEnvironmentVariable("DANCE_HUD_PIN") == "1")
                 {
-                    skinFont = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-                }
-                if (skinFont == null)
-                {
-                    skinFont = Resources.GetBuiltinResource<Font>("Arial.ttf");
-                }
-                if (skinFont != null)
-                {
-                    transportFont.font = skinFont;
+                    hudPinned = true;
+                    hudAlpha = 1f;
                 }
             }
 
-            float w = Mathf.Min(Screen.width - 20f, 560f);
-            float h = 124f;
-            var box = new Rect(10, 10, w, h);
-            GUI.Box(box, GUIContent.none, transportFont);
+            var u = UiUnit;
+            var margin = 1.2f * u;
+            var barH = 3.4f * u;
+            var gap = 0.7f * u;
+            var padX = 1.1f * u;
+            var fontH = 1.6f * u;
 
-            var t = driver != null ? driver.RoutineTime : 0f;
-            var dur = driver != null ? Mathf.Max(driver.Duration, 0.001f) : 1f;
+            if (System.Environment.GetEnvironmentVariable("DANCE_HUD_DEBUG") == "1" && Time.frameCount % 300 == 0)
+            {
+                Debug.Log($"[hud] Screen={Screen.width}x{Screen.height} u={u:F2} margin={margin:F1} barH={barH:F1} alpha={hudAlpha:F2} pinned={hudPinned} hidden={guiHidden}");
+            }
 
-            // play / pause
-            var ppLabel = driver != null && driver.paused ? "▶ play" : "⏸ pause";
-            if (GUI.Button(new Rect(box.x + 10, box.y + 10, 90, 28), ppLabel))
-                TogglePause();
+            var items = BuildHudItems();
 
-            // tempo
-            var tempo = driver != null ? driver.rate : 1f;
-            GUI.Label(new Rect(box.x + 110, box.y + 12, 40, 24), $"{tempo:0.00}x");
-            var nt = GUI.HorizontalSlider(new Rect(box.x + 155, box.y + 18, w - 170, 16), tempo, 0.25f, 2f);
-            if (Mathf.Abs(nt - tempo) > 1e-4f && driver != null) driver.rate = nt;
+            // ---- measure: fixed items by their text, sliders share the rest ----
+            float fixedW = 0f;
+            var flexMin = new List<float>();
+            foreach (var it in items)
+            {
+                switch (it.kind)
+                {
+                    case HudKind.Text:
+                        fixedW += hudTextStyle.CalcSize(new GUIContent(it.textFn != null ? it.textFn() : it.label)).x + 2f * padX;
+                        break;
+                    case HudKind.Button:
+                    case HudKind.Chip:
+                        fixedW += hudButtonStyle.CalcSize(new GUIContent(it.label)).x + 2.2f * padX;
+                        break;
+                    case HudKind.Slider:
+                        float valW = string.IsNullOrEmpty(it.valueSample)
+                            ? 0f
+                            : hudTextStyle.CalcSize(new GUIContent(it.valueSample)).x + 0.6f * u;
+                        flexMin.Add(Mathf.Max(7f * u, 10f * u * it.weight) + valW);
+                        fixedW += 0f; // floors accounted below
+                        break;
+                }
+            }
 
-            // scrub
-            GUI.Label(new Rect(box.x + 10, box.y + 44, 90, 24), $"{t:0.00}/{dur:0.00}s");
-            var ns = GUI.HorizontalSlider(new Rect(box.x + 105, box.y + 50, w - 120, 16), (float)t, 0f, dur);
-            if (Mathf.Abs(ns - (float)t) > 1e-4f && driver != null) driver.Seek(ns);
+            var availW = Screen.width - 2f * margin;
+            float flexPool = availW - fixedW - gap * Mathf.Max(0, items.Count - 1);
+            float totalFlexMin = 0f;
+            foreach (var fm in flexMin) totalFlexMin += fm;
+            if (flexPool < totalFlexMin) flexPool = totalFlexMin;
 
-            // camera + placement: one checkbox per axis, keys C/V do the same
-            var staticOn = cameraMode == CameraMode.Static;
-            var nowStatic = GUI.Toggle(new Rect(box.x + 10, box.y + 82, 130, 24), staticOn,
-                "static camera", transportFont);
-            if (nowStatic != staticOn)
-                ToggleCameraMode();
+            float weightSum = 0f;
+            foreach (var it in items) if (it.kind == HudKind.Slider) weightSum += it.weight;
+            var flexW = new List<float>();
+            if (weightSum > 0f)
+            {
+                foreach (var it in items)
+                {
+                    if (it.kind != HudKind.Slider) continue;
+                    float share = flexPool * (it.weight / weightSum);
+                    int idx = flexW.Count;
+                    share = Mathf.Max(flexMin[idx], share);
+                    flexW.Add(share);
+                }
+            }
 
-            var laneOn = driver != null &&
-                         driver.placementMode == RoutineDriver.PlacementMode.FixedLane;
-            var nowLane = GUI.Toggle(new Rect(box.x + 150, box.y + 82, 130, 24), laneOn,
-                "hold lanes", transportFont);
-            if (nowLane != laneOn)
-                TogglePlacementMode();
+            // ---- bar rect: bottom-left, hugging content up to the margin ----
+            float contentW = fixedW + gap * Mathf.Max(0, items.Count - 1);
+            foreach (var fw in flexW) contentW += fw;
+            contentW = Mathf.Min(contentW, availW);
+            var bar = new Rect(margin, Screen.height - margin - barH, contentW, barH);
+
+            // ---- reveal: near-invisible handle when idle, bar on hover/pin ----
+            var handle = new Rect(margin, Screen.height - margin - 2.4f * u, 3.6f * u, 2.4f * u);
+            var mouse = Event.current.mousePosition;
+            bool expanded = hudAlpha > 0.55f;
+            var zone = expanded ? bar : handle;
+            bool hover = zone.Contains(mouse);
+            float target = (hudPinned || hover) ? 1f : 0f;
+            hudAlpha = Mathf.MoveTowards(hudAlpha, target, Time.unscaledDeltaTime * 6f);
+
+            if (Event.current.type == EventType.MouseDown && handle.Contains(mouse))
+            {
+                hudPinned = !hudPinned;
+                Event.current.Use();
+            }
+
+            // idle handle
+            var handleCol = new Color(1f, 1f, 1f, 0.28f + 0.2f * hudAlpha);
+            var hs = new GUIStyle(hudTextStyle);
+            hs.normal.textColor = handleCol;
+            hs.alignment = TextAnchor.MiddleCenter;
+            GUI.Label(handle, "···", hs);
+            if (hudAlpha <= 0.02f)
+            {
+                return;
+            }
+
+            // ---- bar backdrop, faded in ----
+            var barCol = new Color(1f, 1f, 1f, hudAlpha);
+            var prevBg = GUI.contentColor;
+            GUI.color = barCol;
+            GUI.Box(bar, GUIContent.none, hudBarStyle);
+            GUI.color = prevBg;
+
+            // ---- flow items left-to-right inside the bar ----
+            var inner = new Rect(bar.x + padX, bar.y, bar.width - 2f * padX, barH);
+            float x = inner.x;
+            var rowH = barH - 1.2f * u;
+            var ry = bar.y + 0.6f * u;
+            int fi = 0;
+            foreach (var it in items)
+            {
+                float w;
+                switch (it.kind)
+                {
+                    case HudKind.Text:
+                        w = hudTextStyle.CalcSize(new GUIContent(it.textFn != null ? it.textFn() : it.label)).x + 2f * padX;
+                        break;
+                    case HudKind.Button:
+                    case HudKind.Chip:
+                        w = hudButtonStyle.CalcSize(new GUIContent(it.label)).x + 2.2f * padX;
+                        break;
+                    default:
+                        w = flexW[fi++];
+                        break;
+                }
+                w = Mathf.Min(w, Mathf.Max(0f, inner.x + inner.width - x));
+                var r = new Rect(x, ry, w, rowH);
+
+                switch (it.kind)
+                {
+                    case HudKind.Text:
+                        GUI.Label(r, it.textFn != null ? it.textFn() : it.label, hudTextStyle);
+                        break;
+                    case HudKind.Button:
+                        if (GUI.Button(r, it.label, hudButtonStyle) && it.onClick != null) it.onClick();
+                        break;
+                    case HudKind.Chip:
+                        if (GUI.Button(r, it.label, it.on ? hudChipOnStyle : hudChipOffStyle) && it.onClick != null) it.onClick();
+                        break;
+                    case HudKind.Slider:
+                        float valW = string.IsNullOrEmpty(it.valueSample)
+                            ? 0f
+                            : hudTextStyle.CalcSize(new GUIContent(it.valueSample)).x + 0.6f * u;
+                        var track = new Rect(r.x, r.y + (rowH - fontH) * 0.5f, Mathf.Max(2f * u, r.width - valW), fontH);
+                        float cur = it.readValue != null ? it.readValue() : it.minValue;
+                        float nv = GUI.HorizontalSlider(track, cur, it.minValue, it.maxValue);
+                        if (it.writeValue != null && Mathf.Abs(nv - cur) > 1e-4f) it.writeValue(nv);
+                        if (!string.IsNullOrEmpty(it.valueSample))
+                        {
+                            var lbl = $"{cur:0.00}{it.label}";
+                            GUI.Label(new Rect(track.xMax + 0.2f * u, r.y, valW, rowH), lbl, hudTextStyle);
+                        }
+                        break;
+                }
+                x += w + gap;
+            }
         }
 
         private void TogglePause()
