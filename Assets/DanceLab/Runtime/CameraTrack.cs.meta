@@ -1,5 +1,9 @@
 fileFormatVersion: 2
+<<<<<<<< HEAD:Assets/DanceLab/Runtime/CameraTrack.cs.meta
 guid: 2258b2eb582a59b199bf93e1ebd4eb05
+========
+guid: 2430b1cf71e0629c8a89f778d0cd8479
+>>>>>>>> origin/stable:Assets/DanceLab/Runtime/GameStageVenue.cs.meta
 MonoImporter:
   externalObjects: {}
   serializedVersion: 2

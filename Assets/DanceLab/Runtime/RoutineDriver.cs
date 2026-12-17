@@ -139,6 +139,13 @@ namespace DanceLab.Runtime
         [Tooltip("Consecutive oversized root frames after which the demand counts as the clip's own travel and the hold releases, so a fast sample rate cannot latch the clamp onto one spot forever. A real snap is a one-frame event.")]
         public int sustainedDemandReleaseFrames = 4;
 
+        [Header("Rendered-frame continuity")]
+        [Tooltip("Largest horizontal move allowed between consecutive RENDERED frames (the delivered capture cadence). The teleport clamp judges every 60 Hz sub-step individually; an exemption window can swallow a whole burst of small steps that bundle into a visible one-frame hop (measured on 1050: raw root +0.56/-0.70 m in one 15 fps frame while host and correction stayed frozen). This guard measures the delivered cadence directly and sticks anyone above it.")]
+        public float renderedFrameMaxStep = 0.5f;
+
+        [Tooltip("Rendered frames a member may stay over the cap before the demand counts as choreography travel and the hold releases, mirroring sustainedDemandReleaseFrames. A real one-frame jump is a single-frame event.")]
+        public int renderedHoldReleaseFrames = 4;
+
         [Header("Placement anchor")]
         [Tooltip("Largest frame-local formation change the anchor follows. Anything bigger is a concert relocation and the dancer holds her place.")]
         public float anchorMaxDrift = 0.05f;
@@ -702,6 +709,23 @@ namespace DanceLab.Runtime
             /// <summary>True once the lane yaw has been solved from the feet.</summary>
             public bool laneYawSolved;
 
+            /// <summary>
+            /// Rendered-frame continuity bookkeeping. The teleport clamp judges
+            /// every 60 Hz sub-step individually; an exemption window (seam
+            /// blend, clip switch) can swallow a whole burst, and the bundled
+            /// RENDERED frame then still shows a one-frame hop the viewer sees
+            /// as a jump (measured on 1050: raw root +0.56 / -0.70 m in one
+            /// 15 fps frame, host and correction frozen, vertical flat). These
+            /// fields judge the delivered cadence directly, on the rendered
+            /// body channel, after every placement writer has landed.
+            /// </summary>
+            public Vector2 rfBase;
+            public bool hasRfBase;
+            public int rfStreak;
+            /// <summary>Set when the concert's own held-key cut lands this frame: sanctioned relocation.</summary>
+            public bool rfCutFrame;
+            public bool rfLastVisible = true;
+
                         /// <summary>Finds the segment that covers the given routine time.</summary>
             public MotionSegment SegmentAt(double time, float hz, out double clipTime)
             {
@@ -790,6 +814,14 @@ namespace DanceLab.Runtime
                 slot.hasSeamAnchor = false;
                 slot.seamAnchor = Vector3.zero;
 
+                // the rendered-frame continuity guard judges this routine's own
+                // cadence, so it starts unseeded: the first pose seeds the base
+                slot.hasRfBase = false;
+                slot.rfBase = Vector2.zero;
+                slot.rfStreak = 0;
+                slot.rfCutFrame = false;
+                slot.rfLastVisible = true;
+
                 // the even-row bake is per routine: -1 arms it for the first
                 // pose of the new concert so each song bakes onto its own row
                 slot.evenRowWindow = -1;
@@ -843,6 +875,10 @@ namespace DanceLab.Runtime
                     StepTo(routineTime + FixedStep);
                     stepped = true;
                 }
+                if (LabChromaFeature.instance != null)
+                    LabChromaFeature.instance.songTime = (float)routineTime;
+                if (LabPostfxFeature.instance != null)
+                    LabPostfxFeature.instance.songTime = (float)routineTime;
                 if (!stepped)
                 {
                     dirty = true;
@@ -879,6 +915,10 @@ namespace DanceLab.Runtime
             routineTime = t;
             dirty = true;
             ApplyPose();
+            var chroma = LabChromaFeature.instance;
+            if (chroma != null) chroma.songTime = (float)t;
+            var postfx = LabPostfxFeature.instance;
+            if (postfx != null) postfx.songTime = (float)t;
         }
 
         public void Seek(double seconds)
@@ -1186,6 +1226,13 @@ namespace DanceLab.Runtime
             PoseCutReason = string.Empty;
             poseCutReasons.Clear();
 
+            // the rendered-frame continuity guard judges sanctioned relocations
+            // per frame, so the cut flag starts cleared on every pose
+            foreach (var s in ensemble)
+            {
+                s.rfCutFrame = false;
+            }
+
             // an ensemble cast splits the single timeline across its own clips
             if (ensemble.Count > 0)
             {
@@ -1213,6 +1260,10 @@ namespace DanceLab.Runtime
                     if (FormationCutLandsNow(slot))
                     {
                         NoteFormationCut("held-key");
+                        // the concert's own held key is a sanctioned one-frame
+                        // relocation, so the rendered-frame continuity guard
+                        // lets this frame through instead of pinning her
+                        slot.rfCutFrame = true;
                     }
 
                     LogFormationCuts(slot);
@@ -1314,6 +1365,22 @@ namespace DanceLab.Runtime
                 LogHeldStages("posed");
                 RelaxOverlaps();
                 LogHeldStages("separated");
+
+                // RENDERED-FRAME CONTINUITY GUARD. The teleport clamp judges
+                // every sampling step individually, and its exemption windows
+                // (clip-switch seam blend, sustained-demand release, held-key
+                // cuts) can swallow a whole burst of steps. A clip with a baked
+                // locomotion artifact then delivers a one-frame horizontal hop
+                // at the CAPTURE cadence that nobody ever judged: measured on
+                // 1050, right1/right2 stepped 0.56 / 0.70 m in ONE 15 fps
+                // frame while host and correction stayed frozen and vertical
+                // did not move — the owner-visible "very obvious jump". This
+                // guard judges the delivered cadence directly, on the rendered
+                // body channel, after every placement writer has landed, and
+                // sticks anyone over the cap with the same standing-correction
+                // idiom as the clamp hold. Global by construction: it knows no
+                // song, no slot, no timestamp.
+                GuardRenderedFrameContinuity();
 
                 // one row per slot after every placement write has landed, so a
                 // teleport in the picture maps to the channel that wrote it
@@ -2952,6 +3019,108 @@ namespace DanceLab.Runtime
             // must not also negate the model scale, which stacks a second mirror
             // and turns asymmetric poses backwards
             member.Instance.transform.localScale = Vector3.one;
+        }
+
+        /// <summary>
+        /// RENDERED-FRAME CONTINUITY GUARD. The teleport clamp judges every
+        /// sampling step individually, and its exemption windows (clip-switch
+        /// seam blend, sustained-demand release, held-key cuts) can swallow a
+        /// whole burst of steps. A clip with baked locomotion then delivers a
+        /// one-frame horizontal hop at the CAPTURE cadence that nobody ever
+        /// judged: measured on 1050, right1/right2 stepped 0.56 / 0.70 m in ONE
+        /// rendered frame while host and correction stayed frozen and vertical
+        /// did not move — the owner-visible "very obvious jump". This guard
+        /// judges the delivered cadence directly and sticks anyone over the cap
+        /// with the same standing-correction idiom as the clamp hold: the
+        /// repair references the clip's RAW root, which no correction touches,
+        /// so the hold cannot feed back. Global by construction — it knows no
+        /// song, no slot, no timestamp.
+        /// </summary>
+        private void GuardRenderedFrameContinuity()
+        {
+            foreach (var slot in ensemble)
+            {
+                var member = slot?.member;
+                if (member?.BindRoot == null)
+                {
+                    continue;
+                }
+
+                var br = member.BindRoot.position;
+                var cur = new Vector2(br.x, br.z);
+
+                // sanctioned movements this guard must never fight:
+                // - first rendered frame (no previous spot to be continuous with)
+                // - a performer entering or leaving the concert's shot
+                // - the concert's own held-key cut landing this frame
+                // - this slot's seam PIN actively holding her: that pose path
+                //   returns early with the body written exactly onto the anchor,
+                //   so continuity there is guaranteed by construction. NOTE:
+                //   the game's seam BLEND COUNTER is deliberately NOT an
+                //   exemption — it keeps ticking after the pin released, and a
+                //   baked clip artifact inside that tail is exactly the hop this
+                //   guard exists to catch (measured on 1050 right2: 0.699 m one
+                //   rendered frame into a stale blend window).
+                // - a seek or wrap: anything larger than the playback step
+                var seeked = Math.Abs(routineTime - lastAppliedRoutineTime) > 0.1;
+                var visibilityChanged = slot.concertVisible != slot.rfLastVisible;
+                if (!slot.hasRfBase || visibilityChanged || seeked || slot.rfCutFrame ||
+                    (slot.hasSeamAnchor && slot.seamHoldFrames > 0))
+                {
+                    slot.rfBase = cur;
+                    slot.hasRfBase = true;
+                    slot.rfStreak = 0;
+                    slot.rfLastVisible = slot.concertVisible;
+                    continue;
+                }
+
+                var step = Vector2.Distance(slot.rfBase, cur);
+                if (step <= renderedFrameMaxStep)
+                {
+                    slot.rfBase = cur;
+                    slot.rfStreak = 0;
+                    slot.rfLastVisible = slot.concertVisible;
+                    continue;
+                }
+
+                slot.rfStreak++;
+                slot.rfLastVisible = slot.concertVisible;
+                var was = slot.rfBase;
+
+                if (slot.rfStreak >= renderedHoldReleaseFrames)
+                {
+                    // the demand has been oversized for consecutive rendered
+                    // frames: this is the clip carrying fast travel, not a snap.
+                    // let her go and re-seed on where she stands now.
+                    slot.rfBase = cur;
+                    PositioningDebugLog.Event(
+                        routineTime,
+                        slot.slotGroup,
+                        "rf-release",
+                        $"step={step:F3} streak={slot.rfStreak} at=({cur.x:F2},{cur.y:F2})");
+                    continue;
+                }
+
+                // isolated oversized hop: stick her where she stood, with the
+                // clamp hold's exact idiom — the repair references the clip's
+                // raw root (never touched by corrections, so it cannot latch),
+                // and the held spot is registered as the frame's last writer so
+                // the feet-and-facing plant cannot undo it.
+                var heldSnap = ClampMemberToRoom(member, new Vector3(was.x, br.y, was.y));
+                var correction = heldSnap - member.LastSampledRawRoot;
+                member.SetRootCorrection(correction);
+                member.BindRoot.position = heldSnap;
+                member.PrevRootWorldPos = heldSnap;
+                member.HasPrevRootPos = true;
+                poseHeldThisFrame[member] = heldSnap;
+                slot.rfBase = new Vector2(heldSnap.x, heldSnap.z);
+                PositioningDebugLog.Event(
+                    routineTime,
+                    slot.slotGroup,
+                    "rf-hold",
+                    $"step={step:F3} was=({was.x:F2},{was.y:F2}) " +
+                    $"held=({heldSnap.x:F2},{heldSnap.z:F2}) corr=({correction.x:F2},{correction.z:F2})");
+            }
         }
 
         /// <summary>
