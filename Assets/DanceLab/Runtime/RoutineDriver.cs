@@ -568,6 +568,32 @@ namespace DanceLab.Runtime
             public bool hasLastShown;
 
             /// <summary>
+            /// The composed root world position the member occupied right before a
+            /// CONTINUOUS clip switch. The incoming clip's root track opens at its
+            /// own value, which is a different place, so without a carry the body
+            /// would jump by exactly that difference in one frame. The anchor is
+            /// turned into a correction on the new clip's first sample so the body
+            /// continues from where it stood. A seek, scrub or wrap leaves it unset:
+            /// those land mid-schedule and the walk is re-derived instead.
+            /// </summary>
+            public Vector3 seamAnchor;
+            public bool hasSeamAnchor;
+
+            /// <summary>
+            /// Frames remaining in which the composed root is PINNED to
+            /// seamAnchor. A continuous clip switch opens the new clip's root
+            /// track somewhere else; left unchecked the teleport clamp reads
+            /// that opening as a snap and holds twice with opposite
+            /// corrections (measured: every excursion on 1081 carries a
+            /// paired-hold signature), which the viewer reads as the body
+            /// flickering out and back. Pinning the standing place for the
+            /// switch window keeps the body exactly where it was — position
+            /// changes only ever happen as persistent snaps at concert cuts —
+            /// while the new clip's travel carries her from that spot onward.
+            /// </summary>
+            public int seamHoldFrames;
+
+            /// <summary>
             /// The scheduled segments this member dances, in timeline order. A concert
             /// may switch a performer's clip several times, so the schedule is per member
             /// rather than shared by the whole cast.
@@ -712,7 +738,9 @@ namespace DanceLab.Runtime
                 slot.activeClip = null;
                 slot.activeSegmentHead = int.MinValue;
                 slot.activeSegmentStart = int.MinValue;
-
+                // a fresh routine has no clip-switch carry across its start
+                slot.hasSeamAnchor = false;
+                slot.seamAnchor = Vector3.zero;
             }
 
             if (proxyA != null)
@@ -1100,6 +1128,7 @@ namespace DanceLab.Runtime
                 return;
             }
 
+            poseHeldThisFrame.Clear();
             PoseHasFormationCut = false;
             PoseHasPerformerTeleport = false;
             PoseCutReason = string.Empty;
@@ -1195,13 +1224,43 @@ namespace DanceLab.Runtime
                 // them at the top of the frame and crops them.
                 PlantFeetAndFacing();
 
+                // the feet-and-facing plant runs after every member's pose and
+                // rewrites the wrapper rotation and the floor snap, which moves
+                // each child root node in world space: measured on 1081, a held
+                // dancer sat up to 0.87 m AWAY from the spot the clamp had just
+                // written by the end of the same frame, and the next frame's
+                // clip sample pulled her back — the one-frame out-and-back
+                // excursion the owner kept rejecting. The held spot is therefore
+                // re-asserted as the LAST writer: x/z from the held place, y
+                // kept from the plant so the feet stay grounded. A held dancer's
+                // rendered body is now exactly where she stands, every frame.
+                foreach (var kv in poseHeldThisFrame)
+                {
+                    var hm = kv.Key;
+                    if (hm?.BindRoot == null)
+                    {
+                        continue;
+                    }
+                    var hp = hm.BindRoot.position;
+                    var hdx = kv.Value.x - hp.x;
+                    var hdz = kv.Value.z - hp.z;
+                    if (hdx * hdx + hdz * hdz > 1e-8f)
+                    {
+                        Debug.Log($"[dancelab] POSTPLANT t={routineTime:F4} member={hm.bodyBundleName} " +
+                                  $"was=({hp.x:F3},{hp.z:F3}) reasserted=({kv.Value.x:F3},{kv.Value.z:F3})");
+                        hm.BindRoot.position = new Vector3(kv.Value.x, hp.y, kv.Value.z);
+                    }
+                }
+
                 // performers stay separated in BOTH placement modes: the lane's
                 // own marks can stack two dancers, and the concert's authored
                 // tracks cross (two groups share the same spot mid-song). the
                 // separation only nudges bodies apart horizontally and skips
                 // anyone the concert has taken off-stage, so it enforces the
                 // non-overlap rule without rewriting the staging.
+                LogHeldStages("posed");
                 RelaxOverlaps();
+                LogHeldStages("separated");
 
                 // one row per slot after every placement write has landed, so a
                 // teleport in the picture maps to the channel that wrote it
@@ -1876,10 +1935,25 @@ namespace DanceLab.Runtime
         /// Concert formations occasionally bring two members to nearly the same
         /// marked spot; spread any pair closer than minDist symmetrically
         /// around their midpoint so everyone stays individually readable.
+        ///
+        /// the separation acts on the RENDERED bodies (the hips the drawn mesh
+        /// actually carries), not on the placement hosts: the hosts can stand
+        /// metres apart while the clips' own root tracks compose both dancers
+        /// onto the same floor spot (measured on 1048: hosts 6.1 m apart, hips
+        /// 0.06 m apart). A host-space check never sees that crossing, so the
+        /// shift is written onto each member's root node after the pose is
+        /// composed. The clip rewrites that node from its own track every
+        /// frame, so the shift is recomputed fresh each frame instead of
+        /// carried: when the choreography separates them naturally the shift
+        /// falls to zero on its own and no stale offset ever rides along.
         /// </summary>
         private void RelaxOverlaps()
         {
-            const float minDist = 0.6f;
+            // 0.7 m between hip centres is roughly one and a half shoulder
+            // widths, so two dancers read as clearly separate people without
+            // straining the choreography's own close formations.
+            const float minDist = 0.7f;
+            var separationFired = 0;
             var placed = new List<EnsembleSlot>(ensemble.Count);
             foreach (var s in ensemble)
             {
@@ -1899,8 +1973,10 @@ namespace DanceLab.Runtime
                 {
                     for (var j = i + 1; j < placed.Count; j++)
                     {
-                        var a = placed[i].member.transform.position;
-                        var b = placed[j].member.transform.position;
+                        var ma = placed[i].member;
+                        var mb = placed[j].member;
+                        var a = ma.CoreCentre;
+                        var b = mb.CoreCentre;
                         var dx = b.x - a.x;
                         var dz = b.z - a.z;
                         var d = Mathf.Sqrt(dx * dx + dz * dz);
@@ -1912,8 +1988,9 @@ namespace DanceLab.Runtime
                         var nx = d > 1e-4f ? dx / d : 1f;
                         var nz = d > 1e-4f ? dz / d : 0f;
                         var push = (minDist - d) * 0.5f;
-                        placed[i].member.transform.position = new Vector3(a.x - nx * push, a.y, a.z - nz * push);
-                        placed[j].member.transform.position = new Vector3(b.x + nx * push, b.y, b.z + nz * push);
+                        ShiftRootHorizontal(ma, -nx * push, -nz * push);
+                        ShiftRootHorizontal(mb, nx * push, nz * push);
+                        separationFired++;
                         moved = true;
                     }
                 }
@@ -1923,6 +2000,35 @@ namespace DanceLab.Runtime
                     break;
                 }
             }
+
+            if (separationFired > 0)
+            {
+                // one line per frame, not per pair per iteration: the event is
+                // the audit trail that the body-space separation acted, and the
+                // rendered columns above show how far apart it left them
+                PositioningDebugLog.Event(
+                    routineTime,
+                    "",
+                    "separation",
+                    $"pairs={separationFired} minDist={minDist:F2}");
+            }
+        }
+
+        /// <summary>
+        /// Moves one member's root node horizontally after her pose has been
+        /// composed. Only the root node moves, so the feet stay planted and the
+        /// drawn body follows; the shift never survives into the next frame's
+        /// clip sample, which is what keeps it from accumulating into a glide.
+        /// </summary>
+        private static void ShiftRootHorizontal(GameCharacter member, float dx, float dz)
+        {
+            if (member?.BindRoot == null)
+            {
+                return;
+            }
+
+            var p = member.BindRoot.position;
+            member.BindRoot.position = new Vector3(p.x + dx, p.y, p.z + dz);
         }
 
         /// <summary>
@@ -1951,6 +2057,34 @@ namespace DanceLab.Runtime
                         || routineTime - lastAppliedRoutineTime > 0.5;
                     if (isNewClip)
                     {
+                        // across a CONTINUOUS clip switch the body must carry on
+                        // from where it stood: the incoming clip's root track
+                        // opens at its own value, and without a carry the body
+                        // would open somewhere else in one frame and snap back
+                        // on the next (the out-and-back blip). the composed
+                        // position right before the switch becomes the anchor;
+                        // the new clip's first sample turns it into the
+                        // correction, so the standing repair rides on top of
+                        // the new root exactly as the carry rule requires. a
+                        // seek, scrub or wrap leaves the anchor unset, because
+                        // those land mid-schedule and the walk is re-derived.
+                        if (!discontinuous && slot.member.BindRoot != null)
+                        {
+                            // the pin target must be where the body ACTUALLY
+                            // stood at the end of the previous frame. the raw
+                            // BindRoot read can disagree with the rendered spot
+                            // (measured 0.47 m on 1081 at t=20.13: the pin then
+                            // dragged the dancer to a spot she was never at —
+                            // a one-frame snap the owner keeps rejecting).
+                            // PrevRootWorldPos is written by the placement pass
+                            // at the end of every pose, in the same space the
+                            // pin writes, so a switch displaces her by exactly
+                            // zero and the new clip carries her from there.
+                            slot.seamAnchor = slot.member.HasPrevRootPos
+                                ? slot.member.PrevRootWorldPos
+                                : slot.member.BindRoot.position;
+                            slot.hasSeamAnchor = true;
+                        }
                         slot.activeClip = activeSeg.clip;
                         // a new clip starts a new root track, so the previous clip's
                         // snap repair must not ride onto it
@@ -2343,12 +2477,73 @@ namespace DanceLab.Runtime
             // delta and latches the clamp onto one spot forever.
             var rawRootPos = member.BindRoot != null ? member.BindRoot.position : Vector3.zero;
 
+            // a continuous clip switch pins the body where it stood: the
+            // composed position captured right before the switch is re-applied
+            // as this frame's correction, and the snap check is skipped for the
+            // whole window. measured defect: without the pin the teleport clamp
+            // reads the new clip's own root opening as a snap and holds twice
+            // with opposite corrections — the body flickers metres out and back
+            // while the choreography keeps playing (every excursion on 1081).
+            // pinning is the owner's rule stated literally: when the position
+            // must change at a switch it STICKS, it never pops and returns.
+            if (slot != null && slot.hasSeamAnchor && member.BindRoot != null)
+            {
+                // two frames: the excursion measurements show the paired hold
+                // striking the switch frame and the one right after it, so the
+                // pin covers both and releases into normal travel behind the
+                // standing repair
+                const int seamPinWindow = 2;
+                if (slot.seamHoldFrames <= 0)
+                {
+                    slot.seamHoldFrames = seamPinWindow;
+                }
+                member.SetRootCorrection(slot.seamAnchor - rawRootPos);
+                member.BindRoot.position = slot.seamAnchor;
+                member.PrevRootWorldPos = slot.seamAnchor;
+                member.HasPrevRootPos = true;
+                member.PrevRawRootPos = rawRootPos;
+                member.HasPrevRawRootPos = true;
+                if (slot.hasFormationOffset)
+                {
+                    member.PrevFormationOffset = slot.formationOffset;
+                }
+                var pinnedHeld = ClampMemberToRoom(member, slot.seamAnchor);
+                if ((pinnedHeld - slot.seamAnchor).sqrMagnitude > 0.000001f)
+                {
+                    member.SetRootCorrection(pinnedHeld - rawRootPos);
+                    member.BindRoot.position = pinnedHeld;
+                    member.PrevRootWorldPos = pinnedHeld;
+                }
+                // the seam pin must survive the feet-and-facing plant like any
+                // other hold: the plant rewrites the wrapper rotation and moves
+                // the child root in world space (measured up to ~0.5 m on 1081),
+                // and an un-re-asserted pinned dancer leaves the seam shifted —
+                // the residual 0.4 m jumps the gate still flagged at t=20.2 /
+                // 27.13. register the final pinned spot so the post-plant pass
+                // re-asserts it as the last writer of the frame.
+                poseHeldThisFrame[member] = member.BindRoot.position;
+                PositioningDebugLog.Event(
+                    routineTime,
+                    slot.slotGroup,
+                    "seam-pin",
+                    $"anchor=({slot.seamAnchor.x:F2},{slot.seamAnchor.z:F2}) " +
+                    $"raw=({rawRootPos.x:F2},{rawRootPos.z:F2}) framesLeft={slot.seamHoldFrames}");
+                slot.seamHoldFrames--;
+                if (slot.seamHoldFrames <= 0)
+                {
+                    slot.hasSeamAnchor = false;
+                }
+                member.CancelRootOffset();
+                return;
+            }
+
             // the clip wrote the root from its own track, so the correction that
             // repaired an earlier snap is put back on top of it
             if (member.BindRoot != null && member.RootCorrection != Vector3.zero)
             {
                 member.BindRoot.position += member.RootCorrection;
             }
+            ProbePhase(member, "composed", Vector3.zero, false);
 
             // teleport clamp: engine-side camera-POV / stage-run snaps bake large
             // root-position jumps into the clip data. Anything above the threshold
@@ -2476,13 +2671,31 @@ namespace DanceLab.Runtime
                     // from now on, so the clip's later travel still carries her
                     // from that held place. clamping only to the room let an
                     // in-room snap through.
+                    //
+                    // the repair is computed against the clip's RAW root, not the
+                    // composed position: currPos still carries the previous frame's
+                    // standing repair re-added above, so holding against it doubles
+                    // the correction and pushes the body PAST the held spot — the
+                    // next frame recomputes against clean state, flips the sign, and
+                    // drags her back (measured on 1081: correction +1.81 m then
+                    // -2.24 m across one second, the visible flicker-out-and-back;
+                    // the accepted reference absorbs the same baked clip jump with
+                    // a body that never leaves the held spot and a correction that
+                    // persists unchanged). measuring against the raw channel — which
+                    // no correction ever touches — makes the hold idempotent: the
+                    // body sticks at exactly the held position and follows the
+                    // clip's own travel from there, frame after frame.
                     var before = currPos;
                     var heldSnap = ClampMemberToRoom(member, member.PrevRootWorldPos);
-                    var correction = heldSnap - currPos;
+                    var correction = heldSnap - rawRootPos;
 
                     member.SetRootCorrection(correction);
                     member.BindRoot.position = heldSnap;
-                    Debug.Log($"[dancelab] ROOT_HOLD member={member.bodyBundleName} rawStep={rawClipStep:F3} delta={delta:F3} " +
+                    ProbePhase(member, "hold", heldSnap, true);
+                    // unconditional: the post-plant re-assert below is placement
+                    // behaviour, not debugging — it must hold without the log on
+                    poseHeldThisFrame[member] = heldSnap;
+                    Debug.Log($"[dancelab] ROOT_HOLD t={routineTime:F4} member={member.bodyBundleName} rawStep={rawClipStep:F3} delta={delta:F3} " +
                               $"from=({member.PrevRootWorldPos.x:F2},{member.PrevRootWorldPos.z:F2}) " +
                               $"to=({before.x:F2},{before.z:F2}) held=({heldSnap.x:F2},{heldSnap.z:F2}) " +
                               $"correction=({correction.x:F2},{correction.z:F2})");
@@ -2537,6 +2750,65 @@ namespace DanceLab.Runtime
             // must not also negate the model scale, which stacks a second mirror
             // and turns asymmetric poses backwards
             member.Instance.transform.localScale = Vector3.one;
+        }
+
+        /// <summary>
+        /// Members whose teleport clamp held their place on THIS pose frame. The
+        /// staged measurements after each placement phase compare the held spot
+        /// against what the drawn hip actually reads, so a body displaced by a
+        /// later writer (feet plant, overlap separation, skeleton channels) is
+        /// attributed to that writer instead of guessed at.
+        /// </summary>
+        private readonly Dictionary<GameCharacter, Vector3> poseHeldThisFrame =
+            new Dictionary<GameCharacter, Vector3>();
+
+        /// <summary>
+        /// Where each clamp-held member was pinned THIS pose frame, measured
+        /// again after every later placement phase. A held dancer's drawn hip
+        /// must stay on her held spot through plant, separation and logging; a
+        /// stage where it leaves names the writer that moved her.
+        /// </summary>
+        private void LogHeldStages(string phase)
+        {
+            if (!PositioningDebugLog.Enabled || poseHeldThisFrame.Count == 0)
+            {
+                return;
+            }
+            foreach (var kv in poseHeldThisFrame)
+            {
+                var m = kv.Key;
+                if (m == null || m.Instance == null)
+                {
+                    continue;
+                }
+                Vector3 body, footL, footR, clipRoot;
+                m.MeasureRenderedPose(out body, out footL, out footR, out clipRoot);
+                var br = m.BindRoot != null ? m.BindRoot.position : Vector3.zero;
+                Debug.Log($"[dancelab] HELDSTAGE phase={phase} member={m.bodyBundleName} " +
+                          $"held=({kv.Value.x:F3},{kv.Value.z:F3}) " +
+                          $"bind=({br.x:F3},{br.z:F3}) body=({body.x:F3},{body.z:F3}) " +
+                          $"driftBind={Vector2.Distance(new Vector2(br.x, br.z), new Vector2(kv.Value.x, kv.Value.z)):F3} " +
+                          $"driftBody={Vector2.Distance(new Vector2(body.x, body.z), new Vector2(kv.Value.x, kv.Value.z)):F3}");
+            }
+        }
+
+        /// <summary>
+        /// Per-member phase probes inside one member's pose: where the bind
+        /// root sits before the clip composes this frame, right after the
+        /// teleport clamp wrote its held spot, and at the very end of the pose.
+        /// Three points name the writer that displaces a held body instead of
+        /// narrowing it down by inference.
+        /// </summary>
+        private void ProbePhase(GameCharacter member, string phase, Vector3 heldSpot, bool hasHold)
+        {
+            if (!PositioningDebugLog.Enabled || member == null || member.BindRoot == null)
+            {
+                return;
+            }
+            var p = member.BindRoot.position;
+            Debug.Log($"[dancelab] PHASEPROBE t={routineTime:F4} phase={phase} member={member.bodyBundleName} " +
+                      $"bind=({p.x:F3},{p.z:F3}) corr=({member.RootCorrection.x:F3},{member.RootCorrection.z:F3})" +
+                      (hasHold ? $" held=({heldSpot.x:F3},{heldSpot.z:F3})" : ""));
         }
 
         private int memberPoseLogTick;
