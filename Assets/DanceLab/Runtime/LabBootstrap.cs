@@ -3288,16 +3288,19 @@ namespace DanceLab.Runtime
                 roomPoseBaseline = driver.PoseCount;
             }
 
-            // DANCE_EVEN_OPENING=1 is the experiment: a dynamic (authored-track)
-            // rehearsal opens with all five members on the practice room's even
-            // lane line — the same lineup static mode holds — and only then let
-            // the choreography carry them. Default stays off so approved weight2
-            // captures are unaffected. Read here, before the centring offset is
-            // computed, so the seed respects it.
+            // The even-row opening is now the SETTLED rule for dynamic mode:
+            // everyone starts evenly lined up left-to-right, then simply does
+            // its choreography from there. DANCE_EVEN_OPENING=0 turns it back
+            // off to the concert's own scattered authored opening. Read here,
+            // before the centring offset is computed, so the seed respects it.
             var evenEnv = System.Environment.GetEnvironmentVariable("DANCE_EVEN_OPENING");
-            if (!string.IsNullOrEmpty(evenEnv) && evenEnv.Trim() == "1")
+            if (!string.IsNullOrEmpty(evenEnv))
             {
-                driver.evenOpeningLineup = true;
+                var loweredEven = evenEnv.Trim().ToLowerInvariant();
+                if (loweredEven == "0" || loweredEven == "off" || loweredEven == "false")
+                {
+                    driver.evenOpeningLineup = false;
+                }
             }
 
             // the concert's opening arrangement is put at the room's own centre,

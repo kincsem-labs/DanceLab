@@ -48,10 +48,23 @@ pre-existing -> WARN. Jumps beyond the reference end or with no reference are
 UNVERIFIED WARN; within reference coverage they are NEW -> FAIL.
 
 Exit 0 = PASS, 1 = FAIL, 2 = usage/vacuous error.
-Usage: verify_bone_gate.py <log.csv> [<log2.csv> ...] [--ref=<ref.csv>] [--tmax=SEC]
+Usage: verify_bone_gate.py <log.csv> [<log2.csv> ...] --ref=<ref.csv> [--tmax=SEC]
 """
-import csv, math, sys
+import csv, math, os, sys
 from collections import defaultdict
+
+# ANY single-frame body step at or above this, outside a concert cut window,
+# is an unconditional FAIL. The accepted reference's worst 60 s step is 0.44 m,
+# so this class never appears in accepted footage; the attribution ladder below
+# may soften SUB-metre classes, never this one. Added after the evenrow_v6
+# delivery shipped 7.04 m / 5.94 m one-frame teleports that the no-ref run had
+# downgraded to WARN ("PASS, 2 warn" on visibly broken footage).
+TELEPORT_ABS = 2.0
+
+# A gate run without --ref is VACUOUS for delivery verdicts: off-cut jumps
+# cannot be classified NEW-vs-pre-existing, so it exits 2 (usage error) instead
+# of printing a misleading PASS. ALLOW_NOREF=1 permits ad-hoc exploration runs.
+EXIT_2_NO_REF = os.environ.get("ALLOW_NOREF") != "1"
 
 STEP_MIN       = 0.3   # m horizontal body step decomposed
 HOST_MOVE_MAX  = 0.5   # m largest single-frame host step accepted (ref: 0.04)
@@ -240,6 +253,16 @@ def analyse(path, tmax=None, ref=None, ref_tmax=None):
             at_cut = any(abs(t - e) < CUT_WINDOW for e in ev)
             if at_cut:
                 continue  # concert cut window: staging owns the frame
+            # --- absolute teleport floor -------------------------------------
+            # attribution may soften sub-metre classes against the reference,
+            # but a >= TELEPORT_ABS one-frame body move outside a cut is NEVER
+            # acceptable in this product (accepted reference worst: 0.44 m).
+            if db >= TELEPORT_ABS:
+                fails += 1
+                print(f"  {slot:7s} FAIL  t={t:7.3f} TELEPORT body moved {db:.2f} m "
+                      f"in one frame off-cut (host={dh:.2f} corr={dc:.2f} root={dr:.2f}) "
+                      f"— absolute floor {TELEPORT_ABS} m, accepted ref max 0.44 m")
+                continue
             in_ref = ref and any(abs(t-rt) <= CUT_MATCH_S and abs(db-rd) <= 0.3*max(db, rd)
                                  for rt, rd in ref.get(slot, []))
             covered = ref is not None and (ref_tmax is None or t <= ref_tmax + 1e-6)
@@ -418,6 +441,13 @@ if __name__ == "__main__":
             ref_path = a.split("=", 1)[1]
     if not args:
         print(__doc__); sys.exit(2)
+    if ref_path is None and EXIT_2_NO_REF:
+        print("ERROR: no --ref=<log> supplied. Without a reference this gate "
+              "cannot classify off-cut jumps as NEW vs pre-existing, so any "
+              "PASS would be vacuous (it let 7 m teleports through once). "
+              "Pass the canonical accepted reference, or set ALLOW_NOREF=1 "
+              "for an explicitly ad-hoc exploration run.")
+        sys.exit(2)
     ref = ref_tmax = None
     if ref_path:
         rr, _ = load(ref_path)

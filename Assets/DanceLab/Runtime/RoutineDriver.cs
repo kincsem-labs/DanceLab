@@ -587,20 +587,33 @@ namespace DanceLab.Runtime
             public bool hasLastShown;
 
             /// <summary>
-            /// Experiment bookkeeping: pose budget remaining for the even-row
-            /// opening servo (DANCE_EVEN_OPENING). Measured on 1081 v5: a
-            /// ONE-SHOT correction lands the body on the row inside its own
-            /// pose but a downstream writer (plant / separation / correction
-            /// reset) undoes it before the frame ends, so the cast reverted to
-            /// the scattered opening. A bounded per-frame servo cannot lose
-            /// that race: every pose it measures the RENDERED body against the
-            /// row and steers the anchor by exactly the residual, re-asserted
-            /// through poseHeldThisFrame. It converges in a couple of frames
-            /// and then never runs again, so it cannot latch. -1 means armed
-            /// but not yet initialised (the first servo call sets the budget);
-            /// 0 means settled or disabled.
+            /// Even-row opening bake bookkeeping (DANCE_EVEN_OPENING).
+            /// -1 = armed, not yet baked; &gt;0 = protection window remaining;
+            /// 0 = baked and released, never runs again. The bake folds the
+            /// clip's baked-in opening offset into ONE standing root correction
+            /// measured a single time; the pipeline re-adds that constant on
+            /// top of every future clip sample, so the body walks her
+            /// choreography starting FROM the row. The window that follows
+            /// re-asserts the stored held spot (a CONSTANT — nothing is
+            /// re-measured, so no feedback loop can form) to protect the
+            /// landing from the feet-and-facing plant. Measured defect this
+            /// replaces (1081 v4 servo): a per-frame RE-MEASURING servo wrote
+            /// the correction over and over; for the two widest openings
+            /// (left2 err 5.7 m, right2 err 6.5 m) the correction and the clip
+            /// root fed each other in a period-2 loop, and its 10-pose budget
+            /// ran out at exactly t=0.6 s, collapsing into 5.94 m / 7.04 m
+            /// one-frame teleports that latched for the rest of the song. The
+            /// accepted reference behaves the same way as this bake: one
+            /// constant correction standing unchanged for the whole song.
             /// </summary>
-            public int evenSettleFrames = -1;
+            public int evenRowWindow = -1;
+
+            /// <summary>
+            /// The bind-root world spot the one-shot bake translated onto (the
+            /// constant the protection window re-asserts). Written once at
+            /// bake time; never re-measured.
+            /// </summary>
+            public Vector3 evenRowHeld;
 
             /// <summary>
             /// The composed root world position the member occupied right before a
@@ -777,9 +790,9 @@ namespace DanceLab.Runtime
                 slot.hasSeamAnchor = false;
                 slot.seamAnchor = Vector3.zero;
 
-                // the even-row servo is per routine: -1 arms it for the next
-                // pose so a new concert converges onto its own opening row
-                slot.evenSettleFrames = -1;
+                // the even-row bake is per routine: -1 arms it for the first
+                // pose of the new concert so each song bakes onto its own row
+                slot.evenRowWindow = -1;
             }
 
             if (proxyA != null)
@@ -2007,14 +2020,43 @@ namespace DanceLab.Runtime
             {
                 return;
             }
-            if (slot.evenSettleFrames < 0)
+            if (slot.evenRowWindow > 0)
             {
-                // armed but not yet measured: give the servo its full budget on
-                // the first pose it runs, so a fresh routine starts converging
-                slot.evenSettleFrames = 10;
+                // protection window: re-assert the STORED constant held spot so
+                // the feet-and-facing plant cannot shove the landing off the
+                // row. Nothing is re-measured here — a constant written once
+                // at bake time cannot feed back into an oscillation.
+                slot.evenRowWindow--;
+                if (slot.member.BindRoot != null)
+                {
+                    var hp = slot.member.BindRoot.position;
+                    var edx = slot.evenRowHeld.x - hp.x;
+                    var edz = slot.evenRowHeld.z - hp.z;
+                    if (edx * edx + edz * edz > 1e-8f)
+                    {
+                        slot.member.BindRoot.position =
+                            new Vector3(slot.evenRowHeld.x, hp.y, slot.evenRowHeld.z);
+                        slot.member.PrevRootWorldPos = slot.member.BindRoot.position;
+                        slot.member.HasPrevRootPos = true;
+                    }
+                }
+                if (slot.evenRowWindow == 0)
+                {
+                    PositioningDebugLog.Event(
+                        (float)routineTime,
+                        slot.slotGroup,
+                        "even-open-bake-done",
+                        $"held=({slot.evenRowHeld.x:F2},{slot.evenRowHeld.z:F2}) " +
+                        "standing correction carries her from the row onward");
+                }
+                return;
             }
-            if (slot.evenSettleFrames == 0)
+            if (slot.evenRowWindow != -1)
             {
+                // baked and released: the one standing correction alone carries
+                // her from the row for the rest of the song — exactly the
+                // accepted reference's shape (one constant correction standing
+                // unchanged for the whole song). Never re-run, never re-writen.
                 return;
             }
             if (!slot.hasLaneMark)
@@ -2028,74 +2070,53 @@ namespace DanceLab.Runtime
 
             var target = openingArrangementCentre + new Vector3(slot.laneMark.x, 0f, slot.laneMark.z);
 
-            // measure the RENDERED body: the host and the anchor both lie while
-            // the clip's baked opening is still composing on top
-            Vector3 body, footL, footR, clipRoot;
-            slot.member.MeasureRenderedPose(out body, out footL, out footR, out clipRoot);
-
-            var errX = target.x - body.x;
-            var errZ = target.z - body.z;
-            var errSq = errX * errX + errZ * errZ;
-
-            if (errSq <= 0.0004f) // within 2 cm of her row spot
-            {
-                slot.evenSettleFrames = 0;
-                PositioningDebugLog.Event(
-                    (float)routineTime,
-                    slot.slotGroup,
-                    "even-open-settled",
-                    $"body=({body.x:F2},{body.z:F2}) row=({target.x:F2},{target.z:F2}) " +
-                    $"budgetLeft={slot.evenSettleFrames}");
-                return;
-            }
-
-            // The seed in PlaceOnAuthoredSpot ALREADY put lastShown on the row,
-            // so the anchor is correct — do NOT add the residual to it (that
-            // doubled it to (-10.08,1.74) and the clamp fought it every frame,
-            // measured on v3/v5). What is missing is only the clip's baked
-            // opening offset carrying the RENDERED body off the row. Cancel it
-            // by translating the bind root by exactly err this frame and holding
-            // the row spot as the frame's held position, so the post-plant
-            // re-assert protects it as the last writer. The standing correction
-            // is computed against the RAW root channel (untouched by corrections,
-            // so recomputing every frame is idempotent and the snap check never
-            // sees feedback), and the clip's own travel still accumulates on top.
             if (slot.member.BindRoot != null)
             {
-                // Translating the composed root by exactly the measured residual
-                // moves the rendered body rigidly: body + err lands ON the row
-                // spot. The same residual becomes the STANDING correction, which
-                // the pipeline re-adds on top of every future clip sample, so
-                // from the next frame she walks her choreography starting FROM
-                // the row instead of from the clip's scattered baked opening.
-                // The trackers are fed the POST-move composed position itself
-                // (root coordinates are not body coordinates — the rig offset
-                // between them must stay intact), so the next frame's delta
-                // check sees a plain clip step and no false snap is born.
-                var moved = slot.member.BindRoot.position + new Vector3(errX, 0f, errZ);
+                // Compose against the CLIP'S OWN RAW ROOT DEMAND for this frame,
+                // never against the composed/held position. Measured defect this
+                // replaces (1048 seamguard capture): the bake used to measure the
+                // RENDERED body and write err = row - body as the standing
+                // correction, but the body it measured already carried whatever
+                // clamp hold the teleport check had applied moments earlier in
+                // the same frame (left2/right2: the clip's own baked opening step
+                // of 1.401 m was held, then the bake subtracted the held spot
+                // again). The pipeline re-adds the correction on top of every
+                // fresh clip sample, so the hold got double-counted: body landed
+                // at row - 1.4 m and STAYED there for the whole song — a silent
+                // one-frame pop outward of the finished even row.
+                //
+                // corr := row - raw(0) makes the composition exact by identity:
+                // body(0) = raw(0) + corr = row, and every future frame follows
+                // body(t) = row + (raw(t) - raw(0)) — the dancer walks her
+                // choreography starting FROM the row, with no measurement that a
+                // concurrent repair could contaminate. Written once, never
+                // rewritten: no feedback path exists (v4's per-frame re-measuring
+                // servo oscillated period-2 and collapsed into 5.94 m / 7.04 m
+                // teleports when its budget expired).
+                var rawNow = slot.member.LastSampledRawRoot;
+                var corr = new Vector3(target.x - rawNow.x, 0f, target.z - rawNow.z);
+                var moved = new Vector3(target.x, slot.member.BindRoot.position.y, target.z);
                 slot.member.BindRoot.position = moved;
-                slot.member.SetRootCorrection(new Vector3(errX, 0f, errZ));
+                slot.member.SetRootCorrection(corr);
                 slot.member.PrevRootWorldPos = moved;
                 slot.member.HasPrevRootPos = true;
+                slot.evenRowHeld = moved;
+                // Two frames of constant re-assert protect the landing from the
+                // feet-and-facing plant (the seam pin uses the same window);
+                // two frames of frozen travel at the idle opening is invisible.
+                slot.evenRowWindow = 2;
                 // registered so the post-plant re-assert restores THIS frame's
                 // translated spot as the last writer instead of letting the
                 // feet-and-facing plant shove her back off the row
                 poseHeldThisFrame[slot.member] = moved;
+
+                PositioningDebugLog.Event(
+                    (float)routineTime,
+                    slot.slotGroup,
+                    "even-open-bake",
+                    $"raw=({rawNow.x:F3},{rawNow.z:F3}) -> row=({target.x:F2},{target.z:F2}) " +
+                    $"corr=({corr.x:F2},{corr.z:F2}) held=({slot.evenRowHeld.x:F2},{slot.evenRowHeld.z:F2})");
             }
-
-            var dbgRoot = slot.member.BindRoot != null ? slot.member.BindRoot.position : Vector3.zero;
-            var dbgHost = slot.member.Instance != null ? slot.member.Instance.transform.position : Vector3.zero;
-            var dbgCorr = slot.member.RootCorrection;
-            PositioningDebugLog.Event(
-                (float)routineTime,
-                slot.slotGroup,
-                "even-open-servo",
-                $"body=({body.x:F3},{body.z:F3}) -> row=({target.x:F2},{target.z:F2}) " +
-                $"err=({errX:F2},{errZ:F2}) budget={slot.evenSettleFrames} " +
-                $"anchor=({slot.lastShown.x:F2},{slot.lastShown.z:F2}) root=({dbgRoot.x:F3},{dbgRoot.z:F3}) " +
-                $"host=({dbgHost.x:F3},{dbgHost.z:F3}) corr=({dbgCorr.x:F3},{dbgCorr.z:F3})");
-
-            slot.evenSettleFrames--;
         }
 
         /// <summary>
@@ -2302,8 +2323,18 @@ namespace DanceLab.Runtime
 
                     // the game blends across a clip switch for half a second
                     // (UseSecondMotion), so a segment seam is not a snap: the root
-                    // jump at the switch is the blend, not locomotion to repair
-                    if (isNewClip)
+                    // jump at the switch is the blend, not locomotion to repair.
+                    // The routine's OWN first pose is not a switch — there is no
+                    // previous clip to blend from — yet isNewClip is true there
+                    // too (activeClip starts null). Opening the suspension window
+                    // on the first pose disarmed the teleport clamp for the whole
+                    // opening (measured on 1081 v8: left2's clip raw root jumps
+                    // 7.19 m at t=0.133, the suspended clamp let it ride straight
+                    // into the body, and she stranded at z=+7 for the rest of the
+                    // song). Same rule the seam anchor above already follows: a
+                    // discontinuous landing (first pose, seek, scrub, wrap) gets
+                    // no blend window.
+                    if (isNewClip && !discontinuous)
                     {
                         slot.member.HoldRootAcrossSeam();
                     }
@@ -2643,6 +2674,10 @@ namespace DanceLab.Runtime
             // composed position feeds every repair back into the next frame's
             // delta and latches the clamp onto one spot forever.
             var rawRootPos = member.BindRoot != null ? member.BindRoot.position : Vector3.zero;
+            // published for consumers that must compose against the clip's own
+            // demand (the even-row opening bake) rather than reverse-engineer it
+            // from the composed root minus the correction.
+            member.LastSampledRawRoot = rawRootPos;
 
             // a continuous clip switch pins the body where it stood: the
             // composed position captured right before the switch is re-applied
