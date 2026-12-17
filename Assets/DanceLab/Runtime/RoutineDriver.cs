@@ -586,6 +586,17 @@ namespace DanceLab.Runtime
             public bool hasLastShown;
 
             /// <summary>
+            /// Experiment bookkeeping: whether this member's one-time even-row
+            /// rebase (DANCE_EVEN_OPENING) has been applied yet. The clip's own
+            /// root motion carries an opening offset baked into it, so seeding
+            /// the anchor alone only SHIFTS the scattered cluster; measuring
+            /// where she actually landed after the first pose and shifting the
+            /// anchor by exactly (row target - landed spot) forces her onto the
+            /// line whatever the clip carries.
+            /// </summary>
+            public bool evenRebased;
+
+            /// <summary>
             /// The composed root world position the member occupied right before a
             /// CONTINUOUS clip switch. The incoming clip's root track opens at its
             /// own value, which is a different place, so without a carry the body
@@ -759,6 +770,10 @@ namespace DanceLab.Runtime
                 // a fresh routine has no clip-switch carry across its start
                 slot.hasSeamAnchor = false;
                 slot.seamAnchor = Vector3.zero;
+
+                // the even-row rebase is per routine, so a new concert gets a
+                // fresh one instead of inheriting the last cast's shift
+                slot.evenRebased = false;
             }
 
             if (proxyA != null)
@@ -1205,6 +1220,7 @@ namespace DanceLab.Runtime
                         slot.member.keepClipTravel = true;
                         PlaceOnAuthoredSpot(slot, (float)routineTime);
                         PoseMemberFromSchedule(slot, clips, ci);
+                        EvenOpeningRebase(slot);
                         continue;
                     }
                     if (placementMode == PlacementMode.FixedLane)
@@ -1958,6 +1974,70 @@ namespace DanceLab.Runtime
             // the concert hides a performer outright when she leaves the shot, and
             // every mesh belonging to her has to disappear with her
             member.SetVisible(slot.visible);
+        }
+
+        /// <summary>
+        /// One-time even-row rebase for DANCE_EVEN_OPENING. The composition
+        /// rule is world = anchor + the clip's own baked root contribution,
+        /// and every concert clip opens at a different place (measured on 1081:
+        /// left2's clip carries +4.4 m, right1's about -2.5 m), so seeding the
+        /// anchor with the lane mark only SHIFTS the scattered cluster instead
+        /// of putting anyone on the line. After the first composed pose this
+        /// measures where she actually rendered and shifts the anchor by
+        /// exactly (row target - landed spot), which cancels the clip's baked
+        /// opening whatever it is. From the next frame the choreography's own
+        /// drift rides on top of the row position. One rebase per member per
+        /// routine, logged as an EVENT so the log proves it ran.
+        /// </summary>
+        private void EvenOpeningRebase(EnsembleSlot slot)
+        {
+            if (!evenOpeningLineup || slot.evenRebased || slot.member?.Instance == null)
+            {
+                return;
+            }
+
+            if (!slot.hasLaneMark)
+            {
+                LayoutLanes();
+            }
+            if (!slot.hasLaneMark)
+            {
+                return;
+            }
+
+            var target = openingArrangementCentre + new Vector3(slot.laneMark.x, 0f, slot.laneMark.z);
+
+            // measure the RENDERED body, not the host: the clip bakes its
+            // opening offset inside the rig too, so the host alone lies
+            Vector3 body, footL, footR, clipRoot;
+            slot.member.MeasureRenderedPose(out body, out footL, out footR, out clipRoot);
+
+            var shiftX = target.x - body.x;
+            var shiftZ = target.z - body.z;
+            if (!(shiftX * shiftX + shiftZ * shiftZ > 1e-6f))
+            {
+                slot.evenRebased = true;
+                return;
+            }
+
+            slot.lastShown += new Vector3(shiftX, 0f, shiftZ);
+            PositioningDebugLog.Event(
+                (float)routineTime,
+                slot.slotGroup,
+                "even-open-rebase",
+                $"body=({body.x:F2},{body.z:F2}) -> row=({target.x:F2},{target.z:F2}) " +
+                $"shift=({shiftX:F2},{shiftZ:F2})");
+
+            // the anchor now carries her onto the row, so rewrite this frame's
+            // composed host to match instead of waiting a frame
+            var local = slot.member.Instance.transform.localPosition;
+            var authoredHost = new Vector3(
+                slot.lastShown.x - local.x,
+                slot.lastShown.y,
+                slot.lastShown.z - local.z);
+            slot.member.MoveSlot(slot.lastShown);
+            slot.member.transform.position = authoredHost;
+            slot.evenRebased = true;
         }
 
         /// <summary>
