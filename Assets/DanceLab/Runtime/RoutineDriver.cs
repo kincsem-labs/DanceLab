@@ -90,13 +90,14 @@ namespace DanceLab.Runtime
         public PlacementMode placementMode = PlacementMode.FixedLane;
 
         /// <summary>
-        /// Starts an authored (dynamic) rehearsal on the practice room's even
-        /// lane line instead of wherever each member's formation data opens
-        /// them. The choreography itself is untouched: every clip still rides
-        /// on top of this seed and held-key relocations still cut the same.
-        /// This only moves where the dance BEGINS.
+        /// Starts an authored (dynamic) rehearsal with all members lined up on
+        /// the practice room's even row — owner's settled opening rule: the
+        /// cast STARTS evenly lined up left-to-right, then simply does its
+        /// choreography from there. Raw position only; poses and clips are
+        /// untouched. Set DANCE_EVEN_OPENING=0 to get the concert's own
+        /// scattered authored opening back.
         /// </summary>
-        public bool evenOpeningLineup;
+        public bool evenOpeningLineup = true;
 
         /// <summary>Lateral spacing between lanes, in metres.</summary>
         public float laneSpacing = 2.2f;
@@ -137,6 +138,13 @@ namespace DanceLab.Runtime
 
         [Tooltip("Consecutive oversized root frames after which the demand counts as the clip's own travel and the hold releases, so a fast sample rate cannot latch the clamp onto one spot forever. A real snap is a one-frame event.")]
         public int sustainedDemandReleaseFrames = 4;
+
+        [Header("Rendered-frame continuity")]
+        [Tooltip("Largest horizontal move allowed between consecutive RENDERED frames (the delivered capture cadence). The teleport clamp judges every 60 Hz sub-step individually; an exemption window can swallow a whole burst of small steps that bundle into a visible one-frame hop (measured on 1050: raw root +0.56/-0.70 m in one 15 fps frame while host and correction stayed frozen). This guard measures the delivered cadence directly and sticks anyone above it.")]
+        public float renderedFrameMaxStep = 0.5f;
+
+        [Tooltip("Rendered frames a member may stay over the cap before the demand counts as choreography travel and the hold releases, mirroring sustainedDemandReleaseFrames. A real one-frame jump is a single-frame event.")]
+        public int renderedHoldReleaseFrames = 4;
 
         [Header("Placement anchor")]
         [Tooltip("Largest frame-local formation change the anchor follows. Anything bigger is a concert relocation and the dancer holds her place.")]
@@ -586,15 +594,33 @@ namespace DanceLab.Runtime
             public bool hasLastShown;
 
             /// <summary>
-            /// Experiment bookkeeping: whether this member's one-time even-row
-            /// rebase (DANCE_EVEN_OPENING) has been applied yet. The clip's own
-            /// root motion carries an opening offset baked into it, so seeding
-            /// the anchor alone only SHIFTS the scattered cluster; measuring
-            /// where she actually landed after the first pose and shifting the
-            /// anchor by exactly (row target - landed spot) forces her onto the
-            /// line whatever the clip carries.
+            /// Even-row opening bake bookkeeping (DANCE_EVEN_OPENING).
+            /// -1 = armed, not yet baked; &gt;0 = protection window remaining;
+            /// 0 = baked and released, never runs again. The bake folds the
+            /// clip's baked-in opening offset into ONE standing root correction
+            /// measured a single time; the pipeline re-adds that constant on
+            /// top of every future clip sample, so the body walks her
+            /// choreography starting FROM the row. The window that follows
+            /// re-asserts the stored held spot (a CONSTANT — nothing is
+            /// re-measured, so no feedback loop can form) to protect the
+            /// landing from the feet-and-facing plant. Measured defect this
+            /// replaces (1081 v4 servo): a per-frame RE-MEASURING servo wrote
+            /// the correction over and over; for the two widest openings
+            /// (left2 err 5.7 m, right2 err 6.5 m) the correction and the clip
+            /// root fed each other in a period-2 loop, and its 10-pose budget
+            /// ran out at exactly t=0.6 s, collapsing into 5.94 m / 7.04 m
+            /// one-frame teleports that latched for the rest of the song. The
+            /// accepted reference behaves the same way as this bake: one
+            /// constant correction standing unchanged for the whole song.
             /// </summary>
-            public bool evenRebased;
+            public int evenRowWindow = -1;
+
+            /// <summary>
+            /// The bind-root world spot the one-shot bake translated onto (the
+            /// constant the protection window re-asserts). Written once at
+            /// bake time; never re-measured.
+            /// </summary>
+            public Vector3 evenRowHeld;
 
             /// <summary>
             /// The composed root world position the member occupied right before a
@@ -682,6 +708,23 @@ namespace DanceLab.Runtime
 
             /// <summary>True once the lane yaw has been solved from the feet.</summary>
             public bool laneYawSolved;
+
+            /// <summary>
+            /// Rendered-frame continuity bookkeeping. The teleport clamp judges
+            /// every 60 Hz sub-step individually; an exemption window (seam
+            /// blend, clip switch) can swallow a whole burst, and the bundled
+            /// RENDERED frame then still shows a one-frame hop the viewer sees
+            /// as a jump (measured on 1050: raw root +0.56 / -0.70 m in one
+            /// 15 fps frame, host and correction frozen, vertical flat). These
+            /// fields judge the delivered cadence directly, on the rendered
+            /// body channel, after every placement writer has landed.
+            /// </summary>
+            public Vector2 rfBase;
+            public bool hasRfBase;
+            public int rfStreak;
+            /// <summary>Set when the concert's own held-key cut lands this frame: sanctioned relocation.</summary>
+            public bool rfCutFrame;
+            public bool rfLastVisible = true;
 
                         /// <summary>Finds the segment that covers the given routine time.</summary>
             public MotionSegment SegmentAt(double time, float hz, out double clipTime)
@@ -771,9 +814,17 @@ namespace DanceLab.Runtime
                 slot.hasSeamAnchor = false;
                 slot.seamAnchor = Vector3.zero;
 
-                // the even-row rebase is per routine, so a new concert gets a
-                // fresh one instead of inheriting the last cast's shift
-                slot.evenRebased = false;
+                // the rendered-frame continuity guard judges this routine's own
+                // cadence, so it starts unseeded: the first pose seeds the base
+                slot.hasRfBase = false;
+                slot.rfBase = Vector2.zero;
+                slot.rfStreak = 0;
+                slot.rfCutFrame = false;
+                slot.rfLastVisible = true;
+
+                // the even-row bake is per routine: -1 arms it for the first
+                // pose of the new concert so each song bakes onto its own row
+                slot.evenRowWindow = -1;
             }
 
             if (proxyA != null)
@@ -1175,6 +1226,13 @@ namespace DanceLab.Runtime
             PoseCutReason = string.Empty;
             poseCutReasons.Clear();
 
+            // the rendered-frame continuity guard judges sanctioned relocations
+            // per frame, so the cut flag starts cleared on every pose
+            foreach (var s in ensemble)
+            {
+                s.rfCutFrame = false;
+            }
+
             // an ensemble cast splits the single timeline across its own clips
             if (ensemble.Count > 0)
             {
@@ -1202,6 +1260,10 @@ namespace DanceLab.Runtime
                     if (FormationCutLandsNow(slot))
                     {
                         NoteFormationCut("held-key");
+                        // the concert's own held key is a sanctioned one-frame
+                        // relocation, so the rendered-frame continuity guard
+                        // lets this frame through instead of pinning her
+                        slot.rfCutFrame = true;
                     }
 
                     LogFormationCuts(slot);
@@ -1303,6 +1365,22 @@ namespace DanceLab.Runtime
                 LogHeldStages("posed");
                 RelaxOverlaps();
                 LogHeldStages("separated");
+
+                // RENDERED-FRAME CONTINUITY GUARD. The teleport clamp judges
+                // every sampling step individually, and its exemption windows
+                // (clip-switch seam blend, sustained-demand release, held-key
+                // cuts) can swallow a whole burst of steps. A clip with a baked
+                // locomotion artifact then delivers a one-frame horizontal hop
+                // at the CAPTURE cadence that nobody ever judged: measured on
+                // 1050, right1/right2 stepped 0.56 / 0.70 m in ONE 15 fps
+                // frame while host and correction stayed frozen and vertical
+                // did not move — the owner-visible "very obvious jump". This
+                // guard judges the delivered cadence directly, on the rendered
+                // body channel, after every placement writer has landed, and
+                // sticks anyone over the cap with the same standing-correction
+                // idiom as the clamp hold. Global by construction: it knows no
+                // song, no slot, no timestamp.
+                GuardRenderedFrameContinuity();
 
                 // one row per slot after every placement write has landed, so a
                 // teleport in the picture maps to the channel that wrote it
@@ -1985,25 +2063,69 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// One-time even-row rebase for DANCE_EVEN_OPENING. The composition
-        /// rule is world = anchor + the clip's own baked root contribution,
-        /// and every concert clip opens at a different place (measured on 1081:
-        /// left2's clip carries +4.4 m, right1's about -2.5 m), so seeding the
-        /// anchor with the lane mark only SHIFTS the scattered cluster instead
-        /// of putting anyone on the line. After the first composed pose this
-        /// measures where she actually rendered and shifts the anchor by
-        /// exactly (row target - landed spot), which cancels the clip's baked
-        /// opening whatever it is. From the next frame the choreography's own
-        /// drift rides on top of the row position. One rebase per member per
-        /// routine, logged as an EVENT so the log proves it ran.
+        /// Even-row opening servo for DANCE_EVEN_OPENING. Measured facts on
+        /// 1081 drove this design:
+        /// - world = anchor + the clip's own baked root contribution, and every
+        ///   concert clip opens somewhere else (left2 +4.4 m, right1 -2.5 m),
+        ///   so seeding the anchor alone only SHIFTED the scattered cluster;
+        /// - a ONE-SHOT correction lands the body on the row inside its own
+        ///   pose but a downstream writer (plant / separation / correction
+        ///   reset) undoes it before the frame ends — v5 settled back to the
+        ///   scattered opening with corr=(0,0).
+        /// A bounded per-frame servo cannot lose that race: every pose it reads
+        /// the RENDERED body, steers the anchor by exactly the residual onto
+        /// the row, cancels the clip's baked offset through the standing
+        /// correction channel (measured against the RAW root, so it is
+        /// idempotent and cannot feed back into the snap check), and registers
+        /// the spot in poseHeldThisFrame so the post-plant re-assert protects
+        /// it. Budget 10 poses, released early once within 2 cm: convergence in
+        /// one or two frames is the norm, and it can never latch.
         /// </summary>
         private void EvenOpeningRebase(EnsembleSlot slot)
         {
-            if (!evenOpeningLineup || slot.evenRebased || slot.member?.Instance == null)
+            if (!evenOpeningLineup || slot.member?.Instance == null)
             {
                 return;
             }
-
+            if (slot.evenRowWindow > 0)
+            {
+                // protection window: re-assert the STORED constant held spot so
+                // the feet-and-facing plant cannot shove the landing off the
+                // row. Nothing is re-measured here — a constant written once
+                // at bake time cannot feed back into an oscillation.
+                slot.evenRowWindow--;
+                if (slot.member.BindRoot != null)
+                {
+                    var hp = slot.member.BindRoot.position;
+                    var edx = slot.evenRowHeld.x - hp.x;
+                    var edz = slot.evenRowHeld.z - hp.z;
+                    if (edx * edx + edz * edz > 1e-8f)
+                    {
+                        slot.member.BindRoot.position =
+                            new Vector3(slot.evenRowHeld.x, hp.y, slot.evenRowHeld.z);
+                        slot.member.PrevRootWorldPos = slot.member.BindRoot.position;
+                        slot.member.HasPrevRootPos = true;
+                    }
+                }
+                if (slot.evenRowWindow == 0)
+                {
+                    PositioningDebugLog.Event(
+                        (float)routineTime,
+                        slot.slotGroup,
+                        "even-open-bake-done",
+                        $"held=({slot.evenRowHeld.x:F2},{slot.evenRowHeld.z:F2}) " +
+                        "standing correction carries her from the row onward");
+                }
+                return;
+            }
+            if (slot.evenRowWindow != -1)
+            {
+                // baked and released: the one standing correction alone carries
+                // her from the row for the rest of the song — exactly the
+                // accepted reference's shape (one constant correction standing
+                // unchanged for the whole song). Never re-run, never re-writen.
+                return;
+            }
             if (!slot.hasLaneMark)
             {
                 LayoutLanes();
@@ -2015,37 +2137,53 @@ namespace DanceLab.Runtime
 
             var target = openingArrangementCentre + new Vector3(slot.laneMark.x, 0f, slot.laneMark.z);
 
-            // measure the RENDERED body, not the host: the clip bakes its
-            // opening offset inside the rig too, so the host alone lies
-            Vector3 body, footL, footR, clipRoot;
-            slot.member.MeasureRenderedPose(out body, out footL, out footR, out clipRoot);
-
-            var shiftX = target.x - body.x;
-            var shiftZ = target.z - body.z;
-            if (!(shiftX * shiftX + shiftZ * shiftZ > 1e-6f))
+            if (slot.member.BindRoot != null)
             {
-                slot.evenRebased = true;
-                return;
+                // Compose against the CLIP'S OWN RAW ROOT DEMAND for this frame,
+                // never against the composed/held position. Measured defect this
+                // replaces (1048 seamguard capture): the bake used to measure the
+                // RENDERED body and write err = row - body as the standing
+                // correction, but the body it measured already carried whatever
+                // clamp hold the teleport check had applied moments earlier in
+                // the same frame (left2/right2: the clip's own baked opening step
+                // of 1.401 m was held, then the bake subtracted the held spot
+                // again). The pipeline re-adds the correction on top of every
+                // fresh clip sample, so the hold got double-counted: body landed
+                // at row - 1.4 m and STAYED there for the whole song — a silent
+                // one-frame pop outward of the finished even row.
+                //
+                // corr := row - raw(0) makes the composition exact by identity:
+                // body(0) = raw(0) + corr = row, and every future frame follows
+                // body(t) = row + (raw(t) - raw(0)) — the dancer walks her
+                // choreography starting FROM the row, with no measurement that a
+                // concurrent repair could contaminate. Written once, never
+                // rewritten: no feedback path exists (v4's per-frame re-measuring
+                // servo oscillated period-2 and collapsed into 5.94 m / 7.04 m
+                // teleports when its budget expired).
+                var rawNow = slot.member.LastSampledRawRoot;
+                var corr = new Vector3(target.x - rawNow.x, 0f, target.z - rawNow.z);
+                var moved = new Vector3(target.x, slot.member.BindRoot.position.y, target.z);
+                slot.member.BindRoot.position = moved;
+                slot.member.SetRootCorrection(corr);
+                slot.member.PrevRootWorldPos = moved;
+                slot.member.HasPrevRootPos = true;
+                slot.evenRowHeld = moved;
+                // Two frames of constant re-assert protect the landing from the
+                // feet-and-facing plant (the seam pin uses the same window);
+                // two frames of frozen travel at the idle opening is invisible.
+                slot.evenRowWindow = 2;
+                // registered so the post-plant re-assert restores THIS frame's
+                // translated spot as the last writer instead of letting the
+                // feet-and-facing plant shove her back off the row
+                poseHeldThisFrame[slot.member] = moved;
+
+                PositioningDebugLog.Event(
+                    (float)routineTime,
+                    slot.slotGroup,
+                    "even-open-bake",
+                    $"raw=({rawNow.x:F3},{rawNow.z:F3}) -> row=({target.x:F2},{target.z:F2}) " +
+                    $"corr=({corr.x:F2},{corr.z:F2}) held=({slot.evenRowHeld.x:F2},{slot.evenRowHeld.z:F2})");
             }
-
-            slot.lastShown += new Vector3(shiftX, 0f, shiftZ);
-            PositioningDebugLog.Event(
-                (float)routineTime,
-                slot.slotGroup,
-                "even-open-rebase",
-                $"body=({body.x:F2},{body.z:F2}) -> row=({target.x:F2},{target.z:F2}) " +
-                $"shift=({shiftX:F2},{shiftZ:F2})");
-
-            // the anchor now carries her onto the row, so rewrite this frame's
-            // composed host to match instead of waiting a frame
-            var local = slot.member.Instance.transform.localPosition;
-            var authoredHost = new Vector3(
-                slot.lastShown.x - local.x,
-                slot.lastShown.y,
-                slot.lastShown.z - local.z);
-            slot.member.MoveSlot(slot.lastShown);
-            slot.member.transform.position = authoredHost;
-            slot.evenRebased = true;
         }
 
         /// <summary>
@@ -2252,8 +2390,18 @@ namespace DanceLab.Runtime
 
                     // the game blends across a clip switch for half a second
                     // (UseSecondMotion), so a segment seam is not a snap: the root
-                    // jump at the switch is the blend, not locomotion to repair
-                    if (isNewClip)
+                    // jump at the switch is the blend, not locomotion to repair.
+                    // The routine's OWN first pose is not a switch — there is no
+                    // previous clip to blend from — yet isNewClip is true there
+                    // too (activeClip starts null). Opening the suspension window
+                    // on the first pose disarmed the teleport clamp for the whole
+                    // opening (measured on 1081 v8: left2's clip raw root jumps
+                    // 7.19 m at t=0.133, the suspended clamp let it ride straight
+                    // into the body, and she stranded at z=+7 for the rest of the
+                    // song). Same rule the seam anchor above already follows: a
+                    // discontinuous landing (first pose, seek, scrub, wrap) gets
+                    // no blend window.
+                    if (isNewClip && !discontinuous)
                     {
                         slot.member.HoldRootAcrossSeam();
                     }
@@ -2593,6 +2741,10 @@ namespace DanceLab.Runtime
             // composed position feeds every repair back into the next frame's
             // delta and latches the clamp onto one spot forever.
             var rawRootPos = member.BindRoot != null ? member.BindRoot.position : Vector3.zero;
+            // published for consumers that must compose against the clip's own
+            // demand (the even-row opening bake) rather than reverse-engineer it
+            // from the composed root minus the correction.
+            member.LastSampledRawRoot = rawRootPos;
 
             // a continuous clip switch pins the body where it stood: the
             // composed position captured right before the switch is re-applied
@@ -2867,6 +3019,108 @@ namespace DanceLab.Runtime
             // must not also negate the model scale, which stacks a second mirror
             // and turns asymmetric poses backwards
             member.Instance.transform.localScale = Vector3.one;
+        }
+
+        /// <summary>
+        /// RENDERED-FRAME CONTINUITY GUARD. The teleport clamp judges every
+        /// sampling step individually, and its exemption windows (clip-switch
+        /// seam blend, sustained-demand release, held-key cuts) can swallow a
+        /// whole burst of steps. A clip with baked locomotion then delivers a
+        /// one-frame horizontal hop at the CAPTURE cadence that nobody ever
+        /// judged: measured on 1050, right1/right2 stepped 0.56 / 0.70 m in ONE
+        /// rendered frame while host and correction stayed frozen and vertical
+        /// did not move — the owner-visible "very obvious jump". This guard
+        /// judges the delivered cadence directly and sticks anyone over the cap
+        /// with the same standing-correction idiom as the clamp hold: the
+        /// repair references the clip's RAW root, which no correction touches,
+        /// so the hold cannot feed back. Global by construction — it knows no
+        /// song, no slot, no timestamp.
+        /// </summary>
+        private void GuardRenderedFrameContinuity()
+        {
+            foreach (var slot in ensemble)
+            {
+                var member = slot?.member;
+                if (member?.BindRoot == null)
+                {
+                    continue;
+                }
+
+                var br = member.BindRoot.position;
+                var cur = new Vector2(br.x, br.z);
+
+                // sanctioned movements this guard must never fight:
+                // - first rendered frame (no previous spot to be continuous with)
+                // - a performer entering or leaving the concert's shot
+                // - the concert's own held-key cut landing this frame
+                // - this slot's seam PIN actively holding her: that pose path
+                //   returns early with the body written exactly onto the anchor,
+                //   so continuity there is guaranteed by construction. NOTE:
+                //   the game's seam BLEND COUNTER is deliberately NOT an
+                //   exemption — it keeps ticking after the pin released, and a
+                //   baked clip artifact inside that tail is exactly the hop this
+                //   guard exists to catch (measured on 1050 right2: 0.699 m one
+                //   rendered frame into a stale blend window).
+                // - a seek or wrap: anything larger than the playback step
+                var seeked = Math.Abs(routineTime - lastAppliedRoutineTime) > 0.1;
+                var visibilityChanged = slot.concertVisible != slot.rfLastVisible;
+                if (!slot.hasRfBase || visibilityChanged || seeked || slot.rfCutFrame ||
+                    (slot.hasSeamAnchor && slot.seamHoldFrames > 0))
+                {
+                    slot.rfBase = cur;
+                    slot.hasRfBase = true;
+                    slot.rfStreak = 0;
+                    slot.rfLastVisible = slot.concertVisible;
+                    continue;
+                }
+
+                var step = Vector2.Distance(slot.rfBase, cur);
+                if (step <= renderedFrameMaxStep)
+                {
+                    slot.rfBase = cur;
+                    slot.rfStreak = 0;
+                    slot.rfLastVisible = slot.concertVisible;
+                    continue;
+                }
+
+                slot.rfStreak++;
+                slot.rfLastVisible = slot.concertVisible;
+                var was = slot.rfBase;
+
+                if (slot.rfStreak >= renderedHoldReleaseFrames)
+                {
+                    // the demand has been oversized for consecutive rendered
+                    // frames: this is the clip carrying fast travel, not a snap.
+                    // let her go and re-seed on where she stands now.
+                    slot.rfBase = cur;
+                    PositioningDebugLog.Event(
+                        routineTime,
+                        slot.slotGroup,
+                        "rf-release",
+                        $"step={step:F3} streak={slot.rfStreak} at=({cur.x:F2},{cur.y:F2})");
+                    continue;
+                }
+
+                // isolated oversized hop: stick her where she stood, with the
+                // clamp hold's exact idiom — the repair references the clip's
+                // raw root (never touched by corrections, so it cannot latch),
+                // and the held spot is registered as the frame's last writer so
+                // the feet-and-facing plant cannot undo it.
+                var heldSnap = ClampMemberToRoom(member, new Vector3(was.x, br.y, was.y));
+                var correction = heldSnap - member.LastSampledRawRoot;
+                member.SetRootCorrection(correction);
+                member.BindRoot.position = heldSnap;
+                member.PrevRootWorldPos = heldSnap;
+                member.HasPrevRootPos = true;
+                poseHeldThisFrame[member] = heldSnap;
+                slot.rfBase = new Vector2(heldSnap.x, heldSnap.z);
+                PositioningDebugLog.Event(
+                    routineTime,
+                    slot.slotGroup,
+                    "rf-hold",
+                    $"step={step:F3} was=({was.x:F2},{was.y:F2}) " +
+                    $"held=({heldSnap.x:F2},{heldSnap.z:F2}) corr=({correction.x:F2},{correction.z:F2})");
+            }
         }
 
         /// <summary>

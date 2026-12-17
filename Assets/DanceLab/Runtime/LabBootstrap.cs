@@ -1007,6 +1007,13 @@ namespace DanceLab.Runtime
                 dynamicCeilingSeeded = false;
                 dynamicClearanceSeeded = false;
                 dynamicFramingHeld = false;
+
+                // the camera's settled state goes with it: the angle is
+                // re-seeded and re-locked on the new stretch, and the held
+                // zoom reference restarts from the new framing demand
+                dynamicPitchSeeded = false;
+                dynamicPitchLocked = false;
+                dynamicZoomSeeded = false;
             }
             else
             {
@@ -1160,71 +1167,66 @@ namespace DanceLab.Runtime
 
             var firstFrame = !dynamicCameraSeeded;
 
-            // the angle the camera is actually holding this frame, before
-            // any solver or follower touches it. the pitch follower is
-            // seeded from this, so it eases from the angle the camera
-            // really has rather than from the angle a solver had already
-            // overwritten.
-            var heldPitch = dynamicCameraPitch;
-
-            if (!dynamicPitchLocked)
+            // THE ANGLE IS SOLVED, THEN LIMITED — NEVER WRITTEN DIRECTLY.
+            //
+            // the solver reads the LIVE spread, so writing its result straight
+            // onto the camera lets every solver wiggle become an angle wiggle:
+            // measured on 1037, the pitch swung 8->22 degrees with eight
+            // direction reversals while the cast never reached the lock
+            // spread. the angle therefore travels through the bounded pitch
+            // follower on EVERY frame, locked or not: the solver moves the
+            // TARGET, and the follower's speed and acceleration caps bound how
+            // fast the picture can rotate. that is the owner's "limit on the
+            // angle change", applied globally to every concert.
+            var tanVertical0 = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
+            var rise = Mathf.Max(0f, cameraHeight - dynamicAimHeight);
+            var pitch = 0f;
+            for (var i = 0; i < 8; i++)
             {
-                // the pitch is chosen once, so the locked angle stays locked for
-                // the whole concert. it is the angle that puts the camera at
-                // the room's standing height over the distance the framing
-                // needs.
-                //
-                // the distance depends on the pitch and the pitch depends on
-                // the distance, so it is solved by substitution: the height the
-                // camera rises above its aim point divided by the distance it
-                // sits back is the tangent of the pitch, and the distance that
-                // makes a body fill the target fraction of the frame depends
-                // on the cosine of that pitch.
-                var tanVertical0 = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
-                var rise = Mathf.Max(0f, cameraHeight - dynamicAimHeight);
-                var pitch = 0f;
-                for (var i = 0; i < 8; i++)
-                {
-                    var projected = bodyHeight * Mathf.Cos(pitch);
-                    var solved = bodyHeight > 0f
-                        ? projected / (dynamicBodyHeightFraction * 2f * tanVertical0)
-                        : 4f;
-                    pitch = Mathf.Atan2(rise, Mathf.Max(1f, solved));
-                }
-
-                // a cast that is spread deep into the stage cannot be held at
-                // the framing size from a steep angle, because the steep angle
-                // foreshortens the depth away. the pitch is solved for the
-                // spread the cast actually has, and it stays fixed for the
-                // whole concert so the horizon does not move.
-                //
-                // the concert opens with one performer on the stage and the
-                // rest walk on, so the angle cannot be solved on the first
-                // frame: the cast has no spread yet and the solver would pick
-                // the steepest angle for a solo shot. the angle is solved once
-                // the cast has assembled, and it is held from then on.
-                var solvedSpreadPitch = SolveSpreadPitch(bodyHeight, tanVertical0, rise);
-                if (solvedSpreadPitch > 0f)
-                {
-                    pitch = solvedSpreadPitch;
-                }
-
-                dynamicCameraPitch = pitch;
-
+                var projected = bodyHeight * Mathf.Cos(pitch);
+                var solved = bodyHeight > 0f
+                    ? projected / (dynamicBodyHeightFraction * 2f * tanVertical0)
+                    : 4f;
+                pitch = Mathf.Atan2(rise, Mathf.Max(1f, solved));
             }
 
-            if (!dynamicPitchLocked)
+            // a cast that is spread deep into the stage cannot be held at
+            // the framing size from a steep angle, because the steep angle
+            // foreshortens the depth away. the pitch is solved for the
+            // spread the cast actually has.
+            var solvedSpreadPitch = SolveSpreadPitch(bodyHeight, tanVertical0, rise);
+            if (solvedSpreadPitch > 0f)
             {
-                // the concert opens with a couple of performers and the rest
-                // walk on, so the angle cannot be settled on the first frame:
-                // the cast has no spread yet and the solver would pick the
-                // steepest angle for a solo shot.
-                //
-                // the angle is settled once the cast has spread out, and it
-                // is held from then on, which is what keeps the horizon from
-                // moving. the spread the solver reads is the widest the cast
-                // has reached so far, because the concert's widest formation
-                // is the one the shot has to be able to hold.
+                pitch = solvedSpreadPitch;
+            }
+
+            if (!dynamicPitchSeeded)
+            {
+                // the first frame seeds the angle directly: there is no prior
+                // angle to ease from, and the framing solvers below need a
+                // real angle this frame. seeding through the follower's own
+                // position keeps the ease continuous from here on.
+                dynamicCameraPitch = pitch;
+                dynamicPitchTarget = pitch;
+                pitchFollower.Seed(pitch);
+                dynamicPitchSeeded = true;
+            }
+            else if (!dynamicPitchLocked)
+            {
+                // pre-lock: the target tracks the solver every frame, but the
+                // angle itself only MOVES through the bounded follower below,
+                // so a swinging solver produces a swinging TARGET and a
+                // rate-limited angle — not a swinging camera.
+                dynamicPitchTarget = pitch;
+
+                // the lock is the concert's own widest-formation gate as
+                // before, PLUS a time-based fallback: a cast that never
+                // reaches the lock spread (a duet that keeps dancing within
+                // it) still SETTLES its angle instead of letting the solver
+                // chase the live spread for the whole song. after the delay
+                // the current solve is frozen and held like every other
+                // concert's angle.
+                var spreadGateOpen = false;
                 var spreadPlaces = new List<Vector3>();
                 driver.CollectLivePlaces(spreadPlaces);
                 if (spreadPlaces.Count >= 2)
@@ -1240,39 +1242,26 @@ namespace DanceLab.Runtime
                         }
                     }
 
-                    if (spreadX >= dynamicPitchLockSpread || spreadZ >= dynamicPitchLockSpread)
-                    {
-                        var spreadTanVertical = Mathf.Tan(dynamicFieldOfView * 0.5f * Mathf.Deg2Rad);
-                        var spreadRise = Mathf.Max(0f, cameraHeight - dynamicAimHeight);
-                        var solved = SolveSpreadPitch(bodyHeight, spreadTanVertical, spreadRise);
-                        if (solved > 0f)
-                        {
-                            // the angle is settled once and then HELD, so the
-                            // horizon does not move. the lock used to snap the
-                            // angle from 37.6 degrees to 8 degrees in a single
-                            // frame when the cast spread, and a camera that
-                            // rotates 30 degrees in one frame is a cut no
-                            // amount of dolly damping can hide: the whole
-                            // picture swings and the tracked floor moves 18
-                            // pixels in that frame.
-                            //
-                            // so the angle eases into its locked value through
-                            // the same second-order follower the dolly uses.
-                            // the yaw and roll stay locked at zero, and the
-                            // angle still ends up exactly where the solver
-                            // put it.
-                            dynamicPitchTarget = solved;
-                            pitchFollower.Seed(heldPitch);
-                            dynamicPitchLocked = true;
-                        }
-                    }
+                    spreadGateOpen = spreadX >= dynamicPitchLockSpread || spreadZ >= dynamicPitchLockSpread;
+                }
+
+                if ((spreadGateOpen || songTime >= dynamicPitchLockDelay) && solvedSpreadPitch > 0f)
+                {
+                    // the angle is settled once and then HELD, so the horizon
+                    // does not move. the target freezes at the current solve
+                    // and the follower eases onto it; the yaw and roll stay
+                    // locked at zero, and the angle still ends up exactly
+                    // where the solver put it.
+                    dynamicPitchTarget = pitch;
+                    dynamicPitchLocked = true;
                 }
             }
 
-            // the locked angle is eased into by the pitch follower, so the
-            // camera's rotation is as continuous as its dolly. the follower's
+            // the angle is eased by the pitch follower on EVERY frame, so the
+            // camera's rotation is as continuous as its dolly whether the
+            // angle is locked or still tracking the solver. the follower's
             // speed and acceleration caps bound the swing.
-            if (dynamicPitchLocked)
+            if (dynamicPitchSeeded)
             {
                 pitchFollower.response = dynamicPitchResponse;
                 pitchFollower.maxSpeed = dynamicPitchMaxSpeed;
@@ -1522,6 +1511,41 @@ namespace DanceLab.Runtime
             distance = Mathf.Max(distance, dynamicClearanceFloor);
             var solvedDistance = distance;
 
+            // THE SOFT TARGET GOES THROUGH THE EXPONENTIAL DEADBAND.
+            //
+            // every hard guarantee is already carried by the containment
+            // floor below — it takes the max of the raw fit, the readable
+            // distance and the clearance, and it ASCENDS unimpeded, so no
+            // shaping here can crop anyone or clip the near edge. what the
+            // shaping changes is only how eagerly the lens chases the
+            // aesthetic framing: the reference glides toward the live
+            // demand with an exponential time constant, and demands inside
+            // the deadband around it are rejected outright. the shot is
+            // therefore mostly static through pose churn, and a genuinely
+            // large sustained change passes through minus the rejected
+            // part.
+            if (!dynamicZoomSeeded)
+            {
+                dynamicZoomAnchor = solvedDistance;
+                dynamicZoomSeeded = true;
+            }
+            else if (cameraFollowStep > 0f)
+            {
+                var glide = 1f - Mathf.Exp(-cameraFollowStep / dynamicZoomTau);
+                dynamicZoomAnchor += (solvedDistance - dynamicZoomAnchor) * glide;
+            }
+
+            var zoomDemand = solvedDistance - dynamicZoomAnchor;
+            if (Mathf.Abs(zoomDemand) > dynamicZoomDeadband)
+            {
+                distance = dynamicZoomAnchor +
+                           Mathf.Sign(zoomDemand) * (Mathf.Abs(zoomDemand) - dynamicZoomDeadband);
+            }
+            else
+            {
+                distance = dynamicZoomAnchor;
+            }
+
             // the distance is followed by a second-order follower with
             // symmetric speed and acceleration caps. the old damping moved
             // away at four times the move-in rate, which made the camera lunge
@@ -1585,7 +1609,21 @@ namespace DanceLab.Runtime
                     // directions: a faster retreat than the return made the
                     // lens lunge out and crawl back, which read as a
                     // reaction rather than a glide.
+                    // ASCENT IS UNIMPEDATED: the floor climbs to any rise in
+                    // the constraint at the constraint's own rate, so nobody
+                    // is ever cropped and the near edge is never clipped.
+                    // DESCENT IS BANTED: a narrowing smaller than the descent
+                    // band does not move the floor at all, so a constraint
+                    // that wiggles cannot pump the lens back and forth
+                    // through the floor. only a sustained narrowing of at
+                    // least one band starts the floor coming down, and it
+                    // errs wide, which is always the safe side.
                     var floorDelta = containmentFloor - dynamicCeilingFloor;
+                    if (floorDelta < 0f && floorDelta > -dynamicZoomDescentBand)
+                    {
+                        floorDelta = 0f;
+                    }
+
                     var floorRate = cameraFollowStep > 0f ? floorDelta / cameraFollowStep : 0f;
                     var floorStep = cameraFollowStep * Mathf.Min(
                         Mathf.Abs(floorRate), dynamicCeilingMaxSpeed);
@@ -2477,11 +2515,62 @@ namespace DanceLab.Runtime
         private float dynamicCameraPitch;
 
         // the locked angle is settled once the cast has assembled, and it
-        // holds for the rest of the concert
+        // holds for the rest of the concert. the solver runs every frame and
+        // moves the TARGET; only the bounded follower ever writes the camera's
+        // actual angle, so a swinging solver produces a rate-limited ease
+        // instead of a cut.
         private bool dynamicPitchLocked;
         private float dynamicPitchTarget;
         private readonly CameraFollower pitchFollower = new CameraFollower();
         private bool dynamicCameraSeeded;
+
+        // the angle's first-frame seed. false until the opening solve lands.
+        private bool dynamicPitchSeeded;
+
+        // seconds before the pitch settles when the cast never reaches the
+        // lock spread — the duet case that free-swinged for 60 s on 1037
+        // while the gate waited for a spread it never got.
+        private static float dynamicPitchLockDelay = EnvFloat("DANCE_CAM_PITCH_LOCK_DELAY_S", 8f);
+
+        // --- EXPONENTIAL ZOOM SHAPING -------------------------------------
+        //
+        // the framing demand is followed LINEARLY today: every wiggle of the
+        // cast's spread moves the lens one-for-one, so pose churn reads as
+        // the camera constantly zooming in and out. the owner's rule:
+        // mostly static unless someone gets REALLY close to leaving the
+        // shot — the response to a small change should be exponential,
+        // effectively nil, and only a genuinely large sustained change may
+        // move the lens.
+        //
+        // three parts, all on the shared dynamic camera, no song specifics:
+        //
+        // 1. the soft target passes through a deadband around a held
+        //    reference, and the reference itself only glides toward the
+        //    demand with an exponential time constant. jitter inside the
+        //    band is rejected outright — the shot holds still — while
+        //    sustained drift is absorbed by the slow glide instead of
+        //    frame-for-frame tracking.
+        // 2. the containment floor ASCENDS at the constraint's own rate
+        //    exactly as before (nobody is ever cropped), but it only
+        //    DESCENDS once the cast has really narrowed by the descent
+        //    band, so a fluctuating constraint cannot pump the lens back
+        //    and forth through the floor either.
+        // 3. being further back than the demand is always safe — the bodies
+        //    read smaller but stay in frame — so every rejected correction
+        //    errs on the wide side, never the cropped side.
+        private static float dynamicZoomDeadband = EnvFloat("DANCE_CAM_ZOOM_DEADBAND_M", 1.5f);
+
+        /// <summary>Time constant of the exponential glide of the held
+        /// zoom reference toward the live demand, in seconds.</summary>
+        private static float dynamicZoomTau = EnvFloat("DANCE_CAM_ZOOM_TAU_S", 2.5f);
+
+        /// <summary>The narrowing the containment floor must see before it
+        /// contracts. metres below the held floor.</summary>
+        private static float dynamicZoomDescentBand = EnvFloat("DANCE_CAM_ZOOM_DESCENT_BAND_M", 0.6f);
+
+        // the framing the camera is currently holding between corrections.
+        private bool dynamicZoomSeeded;
+        private float dynamicZoomAnchor = 12f;
 
         /// <summary>The lens the dynamic camera frames the cast with.</summary>
         private static float dynamicFieldOfView = EnvFloat("DANCE_CAM_FOV", 40f);
@@ -3288,16 +3377,19 @@ namespace DanceLab.Runtime
                 roomPoseBaseline = driver.PoseCount;
             }
 
-            // DANCE_EVEN_OPENING=1 is the experiment: a dynamic (authored-track)
-            // rehearsal opens with all five members on the practice room's even
-            // lane line — the same lineup static mode holds — and only then let
-            // the choreography carry them. Default stays off so approved weight2
-            // captures are unaffected. Read here, before the centring offset is
-            // computed, so the seed respects it.
+            // The even-row opening is now the SETTLED rule for dynamic mode:
+            // everyone starts evenly lined up left-to-right, then simply does
+            // its choreography from there. DANCE_EVEN_OPENING=0 turns it back
+            // off to the concert's own scattered authored opening. Read here,
+            // before the centring offset is computed, so the seed respects it.
             var evenEnv = System.Environment.GetEnvironmentVariable("DANCE_EVEN_OPENING");
-            if (!string.IsNullOrEmpty(evenEnv) && evenEnv.Trim() == "1")
+            if (!string.IsNullOrEmpty(evenEnv))
             {
-                driver.evenOpeningLineup = true;
+                var loweredEven = evenEnv.Trim().ToLowerInvariant();
+                if (loweredEven == "0" || loweredEven == "off" || loweredEven == "false")
+                {
+                    driver.evenOpeningLineup = false;
+                }
             }
 
             // the concert's opening arrangement is put at the room's own centre,
