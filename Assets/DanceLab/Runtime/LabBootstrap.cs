@@ -6101,6 +6101,10 @@ namespace DanceLab.Runtime
                 }
                 else if (probeSpamWait > 0)
                 {
+                    // work-drain like the seek machine: idle frames apply no
+                    // pose while paused, so the settle window must re-apply
+                    // the identical time or the read lands mid-convergence
+                    driver.StepTo(driver.RoutineTime);
                     probeSpamWait--;
                 }
                 else if (!probeSpamSettleLogging)

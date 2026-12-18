@@ -1158,14 +1158,14 @@ namespace DanceLab.Runtime
                 var anchored = slot.hasLastShown
                     ? $"{slot.lastShown.x:F3},{slot.lastShown.z:F3}"
                     : "none";
-                var headTag = $"[anchored={anchored}][corr={corr.x:F3},{corr.z:F3}]";
+                var headTag = $"[anchored={anchored}][corr={corr.x:F4},{corr.z:F4}]";
                 if (placementMode == PlacementMode.FixedLane && slot.hasLaneMark)
                 {
                     // the lane rule's own output: mark plus the walk the clip
                     // carries from the start, on the room's floor line
                     var mark = slot.laneMark + slot.member.TravelFromStart;
                     var laneClamped = ClampToDanceRoom(new Vector3(mark.x, 0f, mark.z));
-                    text = $"{slot.slotGroup ?? "?"}=({laneClamped.x:F3},{laneClamped.z:F3}){headTag}";
+                    text = $"{slot.slotGroup ?? "?"}=({laneClamped.x:F4},{laneClamped.z:F4}){headTag}";
                 }
                 else
                 {
@@ -1188,7 +1188,7 @@ namespace DanceLab.Runtime
                     }
 
                     var clamped = ClampToDanceRoom(world);
-                    text = $"{slot.slotGroup ?? "?"}=({clamped.x:F3},{clamped.z:F3}){headTag}";
+                    text = $"{slot.slotGroup ?? "?"}=({clamped.x:F4},{clamped.z:F4}){headTag}";
                 }
 
                 rows.Add(text);

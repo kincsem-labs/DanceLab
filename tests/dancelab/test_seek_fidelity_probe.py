@@ -52,13 +52,32 @@ def _parse_rendered(blob):
     return out
 
 
+def _split_records(blob):
+    """Split pred blob on ';' separators that sit OUTSIDE brackets --
+    rows carry nested [tag=a,b][tag=c,d] so a naive split corrupts them."""
+    recs, depth, cur = [], 0, []
+    for ch in blob:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth = max(0, depth - 1)
+        if ch == ";" and depth == 0:
+            recs.append("".join(cur)); cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        recs.append(tail)
+    return recs
+
+
 def _parse_pred(blob):
     """-> {group: (refx, refz)} where ref = predicted + corr.
 
     Row shape: name=(px,pz)[anchored=ax,az][corr=cx,cz]  (tags optional).
     """
     out = {}
-    for part in blob.split("]"):
+    for part in _split_records(blob):
         part = part.strip()
         if not part or "=" not in part:
             continue
@@ -179,7 +198,7 @@ def _synth_line(t, mode, dz=0.0, pred_ok=True):
                        ("right2", 4.4, 0.75, 0.0)]:
         slots.append(f"{g}=({x:.4f},{y:.4f},{z + dz:.4f})")
         if pred_ok:
-            preds.append(f"{g}=({x:.4f},{z:.4f})[anchored={x:.3f},{z:.3f}][corr=0.000,0.000]")
+            preds.append(f"{g}=({x:.4f},{z:.4f})[anchored={x:.4f},{z:.4f}][corr=0.0000,0.0000];")
     p = f" pred=({''.join(preds)})" if pred_ok else ""
     return f"[seekprobe] t={t:.2f} pass={mode} act={t:.2f} rendered=({';'.join(slots)}){p}"
 
