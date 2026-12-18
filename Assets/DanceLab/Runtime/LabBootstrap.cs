@@ -12,8 +12,68 @@ namespace DanceLab.Runtime
         public RoutineDriver driver;
         public Camera labCamera;
 
-        /// <summary>Scroll-wheel zoom factor; 1 is the auto-framed view.</summary>
+        /// <summary>
+        /// Scroll-wheel zoom factor; 1 is the auto-framed view. Reached with
+        /// SHIFT+wheel: the plain wheel now tilts the screen instead (see
+        /// screenTiltPitchDeg), and this keeps the historic pull-in/pull-out
+        /// for captures and for learners who want it.
+        /// </summary>
         public float zoomFactor = 1f;
+
+        /// <summary>
+        /// Persistent screen tilt: a pitch elevation in degrees applied ON TOP
+        /// of whichever framing mode is active, so the dance can be viewed from
+        /// above, level, or slightly under. Bound to the plain mouse wheel and
+        /// clamped to the band below; it survives camera mode switches and
+        /// DANCE_TILT seeds it at startup.
+        /// </summary>
+        private float screenTiltPitchDeg;
+
+        /// <summary>The tilt band the wheel may dial in, in degrees.</summary>
+        private const float kMinScreenTiltDeg = -5f;
+        private const float kMaxScreenTiltDeg = 80f;
+
+        /// <summary>
+        /// Geometry guards on the tilted POSE, wider than the wheel band so a
+        /// mode's own native elevation plus tilt can sit anywhere sensible:
+        /// never past the zenith (where LookAt degenerates), never far under.
+        /// </summary>
+        private const float kScreenTiltFloorDeg = -20f;
+        private const float kScreenTiltCeilDeg = 88f;
+
+        /// <summary>Degrees of tilt per scroll-wheel unit (one notch is about
+        /// 0.1 of an axis unit, so the default lands near 3 degrees per notch
+        /// and the whole band takes roughly 28 notches).</summary>
+        private static readonly float tiltWheelDegrees = EnvFloat("DANCE_TILT_WHEEL_DEG", 30f);
+
+        // --- free camera ---------------------------------------------------
+        // the user's own viewpoint: spherical coordinates around the cast's
+        // centre, seeded from the live camera pose on entry so the hand-off
+        // never snaps, and never fought by an auto-fit.
+        private float freeYawDeg;
+        private float freePitchDeg;
+        private float freeDistance;
+        private bool freeSeeded;
+        private bool freeDragging;
+        private Vector2 freeLastMouse;
+        private const float kFreeDragDegreesPerPixel = 0.15f;
+        private const float kFreeMinDistance = 2f;
+        private const float kFreeMaxDistance = 60f;
+
+        /// <summary>Metres the free orbit dollies per scroll-wheel unit with
+        /// Shift held: one notch (about 0.1 of an axis unit) moves the lens
+        /// roughly 0.4 m, which spans the practice room in a few dozen
+        /// notches.</summary>
+        private const float kFreeDollyMetresPerWheelUnit = 4f;
+
+        /// <summary>The shallowest the free orbit may dip below the cast's own
+        /// level: enough for the owner's "under-ish" view, short of flipping
+        /// under the floor.</summary>
+        private const float kFreeMinPitchDeg = -10f;
+
+        /// <summary>The steepest the free orbit may climb: short of the zenith,
+        /// where the orbit's up vector degenerates.</summary>
+        private const float kFreeMaxPitchDeg = 85f;
 
         /// <summary>
         /// How far above the floor the fixed practice camera sits. The raised
@@ -64,6 +124,14 @@ namespace DanceLab.Runtime
             /// formation movement is visible and the camera follows the group.
             /// </summary>
             Dynamic,
+
+            /// <summary>
+            /// The user's own viewpoint. Mouse-drag orbits around the cast's
+            /// centre; nothing auto-fits while this mode runs. Entering from
+            /// any other mode seeds the orbit from the current camera pose, so
+            /// the hand-off does not snap.
+            /// </summary>
+            Free,
         }
 
         // the settled product default is the dynamic cast-following framing;
@@ -72,6 +140,14 @@ namespace DanceLab.Runtime
 
         /// <summary>The point the camera frames, which is the dance room's centre.</summary>
         private Vector3 cameraFocus = Vector3.zero;
+
+        /// <summary>
+        /// The point the active framing actually aims the lens at, written by
+        /// every framing path. The screen tilt orbits the camera around it, so
+        /// the pivot has to be the real aim point and not the room-centre proxy
+        /// (the dynamic camera's aim follows the cast while cameraFocus lags).
+        /// </summary>
+        private Vector3 cameraAimPoint = new Vector3(0f, 0.9f, 0f);
 
         /// <summary>True while a deterministic capture owns the camera framing.</summary>
         public bool cameraOwnedByCapture;
@@ -893,7 +969,9 @@ namespace DanceLab.Runtime
                 // height fixed, so the horizon never tilts under the dancer
                 labCamera.transform.position =
                     new Vector3(focusX, 1.6f, focusZ + distance);
-                labCamera.transform.LookAt(new Vector3(focusX, 1.0f, focusZ));
+                cameraAimPoint = new Vector3(focusX, 1.0f, focusZ);
+                labCamera.transform.LookAt(cameraAimPoint);
+                ApplyScreenTilt();
                 RefreshRoomBounds();
                 return;
             }
@@ -917,14 +995,192 @@ namespace DanceLab.Runtime
                 fit /= Mathf.Max(0.35f, zoomFactor);
                 labCamera.transform.position =
                     new Vector3(focusX, cameraHeight, focusZ + fit);
-                labCamera.transform.LookAt(new Vector3(focusX, 0.9f, focusZ));
+                cameraAimPoint = new Vector3(focusX, 0.9f, focusZ);
+                labCamera.transform.LookAt(cameraAimPoint);
+                ApplyScreenTilt();
                 RefreshRoomBounds();
                 return;
             }
 
 
             labCamera.transform.position = focus - heading * distance + new Vector3(0f, 0.45f, 0f);
-            labCamera.transform.LookAt(focus);
+            cameraAimPoint = focus;
+            labCamera.transform.LookAt(cameraAimPoint);
+            ApplyScreenTilt();
+            RefreshRoomBounds();
+        }
+
+        /// <summary>
+        /// Applies the persistent screen tilt: orbits the camera around the aim
+        /// point it was just framed on, raising (positive tilt) or lowering
+        /// (negative) the view elevation by the dialled-in offset while the
+        /// azimuth and the distance to the pivot stay put. Every framing writer
+        /// calls this after placing its native pose, so the tilt stacks ON TOP
+        /// of whichever mode is active and survives mode switches: the offset
+        /// itself is mode-independent state. A zero tilt is a no-op, so builds
+        /// and captures that never dial one render exactly as before.
+        /// </summary>
+        private void ApplyScreenTilt()
+        {
+            if (labCamera == null || Mathf.Abs(screenTiltPitchDeg) < 0.001f)
+            {
+                return;
+            }
+
+            var pivot = cameraAimPoint;
+            var offset = labCamera.transform.position - pivot;
+            var radius = offset.magnitude;
+            if (radius < 0.05f)
+            {
+                // the camera sits on its own pivot: there is nothing to orbit
+                return;
+            }
+
+            var flat = new Vector3(offset.x, 0f, offset.z);
+            var flatLength = flat.magnitude;
+            var elevation = flatLength > 0.0001f
+                ? Mathf.Atan2(offset.y, flatLength) * Mathf.Rad2Deg
+                : 90f;
+            var azimuth = flatLength > 0.0001f ? Mathf.Atan2(flat.x, flat.z) : 0f;
+
+            // the wheel band caps the offset itself, but the composed elevation
+            // can still run past the poles once a mode's native angle is added,
+            // so the POSE is guarded here: never at or past the zenith, where
+            // LookAt degenerates against the world up, and never far below it.
+            var tilted = Mathf.Clamp(
+                elevation + screenTiltPitchDeg, kScreenTiltFloorDeg, kScreenTiltCeilDeg);
+
+            var tiltRad = tilted * Mathf.Deg2Rad;
+            var horizontal = radius * Mathf.Cos(tiltRad);
+            labCamera.transform.position = pivot + new Vector3(
+                Mathf.Sin(azimuth) * horizontal,
+                radius * Mathf.Sin(tiltRad),
+                Mathf.Cos(azimuth) * horizontal);
+            labCamera.transform.LookAt(pivot);
+        }
+
+        /// <summary>
+        /// The centre of the rendered cast: the mean of every visible
+        /// performer's own centre (her hip, which holds still through turns).
+        /// This is what the free orbit circles, so the view follows the group
+        /// without ever solving a framing of its own.
+        /// </summary>
+        private Vector3 CastCentroid()
+        {
+            var sum = Vector3.zero;
+            var count = 0;
+            if (driver != null)
+            {
+                foreach (var slot in driver.ensemble)
+                {
+                    if (slot.member?.Instance == null || !slot.visible)
+                    {
+                        continue;
+                    }
+
+                    sum += slot.member.CoreCentre;
+                    count++;
+                }
+            }
+
+            if (count == 0)
+            {
+                return cameraFocus + new Vector3(0f, 0.9f, 0f);
+            }
+
+            return sum / count;
+        }
+
+        /// <summary>
+        /// Derives the free orbit's spherical coordinates from the camera's
+        /// live pose around the given centre, so entering free mode places the
+        /// lens exactly where the outgoing framing left it. The persistent tilt
+        /// is subtracted from the seeded pitch, because the free view folds it
+        /// back in every frame: seeded pitch + tilt reproduces the hand-off
+        /// elevation exactly, which is what keeps the transition snap-free.
+        /// </summary>
+        private void SeedFreeOrbit(Vector3 centroid)
+        {
+            var offset = labCamera.transform.position - centroid;
+            var radius = offset.magnitude;
+            if (radius < 0.05f)
+            {
+                // degenerate pose (the lens sits on its own centre): fall back
+                // to the room's settled frontal view
+                freeDistance = 8f;
+                freeYawDeg = 0f;
+                freePitchDeg = Mathf.Clamp(20f - screenTiltPitchDeg, kFreeMinPitchDeg, kFreeMaxPitchDeg);
+                freeSeeded = true;
+                return;
+            }
+
+            freeDistance = Mathf.Clamp(radius, kFreeMinDistance, kFreeMaxDistance);
+            freeYawDeg = Mathf.Atan2(offset.x, offset.z) * Mathf.Rad2Deg;
+            freePitchDeg = Mathf.Asin(Mathf.Clamp(offset.y / radius, -1f, 1f)) * Mathf.Rad2Deg;
+            freePitchDeg = Mathf.Clamp(
+                freePitchDeg - screenTiltPitchDeg, kFreeMinPitchDeg, kFreeMaxPitchDeg);
+            freeSeeded = true;
+        }
+
+        /// <summary>
+        /// The free view: a spherical orbit the player steers herself. Left-drag
+        /// swings yaw and pitch around the cast's centre; the wheel keeps
+        /// tilting (folded into the orbit's elevation, so it never double-counts
+        /// with the seeded pitch); Shift+wheel dollies the orbit radius. Nothing
+        /// here auto-fits: the distance, angles and centre offsets belong to the
+        /// player for as long as the mode runs.
+        /// </summary>
+        private void UpdateFreeCamera()
+        {
+            if (labCamera == null)
+            {
+                return;
+            }
+
+            var centroid = CastCentroid();
+            if (!freeSeeded)
+            {
+                SeedFreeOrbit(centroid);
+            }
+
+            if (Input.GetMouseButtonDown(0))
+            {
+                freeDragging = true;
+                freeLastMouse = Input.mousePosition;
+            }
+
+            if (freeDragging)
+            {
+                if (Input.GetMouseButton(0))
+                {
+                    var now = Input.mousePosition;
+                    var delta = new Vector2(now.x - freeLastMouse.x, now.y - freeLastMouse.y);
+                    freeLastMouse = now;
+                    freeYawDeg += delta.x * kFreeDragDegreesPerPixel;
+                    freePitchDeg = Mathf.Clamp(
+                        freePitchDeg + delta.y * kFreeDragDegreesPerPixel,
+                        kFreeMinPitchDeg, kFreeMaxPitchDeg);
+                }
+                else
+                {
+                    freeDragging = false;
+                }
+            }
+
+            // the persistent tilt rides ON TOP of the orbit's own elevation, and
+            // the composed angle is guarded short of the poles where LookAt
+            // degenerates against the world up
+            var elevation = Mathf.Clamp(
+                freePitchDeg + screenTiltPitchDeg, kScreenTiltFloorDeg, kScreenTiltCeilDeg);
+            var elevationRad = elevation * Mathf.Deg2Rad;
+            var yawRad = freeYawDeg * Mathf.Deg2Rad;
+            var horizontal = Mathf.Cos(elevationRad) * freeDistance;
+            labCamera.transform.position = centroid + new Vector3(
+                Mathf.Sin(yawRad) * horizontal,
+                Mathf.Sin(elevationRad) * freeDistance,
+                Mathf.Cos(yawRad) * horizontal);
+            cameraAimPoint = centroid;
+            labCamera.transform.LookAt(cameraAimPoint);
             RefreshRoomBounds();
         }
 
@@ -935,6 +1191,13 @@ namespace DanceLab.Runtime
         /// </summary>
         public void RefreshCameraFraming()
         {
+            // the free view belongs to the player: a deterministic capture
+            // never re-frames it, it holds the orbit it was left in
+            if (cameraMode == CameraMode.Free)
+            {
+                return;
+            }
+
             if (cameraMode == CameraMode.Dynamic)
             {
                 AimCameraDynamically();
@@ -1661,6 +1924,8 @@ namespace DanceLab.Runtime
 
             labCamera.transform.position = position;
             labCamera.transform.rotation = Quaternion.LookRotation(-ray, Vector3.up);
+            cameraAimPoint = focus;
+            ApplyScreenTilt();
             cameraFocus = new Vector3(focusX, 0f, focusZ);
             RefreshRoomBounds();
 
@@ -3573,7 +3838,8 @@ namespace DanceLab.Runtime
             driver.ComputeRoomCentringOffset();
 
             // DANCE_CAM selects the framing: static holds a fixed frontal view,
-            // lockpan pans with the cast, concert films the stage as recorded
+            // dynamic follows the group, lockpan pans with the cast, concert
+            // films the stage as recorded, free hands the view to the player
             var camEnv = System.Environment.GetEnvironmentVariable("DANCE_CAM");
             if (!string.IsNullOrEmpty(camEnv))
             {
@@ -3586,6 +3852,10 @@ namespace DanceLab.Runtime
                 {
                     cameraMode = CameraMode.Concert;
                 }
+                else if (lowered == "free")
+                {
+                    cameraMode = CameraMode.Free;
+                }
                 else if (lowered == "dynamic")
                 {
                     cameraMode = CameraMode.Dynamic;
@@ -3596,9 +3866,20 @@ namespace DanceLab.Runtime
                 }
             }
 
+            // DANCE_TILT seeds the persistent screen tilt in degrees (same band
+            // the wheel works in), so captures can open tilted without input
+            var tiltEnv = System.Environment.GetEnvironmentVariable("DANCE_TILT");
+            if (!string.IsNullOrEmpty(tiltEnv) &&
+                float.TryParse(tiltEnv, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var tiltValue))
+            {
+                screenTiltPitchDeg = Mathf.Clamp(
+                    tiltValue, kMinScreenTiltDeg, kMaxScreenTiltDeg);
+            }
+
             Debug.Log($"[dancelab] startup style={driver.style} mirror={driver.mirror} " +
                       $"routine={driver.routine.id} start={start} " +
-                      $"placement={driver.placementMode} cam={cameraMode}");
+                      $"placement={driver.placementMode} cam={cameraMode} tiltDeg={screenTiltPitchDeg:F1}");
         }
 
         /// <summary>
@@ -3830,7 +4111,9 @@ namespace DanceLab.Runtime
             }
 
             labCamera.transform.position = focus + new Vector3(0f, 0.2f, -3.2f);
-            labCamera.transform.LookAt(focus);
+            cameraAimPoint = focus;
+            labCamera.transform.LookAt(cameraAimPoint);
+            ApplyScreenTilt();
             cameraFocus = new Vector3(focus.x, 0f, focus.z);
         }
 
@@ -4080,10 +4363,40 @@ namespace DanceLab.Runtime
                               $"aligned={musicPlayer.AlignedWith(driver.RoutineTime)}");
                 }
             }
+            // REBALANCED BINDING: the plain wheel now tilts the screen (a
+            // persistent pitch elevation on top of whichever framing mode is
+            // active, surviving mode switches), and SHIFT+wheel keeps the old
+            // zoom duty on zoomFactor. The wheel used to own zoom alone; the
+            // owner asked for the tilt on scroll, so tilt took the plain axis
+            // and zoom moved under the modifier. DANCE_ZOOM still seeds
+            // zoomFactor at startup for headless captures.
             var wheel = Input.GetAxis("Mouse ScrollWheel");
             if (Mathf.Abs(wheel) > 0.0001f)
             {
-                zoomFactor = Mathf.Clamp(zoomFactor - wheel * 0.35f, 0.35f, 3f);
+                if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))
+                {
+                    if (cameraMode == CameraMode.Free && freeSeeded)
+                    {
+                        // in the free view the modifier dolly belongs to the
+                        // orbit itself: zoomFactor drives no framing here, so
+                        // folding it instead would lose the gesture entirely.
+                        // the sign follows the historic binding (wheel up pulls
+                        // back) so muscle memory survives the move
+                        freeDistance = Mathf.Clamp(
+                            freeDistance + wheel * kFreeDollyMetresPerWheelUnit,
+                            kFreeMinDistance, kFreeMaxDistance);
+                    }
+                    else
+                    {
+                        zoomFactor = Mathf.Clamp(zoomFactor - wheel * 0.35f, 0.35f, 3f);
+                    }
+                }
+                else
+                {
+                    screenTiltPitchDeg = Mathf.Clamp(
+                        screenTiltPitchDeg + wheel * tiltWheelDegrees,
+                        kMinScreenTiltDeg, kMaxScreenTiltDeg);
+                }
             }
             if (Input.GetKeyDown(KeyCode.R))
             {
@@ -4192,7 +4505,12 @@ namespace DanceLab.Runtime
                 var floorPos = new Vector3(position.x, camY, position.z);
                 var floorTarget = new Vector3(target.x, tgtY, target.z);
                 labCamera.transform.position = floorPos;
-                labCamera.transform.LookAt(floorTarget);
+                cameraAimPoint = floorTarget;
+                labCamera.transform.LookAt(cameraAimPoint);
+                // the persistent tilt stacks on the authored shot too; it is
+                // armed everywhere, it simply needs a pivot to orbit, and a
+                // look-at key supplies one
+                ApplyScreenTilt();
             }
             else
             {
@@ -4250,17 +4568,25 @@ namespace DanceLab.Runtime
                 return;
             }
 
+            // ONE dispatch chain: exactly one writer owns the camera per frame.
+            //
+            // the free view belongs to the player: neither the concert's own
+            // track nor any auto-fit may write the camera while it runs, which
+            // is what keeps nothing fighting the user's viewpoint
+            if (cameraMode == CameraMode.Free)
+            {
+                UpdateFreeCamera();
+            }
             // the concert's own camera track drives the view, so the camera's
             // travel stays camera travel instead of showing up as the dancers
             // sliding across the room
-            if (cameraMode == CameraMode.Concert && ApplyAuthoredCamera())
+            else if (cameraMode == CameraMode.Concert && ApplyAuthoredCamera())
             {
                 return;
             }
-
             // the dynamic view follows the group, so a formation change reads
             // as the camera pulling back rather than a jump cut
-            if (cameraMode == CameraMode.Dynamic)
+            else if (cameraMode == CameraMode.Dynamic)
             {
                 AimCameraDynamically();
             }
@@ -4636,12 +4962,21 @@ namespace DanceLab.Runtime
                 label = "x",
                 valueSample = "1.00x",
             });
-            var camStatic = cameraMode == CameraMode.Static;
+            // the camera chip names the ACTIVE framing - static, dynamic or
+            // free - and each click cycles to the next; key C runs the same
+            // cycle. The highlight keeps its settled meaning: lit while the
+            // cast-following or player-driven view is engaged, dim on the fixed
+            // frontal default.
+            var camLabel = cameraMode == CameraMode.Static
+                ? "static"
+                : cameraMode == CameraMode.Free
+                    ? "free"
+                    : "dynamic";
             items.Add(new HudItem
             {
                 kind = HudKind.Chip,
-                label = camStatic ? "static" : "dynamic",
-                on = !camStatic,
+                label = camLabel,
+                on = cameraMode != CameraMode.Static,
                 onClick = ToggleCameraMode,
             });
             items.Add(new HudItem
@@ -4886,16 +5221,32 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// Flips between the fixed frontal framing and the cast-following
-        /// dynamic framing. The env var picks the startup mode; this is the
-        /// in-session switch (key C, panel button).
+        /// Cycles through the three player-facing framings - static, dynamic,
+        /// free - in that order. The env var picks the startup mode; this is
+        /// the in-session switch (key C, panel chip). Entering Free seeds the
+        /// orbit from the live camera pose so the hand-off never snaps, and the
+        /// persistent screen tilt is untouched by the cycle: it rides on top of
+        /// whichever mode comes next. Startup-only modes (lockpan, concert) are
+        /// not part of the cycle; stepping off one lands on Static.
         /// </summary>
         private void ToggleCameraMode()
         {
-            cameraMode = cameraMode == CameraMode.Static
-                ? CameraMode.Dynamic
-                : CameraMode.Static;
-            Debug.Log($"[dancelab] cam={cameraMode}");
+            switch (cameraMode)
+            {
+                case CameraMode.Static:
+                    cameraMode = CameraMode.Dynamic;
+                    break;
+                case CameraMode.Dynamic:
+                    cameraMode = CameraMode.Free;
+                    // re-derive the orbit from whatever framing the dynamic
+                    // view was holding, so the first free frame matches it
+                    freeSeeded = false;
+                    break;
+                default:
+                    cameraMode = CameraMode.Static;
+                    break;
+            }
+            Debug.Log($"[dancelab] cam={cameraMode} tiltDeg={screenTiltPitchDeg:F1}");
         }
 
         /// <summary>
