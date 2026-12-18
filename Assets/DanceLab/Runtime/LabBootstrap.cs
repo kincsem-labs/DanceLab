@@ -6101,10 +6101,6 @@ namespace DanceLab.Runtime
                 }
                 else if (probeSpamWait > 0)
                 {
-                    // work-drain like the seek machine: idle frames apply no
-                    // pose while paused, so the settle window must re-apply
-                    // the identical time or the read lands mid-convergence
-                    driver.StepTo(driver.RoutineTime);
                     probeSpamWait--;
                 }
                 else if (!probeSpamSettleLogging)
@@ -6151,22 +6147,16 @@ namespace DanceLab.Runtime
             {
                 // phases advance ONLY after their settle window expires:
                 //   0 -> seek(t)             [action]
-                //   1 -> log direct render   [read after drain]
+                //   1 -> log direct render   [read after settle window]
                 //       then Seek(t-2s)      [rewind for the walk]
                 //   2 -> StepTo walk t-2->t  [continuous-playback path]
-                //   3 -> log stepped render  [read after drain]
-                // DRAIN MEANS WORK, NOT IDLE WAITING: while paused nothing
-                // else applies poses (LateUpdate is gated), so an idle frame
-                // count would never advance the seam-blend counters -- each
-                // drain step re-applies the SAME time through the production
-                // pose path so blends actually tick toward their settled
-                // values before the read.
-                if (probeSeekWait > 0)
-                {
-                    driver.StepTo(driver.RoutineTime);
-                    probeSeekWait--;
-                    return;
-                }
+                //   3 -> log stepped render  [read after settle window]
+                // NOTE (measured 2026-12-18, verify7): do NOT 'drain' by
+                // re-applying the frozen time -- ApplyPose has per-invocation
+                // integrating channels, so forced resteps WALK the cast
+                // (~3m per 45-frame burst at frozen clock). Idle waiting is
+                // the only safe settle under a paused clock.
+                if (probeSeekWait > 0) { probeSeekWait--; return; }
                 switch (probeSeekPhase)
                 {
                     case 0: // direct: freeze, seek to t, let seam blends fully
