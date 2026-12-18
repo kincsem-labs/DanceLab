@@ -6152,7 +6152,7 @@ namespace DanceLab.Runtime
             {
                 if (slot.member == null) continue;
                 var c = slot.member.CoreCentre;
-                slots.Append($"{slot.slotGroup}=({c.x:F2},{c.z:F2});");
+                slots.Append($"{slot.slotGroup}=({c.x:F4},{c.z:F4});");
             }
             Debug.Log($"[toggle-probe] i={ordinal} mode={driver.placementMode} slots=({slots})");
         }
@@ -6165,14 +6165,14 @@ namespace DanceLab.Runtime
             {
                 if (slot.member == null) continue;
                 slot.member.MeasureRenderedPose(out var body, out _, out _, out _);
-                rendered.Append($"{slot.slotGroup}=({body.x:F2},{body.y:F2},{body.z:F2});");
+                rendered.Append($"{slot.slotGroup}=({body.x:F4},{body.y:F4},{body.z:F4});");
                 Vector3 pos;
                 float rotY;
                 bool visible;
                 predicted.Append(string.IsNullOrEmpty(slot.slotGroup)
                     ? $"{slot.slotGroup}=na;"
                     : driver.formation.Evaluate(slot.slotGroup, (float)driver.RoutineTime, out pos, out rotY, out visible)
-                        ? $"{slot.slotGroup}=({pos.x:F2},{pos.z:F2});"
+                        ? $"{slot.slotGroup}=({pos.x:F4},{pos.z:F4})"
                         : $"{slot.slotGroup}=miss;");
             }
             Debug.Log($"[seek-probe] t={requested:F2} actual={driver.RoutineTime:F2} rendered=({rendered})");
