@@ -106,6 +106,7 @@ podman run --name "$CONTAINER" \
   -e DANCE_CAP_FPS="${DANCE_CAP_FPS:-30}" \
   -e DANCE_PLACE_EVERY="${DANCE_PLACE_EVERY:-}" \
   -e DANCE_POS_LOG="${DANCE_POS_LOG:-}" \
+  -e DANCE_ROOM_INFINITE="${DANCE_ROOM_INFINITE:-}" \
   -v "$PLAYER:/uv2" \
   -v "$SHOT_DIR:/shots" \
   -v "$LOG_DIR:/logs" \

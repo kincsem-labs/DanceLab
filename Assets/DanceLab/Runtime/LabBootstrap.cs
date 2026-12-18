@@ -2934,17 +2934,172 @@ namespace DanceLab.Runtime
         private static Texture2D checkerTexture;
 
         /// <summary>
-        /// Draws a simple wire room so the dance-room bounds are visible in 3D:
-        /// a floor quad plus four low walls, resized whenever the window or the
-        /// camera framing changes the room.
+        /// Draws the practice room's floor. The floor is the visual counterpart
+        /// of the foot-contact plane: it is drawn at exactly
+        /// <see cref="RoutineDriver.floorHeight"/>, the height
+        /// <c>SnapToFloor</c> pins the soles to, so the feet visibly meet the
+        /// floor instead of the floor crossing them (the old build drew the
+        /// plane 0.03 m higher, which read as "the floor sits above where they
+        /// are standing").
+        ///
+        /// Per the session-controls-v2 owner feedback the room is now large and
+        /// wall-less: one camera-following plane wearing the dancelab/lab_floor
+        /// world-space checker, whose pattern is computed from world XZ, so it
+        /// stays pinned to the floor while the quad follows the camera and the
+        /// floor never ends inside the far clip.
+        /// <c>DANCE_ROOM_INFINITE=0</c> is the kill switch that restores the
+        /// old bounded floor plus walls (also floor-aligned). This is VISUAL
+        /// ONLY: every placement boundary stays owned by RoutineDriver's room
+        /// clamp constants, which are untouched. See REPORT.md for the
+        /// walk-off-boundary follow-up the wider visual exposes.
         /// </summary>
         private readonly List<GameObject> roomOverlay = new List<GameObject>();
+
+        // infinite-floor state: one persistent plane, repositioned (never
+        // rebuilt) as the camera moves, plus its cached material
+        private GameObject infiniteFloorGo;
+        private bool infiniteFloorLogged;
+        private static Material infiniteFloorMaterial;
+        private static Shader infiniteFloorShader;
+
+        // the plane spans twice the camera's far clip (1000 m) around the
+        // camera, so its edges are never inside the frustum
+        private const float InfiniteFloorMetres = 2400f;
 
         private void UpdateRoomOverlay()
         {
             if (driver == null)
             {
                 return;
+            }
+
+            // the foot-contact plane is the single source of truth for the
+            // floor's height: SnapToFloor pins the soles to driver.floorHeight,
+            // so the rendered floor is drawn at exactly that height
+            var floorY = driver.floorHeight;
+
+            if (EnvInt("DANCE_ROOM_INFINITE", 1) == 1)
+            {
+                UpdateInfiniteFloor(floorY);
+                return;
+            }
+
+            UpdateBoundedRoom(floorY);
+        }
+
+        /// <summary>
+        /// The large wall-less floor: one plane that follows the camera. The
+        /// checker is procedural in world space (dancelab/lab_floor), so moving
+        /// the quad cannot slide the pattern; the floor reads as one continuous
+        /// surface to the horizon. Created once, then only repositioned - the
+        /// old code destroyed and rebuilt the room every frame the camera moved.
+        /// </summary>
+        private void UpdateInfiniteFloor(float floorY)
+        {
+            var anchor = labCamera != null ? labCamera.transform.position : roomCentre;
+
+            if (infiniteFloorGo == null)
+            {
+                // Resources.Load first: lab_floor lives under Resources/, which
+                // every build packages, and Shader.Find alone can miss a shader
+                // in a built player when nothing serialized references it
+                var shader = Resources.Load<Shader>("lab_floor")
+                             ?? Shader.Find("dancelab/lab_floor")
+                             ?? FindRoomShader();
+                if (shader == null)
+                {
+                    Debug.LogWarning("[dancelab] no room shader available, infinite floor skipped");
+                    return;
+                }
+
+                infiniteFloorGo = GameObject.CreatePrimitive(PrimitiveType.Plane);
+                infiniteFloorGo.name = "InfiniteFloor";
+                infiniteFloorGo.transform.SetParent(roomRoot, false);
+                infiniteFloorGo.transform.localScale =
+                    new Vector3(InfiniteFloorMetres / 10f, 1f, InfiniteFloorMetres / 10f);
+                var col = infiniteFloorGo.GetComponent<Collider>();
+                if (col != null)
+                {
+                    Destroy(col);
+                }
+
+                infiniteFloorMaterial = GetInfiniteFloorMaterial(shader);
+                var r = infiniteFloorGo.GetComponent<Renderer>();
+                if (r != null && infiniteFloorMaterial != null)
+                {
+                    r.sharedMaterial = infiniteFloorMaterial;
+                }
+            }
+
+            // follow the camera every frame: the shader's world-space pattern
+            // makes the move invisible, and a stale position would eventually
+            // put the plane's edge inside the frustum during long walk-offs
+            infiniteFloorGo.transform.position = new Vector3(anchor.x, floorY, anchor.z);
+            if (infiniteFloorMaterial != null && infiniteFloorMaterial.HasProperty("_CamPos"))
+            {
+                infiniteFloorMaterial.SetVector("_CamPos", anchor);
+            }
+
+            if (!infiniteFloorLogged)
+            {
+                infiniteFloorLogged = true;
+                Debug.Log($"[dancelab] ROOM_FLOOR style=infinite floorY={floorY:F3} " +
+                          $"size={InfiniteFloorMetres:F0} follows=camera walls=none " +
+                          $"shader={(infiniteFloorMaterial != null ? infiniteFloorMaterial.shader.name : "none")}");
+            }
+        }
+
+        /// <summary>
+        /// The floor material, cached per shader. dancelab/lab_floor carries the
+        /// settled checker shades, the dark horizon fade and the pixel-footprint
+        /// filter as material properties; a fallback shader that lacks them just
+        /// renders flat, which is why the colours are set defensively.
+        /// </summary>
+        private static Material GetInfiniteFloorMaterial(Shader shader)
+        {
+            if (infiniteFloorMaterial != null && infiniteFloorShader == shader)
+            {
+                return infiniteFloorMaterial;
+            }
+
+            var material = new Material(shader);
+            void SetColor(string property, Color color)
+            {
+                if (material.HasProperty(property))
+                {
+                    material.SetColor(property, color);
+                }
+            }
+
+            // the near-field shades are the old baked checker's own (235/214),
+            // and the far colour matches the old room floor's tint so the
+            // horizon recedes the same way the bounded room's did
+            SetColor("_NearLight", new Color(235f / 255f, 235f / 255f, 235f / 255f, 1f));
+            SetColor("_NearDark", new Color(214f / 255f, 214f / 255f, 214f / 255f, 1f));
+            SetColor("_FarColor", new Color(0.16f, 0.16f, 0.18f, 1f));
+            SetColor("_BaseColor", Color.white);
+            SetColor("_Color", Color.white);
+
+            infiniteFloorShader = shader;
+            infiniteFloorMaterial = material;
+            return material;
+        }
+
+        /// <summary>
+        /// The kill-switch room (<c>DANCE_ROOM_INFINITE=0</c>): the old bounded
+        /// floor plus far-side walls, now drawn at the same foot-contact height
+        /// as the infinite floor. Rebuilt per call, as before.
+        /// </summary>
+        private void UpdateBoundedRoom(float floorY)
+        {
+            // the two room styles never share the screen: drop the infinite
+            // plane before drawing the bounded room, so a mode flip cannot
+            // leave both floors stacked (z-fighting)
+            if (infiniteFloorGo != null)
+            {
+                Destroy(infiniteFloorGo);
+                infiniteFloorGo = null;
+                infiniteFloorLogged = false;
             }
 
             // the overlay draws the framed extents, not the placement clamp,
@@ -3037,7 +3192,10 @@ namespace DanceLab.Runtime
             // its own slice of the texture atlas, which stretches the checker
             // into one giant square. a plane maps the whole texture across its
             // face, so the baked pattern lands at one square per metre.
-            var floor = Part(PrimitiveType.Plane, new Vector3(cx, 0.03f, cz),
+            // it sits exactly on the foot-contact plane (driver.floorHeight),
+            // the height SnapToFloor pins the soles to; the old 0.03 m lift put
+            // the rendered floor above the dancers' feet.
+            var floor = Part(PrimitiveType.Plane, new Vector3(cx, floorY, cz),
                              new Vector3(w / 10f, 1f, d / 10f), floorMat);
             // a wall on the camera's side of the room sits between the camera and
             // the dancers and hides them, so only the far walls are drawn
