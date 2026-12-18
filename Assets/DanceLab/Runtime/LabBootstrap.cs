@@ -6220,7 +6220,13 @@ namespace DanceLab.Runtime
 
         /// <summary>Renders the CURRENT pose of every slot under one header.
         /// act= carries routineTime at emission so the gate can assert the
-        /// sample really sat at t on BOTH passes.</summary>
+        /// sample really sat at t on BOTH passes. pred= is the placement
+        /// rule's OWN composed output for t (mode-aware, straight from
+        /// PredictedSlotPositions: anchors + scheduled clip root + standing
+        /// correction) -- the owner's contract phrase is "seeking must
+        /// reproduce exactly the placement the system calculates at that
+        /// timestamp", so THIS is the reference the gate diffs against, not
+        /// another arrival path.</summary>
         private void LogSeekProbe(float requested, string pass)
         {
             var rendered = new StringBuilder();
@@ -6230,7 +6236,19 @@ namespace DanceLab.Runtime
                 slot.member.MeasureRenderedPose(out var body, out _, out _, out _);
                 rendered.Append($"{slot.slotGroup}=({body.x:F4},{body.y:F4},{body.z:F4});");
             }
-            Debug.Log($"[seekprobe] t={requested:F2} pass={pass} act={driver.RoutineTime:F2} rendered=({rendered})");
+            var pred = new StringBuilder();
+            try
+            {
+                foreach (var row in driver.PredictedSlotPositions((float)driver.RoutineTime))
+                {
+                    pred.Append(row).Append(';');
+                }
+            }
+            catch (Exception e)
+            {
+                pred.Append($"err={e.Message};");
+            }
+            Debug.Log($"[seekprobe] t={requested:F2} pass={pass} act={driver.RoutineTime:F2} rendered=({rendered}) pred=({pred})");
         }
 
         private void TogglePause()
