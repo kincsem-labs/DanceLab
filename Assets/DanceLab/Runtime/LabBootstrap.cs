@@ -6028,7 +6028,7 @@ namespace DanceLab.Runtime
         private int probeSeekWait;
         private const float ProbeSeekWalkBackSeconds = 2.0f;
         private const int ProbeSeekWalkGuardSteps = 600; // 10 s @ 60 Hz walk cap
-        private const int ProbeSeekDrainFrames = 45; // > the ~30-frame seam-blend tail
+        private const int ProbeDrainFrames = 45; // > the ~30-frame seam-blend tail
 
         /// <summary>Parses both probe env vars exactly once.</summary>
         private void ParseProbeEnv()
@@ -6115,7 +6115,11 @@ namespace DanceLab.Runtime
                     // advance) and applies the pose through the real path.
                     driver.StepTo(driver.RoutineTime);
                     probeSpamSettleLogging = true;
-                    probeSpamWait = 3; // let any downstream settle land before reading
+                    // full seam-blend drain between presses: presses spaced
+                    // ~5 frames apart sample mid-blend states that are still
+                    // converging toward the settled placement, which would
+                    // masquerade as accumulation drift
+                    probeSpamWait = ProbeDrainFrames;
                 }
                 else
                 {
@@ -6157,7 +6161,7 @@ namespace DanceLab.Runtime
                         driver.paused = true;
                         driver.Seek(probeSeekTimes[probeSeekIndex]);
                         probeSeekPhase = 1;
-                        probeSeekWait = ProbeSeekDrainFrames;
+                        probeSeekWait = ProbeDrainFrames;
                         break;
                     case 1: // log the direct render, rewind 2 s, start the walk
                         LogSeekProbe(probeSeekTimes[probeSeekIndex], "direct");
@@ -6184,7 +6188,7 @@ namespace DanceLab.Runtime
                                 driver.StepTo(target); // exact landing, no frame over
                             }
                             probeSeekPhase = 3;
-                            probeSeekWait = ProbeSeekDrainFrames;
+                            probeSeekWait = ProbeDrainFrames;
                         }
                         break;
                     case 3: // log the stepped render; on to the next target
