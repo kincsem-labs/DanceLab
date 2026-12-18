@@ -1,7 +1,10 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using UnityEngine;
 
 namespace DanceLab.Runtime
@@ -4195,6 +4198,20 @@ namespace DanceLab.Runtime
                     Application.platform == RuntimePlatform.WindowsEditor)
                 {
                     maximised = WindowsMaximizePlayerWindow() ? "yes" : "no";
+                    if (!s_maximizeSucceeded &&
+                        System.Environment.GetEnvironmentVariable("DANCE_MAXIMIZE_RETRY") != "0")
+                    {
+                        // The one-shot call in Awake can lose a race with the
+                        // shell: Screen.SetResolution posts the resize, and a
+                        // window that is still settling ignores SW_MAXIMIZE,
+                        // leaving the owner a small window on a plain
+                        // double-click launch. Retry briefly on later frames
+                        // instead of shipping that silently. The capture rig
+                        // never reaches here (its gate skips this whole
+                        // path), and DANCE_MAXIMIZE_RETRY=0 is the kill-switch.
+                        StartCoroutine(RetryMaximizePlayerWindow());
+                        maximised = "deferred";
+                    }
                 }
                 Debug.Log($"[dancelab] window opened at native {nativeW}x{nativeH}, maximised={maximised}");
             }
@@ -4227,6 +4244,30 @@ namespace DanceLab.Runtime
 
         private static IntPtr s_playerMainWindow;
 
+        /// <summary>Set once ShowWindow(SW_MAXIMIZE) has actually been delivered.</summary>
+        private static bool s_maximizeSucceeded;
+
+        /// <summary>
+        /// Re-applies the maximise request on later frames until it lands.
+        /// Awake can call ShowWindow before the shell window is ready to
+        /// accept it; retrying through the next few rendered frames turns a
+        /// silent race loss into a settled default without touching any
+        /// frame the capture rig cares about. Stops as soon as the request
+        /// succeeds, and never engages fullscreen - only SW_MAXIMIZE.
+        /// </summary>
+        private IEnumerator RetryMaximizePlayerWindow()
+        {
+            // ~1s at 60fps worst case: the window exists by the second frame
+            for (var attempt = 0; attempt < 60 && !s_maximizeSucceeded; attempt++)
+            {
+                yield return null;
+                if (!s_maximizeSucceeded && (s_playerMainWindow == IntPtr.Zero || IsWindowVisible(s_playerMainWindow)))
+                {
+                    WindowsMaximizePlayerWindow();
+                }
+            }
+        }
+
         /// <summary>
         /// Finds the player's own top-level window (same process id, visible)
         /// and asks the OS to maximise it. Returns whether the request was
@@ -4253,10 +4294,18 @@ namespace DanceLab.Runtime
 
                 if (found == IntPtr.Zero)
                 {
+                    // no visible top-level window of this process YET - the
+                    // shell may still be creating it; the caller's retry loop
+                    // re-asks on later frames
                     return false;
                 }
                 s_playerMainWindow = found;
-                return ShowWindow(found, SwMaximize);
+                var delivered = ShowWindow(found, SwMaximize);
+                if (delivered)
+                {
+                    s_maximizeSucceeded = true;
+                }
+                return delivered;
             }
             catch (Exception)
             {
@@ -4291,6 +4340,10 @@ namespace DanceLab.Runtime
 
         private void Update()
         {
+            // test-only probe tick: idles out to one boolean test per frame
+            // unless DANCE_TOGGLE_SPAM / DANCE_SEEK_PROBE named work
+            TickVerificationProbes();
+
             // the room follows the window, so a resize re-measures it
             if (Screen.width != lastScreenWidth || Screen.height != lastScreenHeight)
             {
@@ -4698,8 +4751,68 @@ namespace DanceLab.Runtime
         private int hudStylesWidth = -1, hudStylesHeight = -1;
         private int hudFontSize = 13;
 
+        /// <summary>
+        /// Runtime texture cache for the HUD chrome, keyed by purpose plus
+        /// pixel size. Cleared and destroyed whenever the screen size
+        /// changes, so the set stays bounded to what one layout can ask for.
+        /// Everything the bar paints comes from these generated faces and the
+        /// resolved font - no external assets.
+        /// </summary>
+        private readonly Dictionary<string, Texture2D> hudTexCache = new Dictionary<string, Texture2D>();
+
+        /// <summary>
+        /// The transport bar never claims more than this share of the screen
+        /// width: the settled shape is a bar that lives on the LOWER HALF of
+        /// the display. A fraction, not pixels, so it holds at every
+        /// resolution and window shape.
+        /// </summary>
+        private const float kHudMaxBarWidthFrac = 0.46f;
+
+        /// <summary>
+        /// Base flex units one slider weight asks for: the scrubber (weight
+        /// 3) wants three times the speed slider's (weight 1) track, plus its
+        /// readout. Multiplied by the glyph size, so the ask scales with the
+        /// window instead of being a pixel constant.
+        /// </summary>
+        private const float kHudSliderBaseUnits = 5f;
+
+        /// <summary>True while a custom slider is being dragged (its hit id).</summary>
+        private int hudSliderHotId = 0;
+
+        private static readonly Color HudInk = new Color(0.925f, 0.93f, 0.945f, 1f);
+        private static readonly Color HudDim = new Color(0.63f, 0.635f, 0.665f, 1f);
+        private static readonly Color HudAccent = new Color(0.92f, 0.33f, 0.47f, 1f);
+        private static readonly Color HudAccentBright = new Color(1f, 0.5f, 0.62f, 1f);
+        private static readonly Color HudTrackBg = new Color(0.02f, 0.022f, 0.03f, 0.92f);
+        private static readonly Color HudThumbInk = new Color(0.88f, 0.89f, 0.92f, 1f);
+
         /// <summary>How long the transport bar stays pinned-open once playback starts.</summary>
         private const float HudIntroSeconds = 6f;
+
+        /// <summary>
+        /// The authoritative per-song length for the time scrubber (owner N11):
+        /// the ACTUAL concert length, measured from the decoded instrumental
+        /// bank the player really plays (InstrumentalPlayer.ClipLength), falling
+        /// back to the routine schedule's own end while the bank is still
+        /// decoding. RoutineDriver.Duration reports where the WORKSHEET
+        /// segments end, which measurably diverges from the audio: song 1004's
+        /// bank is 126.61 s while its segments end at 122.67 s, and song 1081's
+        /// bank is 126.01 s against a 128.28 s schedule end - in both cases the
+        /// scrubber's full extent disagreed with the song the learner hears.
+        /// Read LIVE every frame (BuildHudItems rebuilds the item set from
+        /// current state), and StartMusic builds a fresh InstrumentalPlayer per
+        /// SelectRoutine, so a song switch can never carry the previous song's
+        /// maxValue over.
+        /// </summary>
+        private float ScrubDuration
+        {
+            get
+            {
+                var bankLen = musicPlayer != null ? musicPlayer.ClipLength : 0f;
+                var schedLen = driver != null ? driver.Duration : 0f;
+                return Mathf.Max(bankLen > 0f ? bankLen : 0f, schedLen);
+            }
+        }
 
         private enum HudKind { Text, Button, Chip, Slider }
 
@@ -4742,6 +4855,71 @@ namespace DanceLab.Runtime
             t.SetPixel(0, 0, c);
             t.Apply();
             return t;
+        }
+
+        /// <summary>
+        /// A white filled face with rounded corners, painted procedurally so
+        /// every slider skin element comes from generated pixels - no external
+        /// assets. Painted WHITE because GUI.color tints whatever is drawn
+        /// with it, so one cached face serves every colour state (track, fill,
+        /// thumb, hover). Sizes round up so a sub-pixel ask still gets a face.
+        /// </summary>
+        private Texture2D RoundedFace(int w, int h, int radius)
+        {
+            w = Mathf.Max(1, w);
+            h = Mathf.Max(1, h);
+            var key = $"r{w}x{h}c{radius}";
+            Texture2D cached;
+            if (hudTexCache.TryGetValue(key, out cached))
+            {
+                return cached;
+            }
+
+            radius = Mathf.Min(radius, Mathf.Min(w, h) / 2);
+            var tex = new Texture2D(w, h, TextureFormat.RGBA32, false) { hideFlags = HideFlags.DontSave };
+            var white = new Color(1f, 1f, 1f, 1f);
+            var clear = new Color(0f, 0f, 0f, 0f);
+            var r = Mathf.Max(radius, 0);
+            for (var y = 0; y < h; y++)
+            {
+                for (var x = 0; x < w; x++)
+                {
+                    // signed distance from the corner circle's centre; inside
+                    // the rounded rect means the pixel lies within the radius
+                    // of some interior point, tested per corner band
+                    var inside = true;
+                    if (r > 0)
+                    {
+                        var cx = x < r ? r : (x >= w - r ? w - 1 - r : x);
+                        var cy = y < r ? r : (y >= h - r ? h - 1 - r : y);
+                        // only the corner quadrants get the arc test
+                        if ((x < r && y < r) || (x >= w - r && y < r) ||
+                            (x < r && y >= h - r) || (x >= w - r && y >= h - r))
+                        {
+                            var dx = x - cx;
+                            var dy = y - cy;
+                            inside = dx * dx + dy * dy <= (r + 0.4f) * (r + 0.4f);
+                        }
+                    }
+                    tex.SetPixel(x, y, inside ? white : clear);
+                }
+            }
+            tex.Apply();
+            hudTexCache[key] = tex;
+            return tex;
+        }
+
+        /// <summary>Clears and destroys every generated HUD face (screen changed).</summary>
+        private void ClearHudTextures()
+        {
+            foreach (var kv in hudTexCache)
+            {
+                if (kv.Value != null)
+                {
+                    Destroy(kv.Value);
+                }
+            }
+            hudTexCache.Clear();
         }
 
         /// <summary>
@@ -4809,6 +4987,10 @@ namespace DanceLab.Runtime
             {
                 return;
             }
+            // every generated face below is sized against THIS resolution;
+            // a stale set from the old one would paint crisp-once shapes at
+            // the wrong scale, so the cache turns over with the layout
+            ClearHudTextures();
             hudStylesWidth = Screen.width;
             hudStylesHeight = Screen.height;
 
@@ -4932,23 +5114,32 @@ namespace DanceLab.Runtime
                 label = d.paused ? "play" : "pause",
                 onClick = TogglePause,
             });
+            // the readout's full extent IS the scrubber's maxValue, so the
+            // clock denominator and the track share one authority (N11): the
+            // actual concert length, re-read live every frame
             items.Add(new HudItem
             {
                 kind = HudKind.Text,
                 textFn = () =>
                 {
                     var t = (float)d.RoutineTime;
-                    var dur = Mathf.Max(d.Duration, 0.001f);
+                    var dur = Mathf.Max(ScrubDuration, 0.001f);
                     return $"{(int)t / 60}:{(int)(t % 60):02} / {(int)dur / 60}:{(int)(dur % 60):02}";
                 },
             });
+            // The write is clamped to the schedule's own end: RoutineDriver.Seek
+            // folds any value past Duration back around with Mathf.Repeat
+            // (RoutineDriver.cs, Seek), so a scrub targeting the music-only
+            // tail would otherwise teleport the clock to the song's start.
+            // Upstream ownership of seek-past-end semantics sits elsewhere;
+            // this binding reports the divergence instead of tripping it.
             items.Add(new HudItem
             {
                 kind = HudKind.Slider,
                 readValue = () => (float)d.RoutineTime,
-                writeValue = v => d.Seek(v),
+                writeValue = v => d.Seek(Mathf.Min(v, Mathf.Max(d.Duration, 0.001f))),
                 minValue = 0f,
-                maxValue = Mathf.Max(d.Duration, 0.001f),
+                maxValue = Mathf.Max(ScrubDuration, 0.001f),
                 weight = 3f,
             });
             items.Add(new HudItem
@@ -4979,11 +5170,20 @@ namespace DanceLab.Runtime
                 on = cameraMode != CameraMode.Static,
                 onClick = ToggleCameraMode,
             });
+            // the placement chip NAMES THE ACTIVE MODE - 'authored' is the
+            // concert's own formation staging (AuthoredTrack), 'lanes' is the
+            // lined-up XY-locked learning layout (FixedLane) - and one click
+            // flips between exactly those two. Label/readout only: the flip
+            // itself runs the same toggle function key V uses, whose semantics
+            // are owned elsewhere.
+            var placementLabel = d.placementMode == RoutineDriver.PlacementMode.FixedLane
+                ? "lanes"
+                : "authored";
             items.Add(new HudItem
             {
                 kind = HudKind.Chip,
-                label = "lanes",
-                on = d.placementMode == RoutineDriver.PlacementMode.FixedLane,
+                label = placementLabel,
+                on = true,
                 onClick = TogglePlacementMode,
             });
             return items;
@@ -5021,11 +5221,13 @@ namespace DanceLab.Runtime
             // every rect derives from the SAME glyph height the labels use,
             // so no element can ever be smaller than the text inside it
             var fs = hudFontSize;
-            var fontH = fs;
             var margin = 0.9f * fs;
-            var barH = 2.6f * fs;
-            var gap = 0.5f * fs;
-            var padX = 0.7f * fs;
+            // tightened rhythm: a shorter bar reads better at the same glyph
+            // size, so the padding and gaps come in half a notch while every
+            // value stays a multiple of the ONE unit
+            var barH = 2.4f * fs;
+            var gap = 0.45f * fs;
+            var padX = 0.55f * fs;
 
             if (!hudDebugLogged)
             {
@@ -5041,9 +5243,21 @@ namespace DanceLab.Runtime
 
             var items = BuildHudItems();
 
-            // ---- measure: fixed items by their text, sliders share the rest ----
+            // ---- measure: fixed items by their text, sliders ask for a SHARE ----
+            //
+            // The settled shape rule (owner N1): the bar sits comfortably
+            // inside the LOWER HALF of the screen width. The old layout gave
+            // the sliders every pixel left over (flexPool = availW - rest),
+            // which stretched the bar to ~98% of the display at any
+            // resolution. Now the sliders first ASK for a weight-proportional
+            // share of a FIXED budget (track ~= weight * kHudSliderBaseUnits
+            // glyphs, plus the readout), and only when that ask exceeds the
+            // budget do they compress proportionally toward a legibility
+            // floor. Leftover space stays empty: the bar is as long as its
+            // contents, never as long as the screen.
             float fixedW = 0f;
             var flexMin = new List<float>();
+            var flexWant = new List<float>();
             foreach (var it in items)
             {
                 switch (it.kind)
@@ -5056,14 +5270,13 @@ namespace DanceLab.Runtime
                         fixedW += hudButtonStyle.CalcSize(new GUIContent(it.label)).x + 2.2f * padX;
                         break;
                     case HudKind.Slider:
-                        float valW = string.IsNullOrEmpty(it.valueSample)
-                            ? 0f
-                            : hudTextStyle.CalcSize(new GUIContent(it.valueSample)).x + 0.5f * fs;
-                        // the slider floor scales with the glyph size and the
-                        // item's weight, never with raw units, so a narrow
-                        // window degrades gracefully instead of clipping
-                        flexMin.Add(Mathf.Max(5f * fs, 2.8f * fs * it.weight) + valW);
-                        fixedW += 0f; // floors accounted below
+                        float valW = HudValueWidth(it, fs);
+                        // the ASK: weight-proportional track, in glyph units
+                        flexWant.Add(it.weight * kHudSliderBaseUnits * fs + valW);
+                        // the FLOOR: still glyph-derived, still weight-scaled,
+                        // so a tiny window degrades gracefully instead of
+                        // clipping or overlapping labels
+                        flexMin.Add(Mathf.Max(3.2f * fs * it.weight, 3f * fs) + valW);
                         break;
                 }
             }
@@ -5088,31 +5301,58 @@ namespace DanceLab.Runtime
 
             var availW = Screen.width - 2f * margin;
             float gapsW = gap * Mathf.Max(1, items.Count);
-            float flexPool = availW - handleW - gapsW - fixedW;
-            float totalFlexMin = 0f;
-            foreach (var fm in flexMin) totalFlexMin += fm;
-            if (flexPool < totalFlexMin) flexPool = totalFlexMin;
+            float nonFlexW = handleW + gapsW + fixedW;
 
-            float weightSum = 0f;
-            foreach (var it in items) if (it.kind == HudKind.Slider) weightSum += it.weight;
+            float totalFlexWant = 0f, totalFlexMin = 0f;
+            foreach (var fm in flexMin) totalFlexMin += fm;
+            foreach (var fw in flexWant) totalFlexWant += fw;
+
+            // The content budget: never more than the settled share of the
+            // screen, never less than the fixed controls + slider floors
+            // need to stay legible. A window narrower than the floor simply
+            // shows the floor (graceful degrade), which only happens far
+            // below 720p-class sizes.
+            float budget = Mathf.Max(nonFlexW + totalFlexMin,
+                                     Mathf.Min(availW, kHudMaxBarWidthFrac * Screen.width));
+            float flexPool = Mathf.Max(0f, budget - nonFlexW);
+
+            // Allocation: every slider takes its wanted share first; when the
+            // wants outrun the pool, all sliders give ground TOGETHER, their
+            // slack compressed by one uniform factor toward the floor. Weight
+            // stays respected because both ends of every slider's range are
+            // weight-proportional. Leftover room past the wants stays EMPTY.
             var flexW = new List<float>();
-            if (weightSum > 0f)
             {
+                int i = 0;
                 foreach (var it in items)
                 {
                     if (it.kind != HudKind.Slider) continue;
-                    float share = flexPool * (it.weight / weightSum);
-                    int idx = flexW.Count;
-                    share = Mathf.Max(flexMin[idx], share);
+                    float want = flexWant[i], floor = flexMin[i];
+                    float share;
+                    if (totalFlexWant <= flexPool)
+                    {
+                        share = want;
+                    }
+                    else
+                    {
+                        float minSum = totalFlexMin;
+                        float slackSum = totalFlexWant - minSum;
+                        float t = slackSum > 1e-4f ? (flexPool - minSum) / slackSum : 0f;
+                        t = Mathf.Clamp01(t);
+                        share = Mathf.Max(floor, floor + (want - floor) * t);
+                    }
                     flexW.Add(share);
+                    i++;
                 }
             }
 
             // ---- bar rect: bottom-left, hugging content up to the margin ----
             // The bar reserves the handle's strip as its leading segment, so
             // the chip never sits on top of a control and the collapse click
-            // target is always the thing that looks like a button.
-            float contentW = handleW + gapsW + fixedW;
+            // target is always the thing that looks like a button. Its length
+            // is the CONTENT's length - capped at the settled share of the
+            // screen - never the remaining screen width.
+            float contentW = nonFlexW;
             foreach (var fw in flexW) contentW += fw;
             contentW = Mathf.Min(contentW, availW);
             var bar = new Rect(margin, Screen.height - margin - barH, contentW, barH);
@@ -5192,18 +5432,7 @@ namespace DanceLab.Runtime
                         if (GUI.Button(r, it.label, it.on ? hudChipOnStyle : hudChipOffStyle) && it.onClick != null) it.onClick();
                         break;
                     case HudKind.Slider:
-                        float valW = string.IsNullOrEmpty(it.valueSample)
-                            ? 0f
-                            : hudTextStyle.CalcSize(new GUIContent(it.valueSample)).x + 0.5f * fs;
-                        var track = new Rect(r.x, r.y + (rowH - fontH) * 0.5f, Mathf.Max(2f * fs, r.width - valW), fontH);
-                        float cur = it.readValue != null ? it.readValue() : it.minValue;
-                        float nv = GUI.HorizontalSlider(track, cur, it.minValue, it.maxValue);
-                        if (it.writeValue != null && Mathf.Abs(nv - cur) > 1e-4f) it.writeValue(nv);
-                        if (!string.IsNullOrEmpty(it.valueSample))
-                        {
-                            var lbl = $"{cur:0.00}{it.label}";
-                            GUI.Label(new Rect(track.xMax + 0.2f * fs, r.y, valW, rowH), lbl, hudTextStyle);
-                        }
+                        DrawCustomSlider(it, fi - 1, r, rowH, fs, padX);
                         break;
                 }
                 x += w + gap;
@@ -5212,6 +5441,340 @@ namespace DanceLab.Runtime
             // handle last, painted on top of the bar: same chip look in every
             // state, and clicking it folds the bar back down
             GUI.Label(handle, handleGlyph, hudHandlePinnedStyle);
+        }
+
+        /// <summary>Width reserved beside a slider track for its live readout.</summary>
+        private float HudValueWidth(HudItem it, int fs)
+        {
+            return string.IsNullOrEmpty(it.valueSample)
+                ? 0f
+                : hudTextStyle.CalcSize(new GUIContent(it.valueSample)).x + 0.5f * fs;
+        }
+
+        /// <summary>
+        /// Custom-drawn slider skin (owner N5): rounded track, accent fill up
+        /// to the thumb, pill thumb, brightened under hover and drag. All
+        /// faces come from RoundedFace - generated pixels, no external
+        /// assets - and every dimension derives from the glyph size. Dragging
+        /// sets the value continuously and a press anywhere on the track
+        /// jumps the thumb there. If anything in the custom path fails, the
+        /// control degrades to a plain HUD-styled HorizontalSlider rather
+        /// than taking OnGUI down mid-frame.
+        /// </summary>
+        private void DrawCustomSlider(HudItem it, int sliderIndex, Rect r, float rowH, int fs, float padX)
+        {
+            float valW = HudValueWidth(it, fs);
+            var track = new Rect(r.x, r.y + (rowH - fs) * 0.5f,
+                                 Mathf.Max(2f * fs, r.width - valW), fs);
+            float cur = it.readValue != null ? it.readValue() : it.minValue;
+            float span = Mathf.Max(1e-4f, it.maxValue - it.minValue);
+
+            // graceful fallback: never crash OnGUI on a platform where the
+            // generated faces fail (context loss, zero-size window edge cases)
+            Texture2D trackFace = null, thumbFace = null;
+            try
+            {
+                var trackH = Mathf.Max(3, Mathf.RoundToInt(0.5f * fs));
+                var thW = Mathf.Max(4, Mathf.RoundToInt(0.8f * fs));
+                var thH = Mathf.Max(trackH + 2, Mathf.RoundToInt(1.15f * fs));
+                trackFace = RoundedFace(Mathf.Max(2, Mathf.RoundToInt(track.width)), trackH, trackH / 2);
+                thumbFace = RoundedFace(thW, thH, thW / 2);
+                if (trackFace == null || thumbFace == null) throw new InvalidOperationException("hud face missing");
+            }
+            catch (Exception)
+            {
+                cur = GUI.HorizontalSlider(new Rect(r.x, r.y + (rowH - fs) * 0.5f,
+                                                    Mathf.Max(2f * fs, r.width - valW), fs),
+                                           cur, it.minValue, it.maxValue);
+                if (it.writeValue != null && Mathf.Abs(cur - (it.readValue != null ? it.readValue() : it.minValue)) > 1e-4f)
+                {
+                    it.writeValue(cur);
+                }
+                if (!string.IsNullOrEmpty(it.valueSample))
+                {
+                    GUI.Label(new Rect(track.xMax + 0.2f * fs, r.y, valW, rowH),
+                              $"{cur:0.00}{it.label}", hudTextStyle);
+                }
+                return;
+            }
+
+            var ev = Event.current;
+            int id = GUIUtility.GetControlID(9000 + sliderIndex, FocusType.Passive);
+            var hitSlop = 0.25f * fs;
+            var hit = new Rect(track.x, track.y - hitSlop, track.width, track.height + 2f * hitSlop);
+            bool hovered = hit.Contains(ev.mousePosition);
+
+            Action<float> commit = nv =>
+            {
+                nv = Mathf.Clamp(nv, it.minValue, it.maxValue);
+                if (it.writeValue != null) it.writeValue(nv);
+            };
+
+            if (ev.type == EventType.MouseDown && ev.button == 0 && hovered)
+            {
+                hudSliderHotId = id;
+                var frac = Mathf.Clamp01((ev.mousePosition.x - track.x) / Mathf.Max(1f, track.width));
+                commit(it.minValue + frac * span);
+                ev.Use();
+            }
+            else if (hudSliderHotId == id)
+            {
+                if (ev.type == EventType.MouseDrag)
+                {
+                    var frac = Mathf.Clamp01((ev.mousePosition.x - track.x) / Mathf.Max(1f, track.width));
+                    commit(it.minValue + frac * span);
+                    ev.Use();
+                }
+                else if (ev.type == EventType.MouseUp)
+                {
+                    hudSliderHotId = 0;
+                    ev.Use();
+                }
+                // other event types fall through to the paint pass below;
+                // mouse motion already drives a Repaint on its own
+            }
+
+            bool engaged = hudSliderHotId == id || hovered;
+            float shown = Mathf.Clamp(cur, it.minValue, it.maxValue);
+            float progress = Mathf.Clamp01((shown - it.minValue) / span);
+
+            // ---- paint: track bed, accent fill, pill thumb ----
+            var prevCol = GUI.color;
+            GUI.color = HudTrackBg;
+            GUI.DrawTexture(new Rect(track.x, track.y + (track.height - trackFace.height) * 0.5f,
+                                     trackFace.width, trackFace.height), trackFace);
+
+            // the fill paints only the travelled share of the pill: drawing
+            // the sub-range keeps the corner rounding true instead of
+            // squashing the whole face into a sliver at low progress
+            var fillFrac = progress * (double)trackFace.width / track.width;
+            if (fillFrac > 0.0 && track.width >= 1f)
+            {
+                var fillRight = Mathf.Min(track.xMax, track.x + progress * track.width);
+                GUI.color = engaged ? HudAccentBright : HudAccent;
+                GUI.DrawTextureWithTexCoords(
+                    new Rect(track.x, track.y + (track.height - trackFace.height) * 0.5f,
+                             Mathf.Max(0f, fillRight - track.x), trackFace.height),
+                    trackFace, new Rect(0f, 0f, (float)fillFrac, 1f));
+            }
+
+            var thX = track.x + progress * Mathf.Max(0f, trackFace.width - thumbFace.width)
+                      + 0f;
+            var thY = track.y + (track.height - thumbFace.height) * 0.5f;
+            GUI.color = engaged ? Color.white : HudThumbInk;
+            GUI.DrawTexture(new Rect(thX, thY, thumbFace.width, thumbFace.height), thumbFace);
+            GUI.color = prevCol;
+
+            if (!string.IsNullOrEmpty(it.valueSample))
+            {
+                GUI.Label(new Rect(track.xMax + 0.2f * fs, r.y, valW, rowH),
+                          $"{shown:0.00}{it.label}", hudTextStyle);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // TEST-ONLY VERIFICATION HOOKS (wine rig cannot inject input)
+        //
+        // Both scripts below are OFF unless their env var names the work;
+        // with no env set the per-frame cost is one boolean field test and
+        // ONE startup string lookup each (parsed once, cached, never again).
+        // Each hook disarms itself after its single pass, so ordinary frames
+        // stop paying even after a probe run. No behaviour, layout or
+        // semantics change ships behind these knobs.
+        //
+        //   DANCE_TOGGLE_SPAM=N   Once routine time passes ~5 s during
+        //       playback, invokes TogglePlacementMode() N times spaced ~5
+        //       frames apart, logging "[toggle-probe] i=<n> mode=<m>
+        //       slots=(per-slot x,z)" after each settles.
+        //
+        //   DANCE_SEEK_PROBE=t1,t2,...
+        //       At each listed routine time drives the clock through the
+        //       SAME Seek path the scrubber's writeValue calls
+        //       (driver.Seek), waits two settled poses, then logs
+        //       "[seek-probe] t=<t> actual=<routineTime> rendered=(per-slot
+        //       hip x,y,z)" AND "predicted=(placement-rule stage coords:
+        //       formation.Evaluate(slotGroup, t))". When the list ends the
+        //       placement mode flips ONCE and the list replays, so every
+        //       probe also fires after a mode flip. Predicted values come
+        //       from the public FormationPlayer surface (stage space, the
+        //       placement rule's formation term); rendered values come from
+        //       the dancer's own measured core centre.
+        // ------------------------------------------------------------------
+
+        private bool probeEnvParsed;
+        private bool probeSpamDone;
+        private bool probeSpamStarted;
+        private bool probeSpamSettleLogging;
+        private int probeSpamLeft;
+        private int probeSpamCount;
+        private int probeSpamWait;
+        private bool probeSeekDone;
+        private float[] probeSeekTimes = Array.Empty<float>();
+        private int probeSeekIndex;
+        private int probeSeekWait;
+        private bool probeSeekModeFlipped;
+
+        /// <summary>Parses both probe env vars exactly once.</summary>
+        private void ParseProbeEnv()
+        {
+            probeEnvParsed = true;
+            try
+            {
+                var spam = System.Environment.GetEnvironmentVariable("DANCE_TOGGLE_SPAM");
+                int n;
+                if (!string.IsNullOrEmpty(spam) && int.TryParse(spam, out n) && n > 0)
+                {
+                    probeSpamLeft = n;
+                    Debug.Log($"[probe] toggle-spam armed: {n} toggles starting at t>=5s");
+                }
+
+                var seek = System.Environment.GetEnvironmentVariable("DANCE_SEEK_PROBE");
+                if (!string.IsNullOrEmpty(seek))
+                {
+                    var parts = seek.Split(',');
+                    var times = new List<float>(parts.Length);
+                    foreach (var raw in parts)
+                    {
+                        float t;
+                        if (float.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out t) && t >= 0f)
+                        {
+                            times.Add(t);
+                        }
+                    }
+                    if (times.Count > 0)
+                    {
+                        probeSeekTimes = times.ToArray();
+                        Debug.Log($"[probe] seek-probe armed at t=[{string.Join(",", probeSeekTimes)}] x2 passes (before/after one mode flip)");
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[probe] env parse failed, probes disabled: {e.Message}");
+                probeSpamLeft = 0;
+                probeSeekTimes = Array.Empty<float>();
+            }
+        }
+
+        /// <summary>Per-frame probe tick; both machines idle-out after one pass.</summary>
+        private void TickVerificationProbes()
+        {
+            if (!probeEnvParsed) ParseProbeEnv();
+            if (probeSpamDone && probeSeekDone) return;
+            if (driver == null || !driver.HasAppliedPose) return;
+
+            if (!probeSpamDone && probeSpamLeft > 0)
+            {
+                if (!probeSpamStarted)
+                {
+                    if (driver.RoutineTime >= 5.0)
+                    {
+                        probeSpamStarted = true;
+                        probeSpamWait = 1;
+                    }
+                }
+                else if (probeSpamWait > 0)
+                {
+                    probeSpamWait--;
+                }
+                else if (!probeSpamSettleLogging)
+                {
+                    TogglePlacementMode();
+                    probeSpamSettleLogging = true;
+                    probeSpamWait = 3; // let the re-anchor settle before reading
+                }
+                else
+                {
+                    LogToggleProbe(++probeSpamCount);
+                    probeSpamLeft--;
+                    probeSpamSettleLogging = false;
+                    if (probeSpamLeft <= 0)
+                    {
+                        probeSpamDone = true;
+                    }
+                    else
+                    {
+                        probeSpamWait = 2; // ~5 frames between invocations
+                    }
+                }
+            }
+
+            if (!probeSeekDone && probeSeekTimes.Length > 0)
+            {
+                if (probeSeekWait > 0)
+                {
+                    probeSeekWait--;
+                    if (probeSeekWait == 0)
+                    {
+                        LogSeekProbe(probeSeekTimes[probeSeekIndex]);
+                        probeSeekIndex++;
+                        if (probeSeekIndex >= probeSeekTimes.Length)
+                        {
+                            if (!probeSeekModeFlipped)
+                            {
+                                // the brief requires the probes to fire after a
+                                // mode flip too: flip once, replay the list
+                                TogglePlacementMode();
+                                probeSeekModeFlipped = true;
+                                probeSeekIndex = 0;
+                            }
+                            else
+                            {
+                                probeSeekDone = true;
+                            }
+                        }
+                        else
+                        {
+                            ArmNextSeekProbe();
+                        }
+                    }
+                }
+                else
+                {
+                    ArmNextSeekProbe();
+                }
+            }
+        }
+
+        /// <summary>Fires one probe time through the scrubber's own seek path.</summary>
+        private void ArmNextSeekProbe()
+        {
+            driver.Seek(probeSeekTimes[probeSeekIndex]);
+            probeSeekWait = 2; // two settled poses before the render read
+        }
+
+        private void LogToggleProbe(int ordinal)
+        {
+            var slots = new StringBuilder();
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member == null) continue;
+                var c = slot.member.CoreCentre;
+                slots.Append($"{slot.slotGroup}=({c.x:F2},{c.z:F2});");
+            }
+            Debug.Log($"[toggle-probe] i={ordinal} mode={driver.placementMode} slots=({slots})");
+        }
+
+        private void LogSeekProbe(float requested)
+        {
+            var rendered = new StringBuilder();
+            var predicted = new StringBuilder();
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member == null) continue;
+                slot.member.MeasureRenderedPose(out var body, out _, out _, out _);
+                rendered.Append($"{slot.slotGroup}=({body.x:F2},{body.y:F2},{body.z:F2});");
+                Vector3 pos;
+                float rotY;
+                bool visible;
+                predicted.Append(string.IsNullOrEmpty(slot.slotGroup)
+                    ? $"{slot.slotGroup}=na;"
+                    : driver.formation.Evaluate(slot.slotGroup, (float)driver.RoutineTime, out pos, out rotY, out visible)
+                        ? $"{slot.slotGroup}=({pos.x:F2},{pos.z:F2});"
+                        : $"{slot.slotGroup}=miss;");
+            }
+            Debug.Log($"[seek-probe] t={requested:F2} actual={driver.RoutineTime:F2} rendered=({rendered})");
+            Debug.Log($"[seek-probe] t={requested:F2} predicted=({predicted})");
         }
 
         private void TogglePause()
