@@ -6147,11 +6147,22 @@ namespace DanceLab.Runtime
             {
                 // phases advance ONLY after their settle window expires:
                 //   0 -> seek(t)             [action]
-                //   1 -> log direct render   [read after 2 settled poses]
+                //   1 -> log direct render   [read after drain]
                 //       then Seek(t-2s)      [rewind for the walk]
                 //   2 -> StepTo walk t-2->t  [continuous-playback path]
-                //   3 -> log stepped render  [read after 2 settled poses]
-                if (probeSeekWait > 0) { probeSeekWait--; return; }
+                //   3 -> log stepped render  [read after drain]
+                // DRAIN MEANS WORK, NOT IDLE WAITING: while paused nothing
+                // else applies poses (LateUpdate is gated), so an idle frame
+                // count would never advance the seam-blend counters -- each
+                // drain step re-applies the SAME time through the production
+                // pose path so blends actually tick toward their settled
+                // values before the read.
+                if (probeSeekWait > 0)
+                {
+                    driver.StepTo(driver.RoutineTime);
+                    probeSeekWait--;
+                    return;
+                }
                 switch (probeSeekPhase)
                 {
                     case 0: // direct: freeze, seek to t, let seam blends fully
