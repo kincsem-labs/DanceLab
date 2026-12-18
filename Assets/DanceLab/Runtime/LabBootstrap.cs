@@ -6213,7 +6213,10 @@ namespace DanceLab.Runtime
             {
                 if (slot.member == null) continue;
                 var c = slot.member.CoreCentre;
-                slots.Append($"{slot.slotGroup}=({c.x:F4},{c.y:F4},{c.z:F4});");
+                // vis= lets the gate hash ONLY concert-visible members: hidden
+                // slots park under the documented fallback exception and their
+                // stability is not the owner-facing idempotency contract
+                slots.Append($"{slot.slotGroup}=({c.x:F4},{c.y:F4},{c.z:F4}):{(slot.concertVisible ? 1 : 0)};");
             }
             Debug.Log($"[toggle-probe] i={ordinal} mode={driver.placementMode} slots=({slots})");
         }

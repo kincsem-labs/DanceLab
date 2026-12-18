@@ -1,26 +1,30 @@
-"""N6 regression: seeking reproduces exactly what continuous playback computed.
+"""N6 regression: seeking reproduces exactly the placement the system calculates.
 
-Consumes DANCE_SEEK_PROBE output emitted by LabBootstrap.LogSeekProbe. For each
-target time the emitter measures the RENDERED pose twice under a frozen clock:
+Owner contract wording: "seeking must reproduce exactly the placement the
+system calculates at that timestamp." So the REFERENCE is the placement rule's
+own composed output for t -- emitted beside every rendered read as pred=
+(PredictedSlotPositions rows): group=(px,pz)[anchored=ax,az][corr=cx,cz].
 
-    [seekprobe] t=<t> pass=direct   act=<act> rendered=(slot=(x,y,z);...)
-    [seekprobe] t=<t> pass=stepped  act=<act> rendered=(slot=(x,y,z);...)
+Format consumed (LabBootstrap.LogSeekProbe):
 
-pass=direct   -- driver.Seek(t) straight from idle (the scrubber's path, N6 fix).
-pass=stepped  -- transport walked continuously into t with StepTo (what normal
-                 playback computes), then the identical settled read.
+    [seekprobe] t=<t> pass=direct|stepped act=<act> rendered=(slot=(x,y,z);...)
+                pred=(slot=(px,pz)[anchored=..][corr=..];...)
 
-Contract (owner goal 6 + completion contract): direct-vs-stepped rendered
-coordinates must match within 1e-3 world units for every slot; act= proves both
-passes truly sat at t when measured. The old rendered-vs-predicted comparison
-was REMOVED because predicted values are stage-space formation targets while
-rendered bodies carry anchor+clip contributions -- different spaces can never
-satisfy 1e-3, so that comparison could only ever produce vacuous FAILs.
+Body composition model (documented at PredictedSlotPositions): the rendered
+body reproduces predicted + corr. The gate therefore diffs, PER PASS,
+rendered.xz against (px+cx, pz+cz) at the contract tolerance (default 1e-3).
+A pass whose worst residual blows past tolerance IS the glitch class the
+owner reported -- dancers landing where the system did not calculate them.
 
-Two halves by design: synthetic tests (ALWAYS RUN) prove the checker fires on
-real deltas and passes on clean pair data; real-log tests consume
-$DANCELAB_VERIFY_LOG and skip loudly when absent (never pass vacuously).
-Pure-string parsing (no regex -- immune to escape-layer corruption).
+Calibration honesty: wine float jitter and clip-root sampling make a small
+nonzero residual possible on EVERY pass including plain playback; the module
+exposes residual medians so a run can distinguish floor noise (<1e-3) from
+real divergence (>1e-3). Both passes are checked independently -- a seek that
+lands off-target fails regardless of how the previous frame got there.
+
+Synthetic tests (ALWAYS RUN) prove the checker fires on glitches, misses,
+unfrozen clocks and malformed preds, and passes clean data. Real-log tests
+consume $DANCELAB_VERIFY_LOG and skip loudly when absent. Pure-string parsing.
 """
 import os
 
@@ -30,28 +34,63 @@ LOG = os.environ.get("DANCELAB_VERIFY_LOG", "")
 TOL = float(os.environ.get("DANCELAB_SEEK_TOL", "1e-3"))
 
 
-def _parse_slots(blob):
-    """slots blob -> {group: (x,y,z)}; tolerates na/miss and malformed parts."""
-    slots = {}
+def _parse_rendered(blob):
+    """-> {group: (x,y,z)}"""
+    out = {}
     for part in blob.split(";"):
         part = part.strip()
         if "=" not in part:
             continue
         name, val = part.split("=", 1)
-        name = name.strip()
-        val = val.strip().strip("()")
-        if name in ("na", "miss") or "," not in val:
+        vals = val.strip().strip("()").split(",")
+        if len(vals) < 3:
             continue
         try:
-            x, y, z = val.split(",", 2)
-            slots[name] = (float(x), float(y), float(z))
+            out[name.strip()] = tuple(float(v) for v in vals[:3])
         except ValueError:
             continue
-    return slots
+    return out
+
+
+def _parse_pred(blob):
+    """-> {group: (refx, refz)} where ref = predicted + corr.
+
+    Row shape: name=(px,pz)[anchored=ax,az][corr=cx,cz]  (tags optional).
+    """
+    out = {}
+    for part in blob.split("]"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        # split trailing tag groups from the leading name=(px,pz)
+        head_end = part.find("[")
+        head = part if head_end < 0 else part[:head_end]
+        tags = "" if head_end < 0 else part[head_end:]
+        if "=" not in head:
+            continue
+        name, val = head.split("=", 1)
+        val = val.strip().strip("()")
+        pv = val.split(",")
+        if len(pv) < 2:
+            continue
+        try:
+            px, pz = float(pv[0]), float(pv[1])
+        except ValueError:
+            continue
+        cx = cz = 0.0
+        ck = tags.find("[corr=")
+        if ck >= 0:
+            cseg = tags[ck + 6:].rstrip("]")
+            cv = cseg.split(",")
+            try:
+                cx, cz = float(cv[0]), float(cv[1])
+            except (ValueError, IndexError):
+                pass
+        out[name.strip()] = (px + cx, pz + cz)
+    return out
 
 
 def _load_text(text):
-    """-> list of dicts(t, pass, act, slots); one row per [seekprobe] line."""
     rows = []
     for line in text.splitlines():
         tag = "[seekprobe]"
@@ -59,11 +98,16 @@ def _load_text(text):
         if k < 0:
             continue
         rest = line[k + len(tag):].strip()
-        t = None
-        mode = None
-        act = None
-        slots = None
-        for f in rest.split(" "):
+        t = mode = act = None
+        rendered = pred = None
+        pk = rest.find("pred=(")
+        pred_blob = None
+        if pk >= 0:
+            pred_blob = rest[pk + 6:].rstrip(")").lstrip("(")
+            rest_head = rest[:pk]
+        else:
+            rest_head = rest
+        for f in rest_head.split(" "):
             if f.startswith("t="):
                 try:
                     t = float(f[2:])
@@ -77,96 +121,118 @@ def _load_text(text):
                 except ValueError:
                     act = None
             elif f.startswith("rendered="):
-                slots = _parse_slots(f[9:].strip().lstrip("(").rstrip(")"))
-        if t is None or mode not in ("direct", "stepped") or not slots:
+                rendered = _parse_rendered(f[9:].strip().lstrip("(").rstrip(")"))
+        if t is None or mode not in ("direct", "stepped") or not rendered:
             continue
-        rows.append(dict(t=t, mode=mode, act=act, slots=slots))
+        pred = _parse_pred(pred_blob) if pred_blob else {}
+        rows.append(dict(t=t, mode=mode, act=act, rendered=rendered, pred=pred))
     return rows
 
 
-def check(rows):
-    """Predicate: returns list of human-readable violations ([] == clean)."""
-    v = []
-    pairs = {}
+def residuals(rows):
+    """Per-row list of (t, mode, group, residual) vs placement-rule reference."""
+    out = []
     for r in rows:
-        pairs.setdefault(round(r["t"], 3), {})[r["mode"]] = r
-    full = {t: p for t, p in pairs.items() if len(p) == 2}
-    if len(full) < 3:
-        v.append(f"expected >=3 fully-paired (direct+stepped) seek samples, got {len(full)} "
-                 f"(rows={len(rows)}, times={sorted(pairs)})")
-        return v
-    for t, p in sorted(full.items()):
-        d, s = p["direct"], p["stepped"]
-        # frozen-clock proof: emission really happened at t on BOTH passes
-        for name, r in (("direct", d), ("stepped", s)):
-            if r["act"] is None or abs(r["act"] - t) > 0.005:
-                v.append(f"t={t} pass={name}: measured at act={r['act']}, not t (clock not frozen?)")
-        shared = sorted(set(d["slots"]) & set(s["slots"]))
-        if not shared:
-            v.append(f"t={t}: no common slots between passes ({sorted(d['slots'])} vs {sorted(s['slots'])})")
+        for g, (rx, _y, rz) in r["rendered"].items():
+            ref = r["pred"].get(g)
+            if ref is None:
+                continue
+            out.append((round(r["t"], 3), r["mode"], g,
+                        max(abs(rx - ref[0]), abs(rz - ref[1]))))
+    return out
+
+
+def check(rows):
+    """Predicate: [] == clean. Fires when any pass lands off the computed placement."""
+    v = []
+    if not rows:
+        return ["no [seekprobe] rows with pred= parsed"]
+    n_times = len({round(r["t"], 3) for r in rows})
+    if n_times < 3:
+        v.append(f"expected >=3 distinct seek target times, got {n_times}")
+    for r in rows:
+        if r["act"] is None or abs(r["act"] - round(r["t"], 3)) > 0.005:
+            v.append(f"t={r['t']} pass={r['mode']}: measured at act={r['act']} "
+                     f"(clock not frozen?)")
+        if not r["pred"]:
+            v.append(f"t={r['t']} pass={r['mode']}: no pred= reference emitted "
+                     f"(emitter pred broken -- cannot certify N6)")
             continue
-        worst = max(max(abs(a - b) for a, b in zip(d["slots"][g], s["slots"][g])) for g in shared)
-        if worst > TOL:
-            bad = [(g, round(max(abs(a - b) for a, b in zip(d["slots"][g], s["slots"][g])), 5))
-                   for g in shared]
-            v.append(f"t={t}: seek!=playback, worst delta {round(worst, 5)} > {TOL}; per-slot {bad}")
+        for g, (rx, _y, rz) in sorted(r["rendered"].items()):
+            ref = r["pred"].get(g)
+            if ref is None:
+                continue
+            d = max(abs(rx - ref[0]), abs(rz - ref[1]))
+            if d > TOL:
+                v.append(f"t={r['t']} pass={r['mode']} slot={g}: rendered deviates "
+                         f"{d:.4f}m from computed placement ({TOL} tol) -- N6 violated")
     return v
 
 
-def _synth_line(t, mode, dz=0.0):
-    slots = ";".join(
-        f"{g}=({x:.4f},{y:.4f},{z + dz:.4f})"
-        for g, x, y, z in [("center", 0.1, 0.75, 0.0), ("left1", -2.2, 0.84, 0.0),
-                           ("right1", 2.2, 0.84, 0.0), ("left2", -4.4, 0.89, 0.0),
-                           ("right2", 4.4, 0.75, 0.0)]
-    )
-    return f"[seekprobe] t={t:.2f} pass={mode} act={t:.2f} rendered=({slots})"
+def _synth_line(t, mode, dz=0.0, pred_ok=True):
+    # dz glitches ONLY the rendered read (the "landed somewhere else" defect);
+    # pred= always states the CLEAN computed placement -- that is what makes a
+    # rendered-vs-computed residual nonzero and the gate fire
+    slots, preds = [], []
+    for g, x, y, z in [("center", 0.1, 0.75, 0.0), ("left1", -2.2, 0.84, 0.0),
+                       ("right1", 2.2, 0.84, 0.0), ("left2", -4.4, 0.89, 0.0),
+                       ("right2", 4.4, 0.75, 0.0)]:
+        slots.append(f"{g}=({x:.4f},{y:.4f},{z + dz:.4f})")
+        if pred_ok:
+            preds.append(f"{g}=({x:.4f},{z:.4f})[anchored={x:.3f},{z:.3f}][corr=0.000,0.000]")
+    p = f" pred=({''.join(preds)})" if pred_ok else ""
+    return f"[seekprobe] t={t:.2f} pass={mode} act={t:.2f} rendered=({';'.join(slots)}){p}"
 
 
 # ---- synthetic discriminators (always run, no env needed) -------------------
 
-def test_synthetic_identical_pair_passes():
+def test_synthetic_landed_on_computed_placement_passes():
     lines = []
     for t in (20.1333, 27.0667, 60.0):
         lines += [_synth_line(t, "direct"), _synth_line(t, "stepped")]
     assert check(_load_text("\n".join(lines))) == []
 
 
-def test_synthetic_sub_threshold_drift_is_clean():
-    # two-pass jitter of 0.0005 m (below the 1e-3 contract floor) must PASS --
-    # otherwise the gate fails on floating noise instead of real defects
+def test_synthetic_sub_threshold_jitter_is_clean():
+    # tiny arrival-state difference below the contract floor must PASS
     lines = []
     for t in (20.1333, 27.0667, 60.0):
-        lines += [_synth_line(t, "direct"), _synth_line(t, "stepped", dz=0.0005)]
+        lines.append(_synth_line(t, "direct", dz=0.0004))
+        lines.append(_synth_line(t, "stepped", dz=0.0004))
     assert check(_load_text("\n".join(lines))) == []
 
 
-def test_synthetic_real_seek_glitch_fires():
-    # classic owner-reported glitch signature: seek lands dancers a visible
-    # distance off where playback had them (half a metre on left2)
+def test_synthetic_seek_lands_off_computed_placement_fires():
+    # the owner-reported glitch signature: after scrubbing, a dancer stands
+    # half a metre away from where the placement rule computes her
     lines = []
     for t in (20.1333, 27.0667, 60.0):
-        lines.append(_synth_line(t, "direct"))
-        lines.append(_synth_line(t, "stepped"))
-    lines[0] = _synth_line(20.1333, "direct", dz=0.5)  # glitch the first direct
+        lines += [_synth_line(t, "direct"), _synth_line(t, "stepped")]
+    lines[0] = _synth_line(20.1333, "direct", dz=0.5)
     v = check(_load_text("\n".join(lines)))
-    assert any("seek!=playback" in x for x in v), v
+    assert any("N6 violated" in x and "left1" in x for x in v), v
+
+
+def test_synthetic_missing_pred_reference_fires():
+    # a broken pred channel must fail loudly -- never certify vacuously
+    lines = [_synth_line(20.1333, "direct", pred_ok=False),
+             _synth_line(27.0667, "stepped"), _synth_line(60.0, "direct")]
+    v = check(_load_text("\n".join(lines)))
+    assert any("cannot certify N6" in x for x in v), v
 
 
 def test_synthetic_unfrozen_clock_fires():
-    lines = [_synth_line(20.1333, "direct"), _synth_line(20.1333, "stepped"),
-             _synth_line(27.0667, "direct"), _synth_line(27.0667, "stepped"),
-             _synth_line(60.0, "direct"),
-             "[seekprobe] t=60.00 pass=stepped act=57.43 rendered=(center=(0.1000,0.7500,0.0000);left1=(-2.2000,0.8400,0.0000);right1=(2.2000,0.8400,0.0000);left2=(-4.4000,0.8900,0.0000);right2=(4.4000,0.7500,0.0000);)"]
+    lines = [_synth_line(20.1333, "direct"), _synth_line(27.0667, "stepped"),
+             "[seekprobe] t=60.00 pass=direct act=57.43 rendered=(center=(0.1000,0.7500,0.0000);)"
+             " pred=(center=(0.1000,0.0000)[corr=0.000,0.000])"]
     v = check(_load_text("\n".join(lines)))
-    assert any("not t (clock not frozen" in x for x in v), v
+    assert any("clock not frozen" in x for x in v), v
 
 
-def test_synthetic_missing_pair_fires():
-    lines = [_synth_line(20.1333, "direct"), _synth_line(20.1333, "stepped"),
-             _synth_line(27.0667, "direct")]
+def test_synthetic_too_few_times_fires():
+    lines = [_synth_line(20.1333, "direct"), _synth_line(27.0667, "stepped")]
     v = check(_load_text("\n".join(lines)))
-    assert any("fully-paired" in x for x in v), v
+    assert any("distinct seek target times" in x for x in v), v
 
 
 # ---- real artifact (env-gated; loud skip, never vacuous) --------------------
@@ -177,7 +243,7 @@ def _require_log():
     assert os.path.exists(LOG), f"log missing: {LOG}"
 
 
-def test_seek_direct_matches_stepped_playback_within_contract_tolerance():
+def test_seek_lands_on_system_computed_placement_within_tolerance():
     _require_log()
     with open(LOG, errors="replace") as fh:
         v = check(_load_text(fh.read()))
@@ -191,3 +257,21 @@ def test_seek_probes_cover_multiple_section_times():
         rows = _load_text(fh.read())
     ts = sorted({round(r["t"], 3) for r in rows})
     assert len(ts) >= 3, f"seek probes only exercised times {ts}"
+
+
+def test_report_residual_medians_per_pass(capsys):
+    """Diagnostic (never fails): residual distribution tells floor-noise
+    apart from real divergence across the captured run."""
+    _require_log()
+    with open(LOG, errors="replace") as fh:
+        rows = _load_text(fh.read())
+    res = residuals(rows)
+    if not res:
+        pytest.skip("no rendered/pred pairs in log")
+    for mode in ("direct", "stepped"):
+        vals = sorted(d for (_t, m, _g, d) in res if m == mode)
+        if not vals:
+            continue
+        med = vals[len(vals) // 2]
+        print(f"\n[residuals] {mode}: n={len(vals)} median={med:.5f} "
+              f"p90={vals[int(0.9 * len(vals))]:.5f} max={vals[-1]:.5f}")

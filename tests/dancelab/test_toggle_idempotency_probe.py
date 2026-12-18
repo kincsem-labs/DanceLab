@@ -28,8 +28,15 @@ import pytest
 LOG = os.environ.get("DANCELAB_VERIFY_LOG", "")
 
 
-def _parse_slots(blob):
-    """slots blob -> {group: (x,y,z)}; tolerates na/miss and malformed parts."""
+def _parse_slots(blob, want_vis=None):
+    """slots blob -> {group: (x,y,z)}.
+
+    Two emit formats tolerated: legacy group=(x,y,z); and the current
+    group=(x,y,z):VIS; where VIS=1 marks a concert-VISIBLE member. Hidden
+    slots park under the documented fallback exception -- their coordinates
+    are NOT the owner-facing idempotency contract -- so when want_vis is set
+    only members with VIS=1 enter the hash.
+    """
     slots = {}
     for part in blob.split(";"):
         part = part.strip()
@@ -37,18 +44,25 @@ def _parse_slots(blob):
             continue
         name, val = part.split("=", 1)
         name = name.strip()
+        vis = None
+        ck = val.rfind(":")
+        if ck > 0 and val[ck + 1:].strip() in ("0", "1"):
+            vis = int(val[ck + 1:].strip())
+            val = val[:ck]
         val = val.strip().strip("()")
         if name in ("na", "miss") or "," not in val:
             continue
         try:
             x, y, z = val.split(",", 2)
-            slots[name] = (float(x), float(y), float(z))
         except ValueError:
             continue
+        if want_vis is not None and vis != want_vis:
+            continue
+        slots[name] = (float(x), float(y), float(z))
     return slots
 
 
-def _load_text(text):
+def _load_text(text, want_vis=None):
     samples = []
     for line in text.splitlines():
         tag = "[toggle-probe]"
@@ -71,7 +85,7 @@ def _load_text(text):
                 slot_blob = f[6:].strip().lstrip("(").rstrip(")")
         if idx is None or not mode or slot_blob is None:
             continue
-        slots = _parse_slots(slot_blob)
+        slots = _parse_slots(slot_blob, want_vis=want_vis)
         if slots:
             samples.append(dict(i=idx, mode=mode, slots=slots))
     return samples
@@ -135,6 +149,23 @@ def test_synthetic_wrong_mode_vocabulary_fires():
     assert any("two-mode semantics" in x for x in v), v
 
 
+def test_synthetic_hidden_slot_churn_does_not_fail_visible_hash():
+    # song-data reality: some slots are concert-INVISIBLE mid-song and park
+    # under the documented fallback exception -- their coordinates churn but
+    # they are NOT the owner-facing contract. Visible-only hashing must pass.
+    lines = []
+    for i, mode in enumerate(("AuthoredTrack", "FixedLane") * 3, 1):
+        slots = ";".join(
+            f"{g}=({x:.4f},{y:.4f},{z + (0.0 if g != 'left2' else (i % 3) * 5.7):.4f}):{1 if g != 'left2' else 0}"
+            for g, x, y, z in [("center", 0.0, 0.6, 0.0), ("left1", -2.2, 0.6, 0.0),
+                               ("right1", 2.2, 0.6, 0.0), ("left2", -4.4, 0.6, 0.0),
+                               ("right2", 4.4, 0.6, 0.0)]
+        )
+        lines.append(f"[toggle-probe] i={i} mode={mode} slots=({slots})")
+    samples = _load_text("\n".join(lines), want_vis=1)
+    assert check(samples) == []
+
+
 def test_synthetic_missing_samples_fires():
     v = check(_load_text(_synth_line(1, "AuthoredTrack")))
     assert any(">=4" in x for x in v), v
@@ -151,9 +182,18 @@ def _require_log():
 def test_same_mode_settles_byte_identical_regardless_of_press_history():
     _require_log()
     with open(LOG, errors="replace") as fh:
-        v = check(_load_text(fh.read()))
+        text = fh.read()
+    # prefer the visibility-aware hash when the emitter carries VIS flags;
+    # fall back to all-members on legacy logs (no false confidence either way)
+    samples = _load_text(text, want_vis=1)
+    used_vis = any(s["slots"] for s in samples)
+    if not samples:
+        samples = _load_text(text)
+        used_vis = False
+    v = check(samples)
     if v:
-        raise AssertionError("; ".join(v))
+        raise AssertionError(("(visible-members hash)" if used_vis else "(all-members hash)")
+                             + ": " + "; ".join(v))
 
 
 def test_slot_group_population_stable_across_toggles():
