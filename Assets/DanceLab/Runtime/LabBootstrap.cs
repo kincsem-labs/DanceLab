@@ -6028,6 +6028,7 @@ namespace DanceLab.Runtime
         private int probeSeekWait;
         private const float ProbeSeekWalkBackSeconds = 2.0f;
         private const int ProbeSeekWalkGuardSteps = 600; // 10 s @ 60 Hz walk cap
+        private const int ProbeSeekDrainFrames = 45; // > the ~30-frame seam-blend tail
 
         /// <summary>Parses both probe env vars exactly once.</summary>
         private void ParseProbeEnv()
@@ -6149,11 +6150,14 @@ namespace DanceLab.Runtime
                 if (probeSeekWait > 0) { probeSeekWait--; return; }
                 switch (probeSeekPhase)
                 {
-                    case 0: // direct: freeze, seek to t, wait two settled poses
+                    case 0: // direct: freeze, seek to t, let seam blends fully
+                             // drain before reading (~30 frames past pin
+                             // release still tick; 2-frame reads at cut
+                             // boundaries sample mid-blend phase mismatches)
                         driver.paused = true;
                         driver.Seek(probeSeekTimes[probeSeekIndex]);
                         probeSeekPhase = 1;
-                        probeSeekWait = 2;
+                        probeSeekWait = ProbeSeekDrainFrames;
                         break;
                     case 1: // log the direct render, rewind 2 s, start the walk
                         LogSeekProbe(probeSeekTimes[probeSeekIndex], "direct");
@@ -6180,7 +6184,7 @@ namespace DanceLab.Runtime
                                 driver.StepTo(target); // exact landing, no frame over
                             }
                             probeSeekPhase = 3;
-                            probeSeekWait = 2;
+                            probeSeekWait = ProbeSeekDrainFrames;
                         }
                         break;
                     case 3: // log the stepped render; on to the next target
