@@ -1,64 +1,146 @@
 """N2/N12 regression: repeated lanes-toggle presses are position-idempotent.
 
-Consumes DANCE_TOGGLE_SPAM=N output emitted by LabBootstrap.LogToggleProbe:
-    [toggle-probe] i=<idx> mode=<AuthoredTrack|FixedLane> slots=(group=(x,z);...)
-Contract: within each mode, EVERY settled sample must share byte-identical per-group
-coordinates regardless of intermediate press history (toggling cannot accumulate
-drift), and exactly TWO legal modes must appear (N12 semantics). Pure-string parser
-(no regex — immune to escape-layer corruption). Skips loudly when artifact absent.
+Consumes DANCE_TOGGLE_SPAM=N output emitted by LabBootstrap.LogToggleProbe.
+The emitter FREEZES the transport during the mash, so choreography motion
+cannot pollute the hashes -- any coordinate difference between samples of the
+same mode IS accumulated placement drift, which is exactly the defect class
+under test. Format (F4 triplets):
+
+    [toggle-probe] i=<idx> mode=<AuthoredTrack|FixedLane> slots=(group=(x,y,z);...)
+
+Contract: within each mode, EVERY settled sample must share byte-identical
+per-group (x,y,z) coordinates regardless of press history, exactly TWO legal
+modes appear (N12 semantics), and the slot population is stable across flips.
+
+Two halves by design:
+  * Synthetic tests (ALWAYS RUN) feed crafted logs through the same parser +
+    predicate code and prove the checker fires on drift and passes on clean
+    data -- the gate cannot be silently vacuous.
+  * Real-log tests consume $DANCELAB_VERIFY_LOG when provided (wine capture);
+    they skip loudly otherwise, never pass vacuously.
+Pure-string parsing (no regex -- immune to escape-layer corruption).
 """
-import os
 import hashlib
+import os
+
 import pytest
 
 LOG = os.environ.get("DANCELAB_VERIFY_LOG", "")
 
 
 def _parse_slots(blob):
+    """slots blob -> {group: (x,y,z)}; tolerates na/miss and malformed parts."""
     slots = {}
     for part in blob.split(";"):
         part = part.strip()
         if "=" not in part:
             continue
         name, val = part.split("=", 1)
+        name = name.strip()
         val = val.strip().strip("()")
         if name in ("na", "miss") or "," not in val:
             continue
         try:
-            x, z = val.split(",", 1)
-            slots[name.strip()] = (float(x), float(z))
+            x, y, z = val.split(",", 2)
+            slots[name] = (float(x), float(y), float(z))
         except ValueError:
             continue
     return slots
 
 
-def _load(path):
+def _load_text(text):
     samples = []
-    with open(path, errors="replace") as fh:
-        for line in fh:
-            tag = "[toggle-probe]"
-            k = line.find(tag)
-            if k < 0:
-                continue
-            rest = line[k + len(tag):].strip()
-            fields = rest.split(" ")
-            idx = None
-            mode = None
-            slot_blob = None
-            for f in fields:
-                if f.startswith("i="):
+    for line in text.splitlines():
+        tag = "[toggle-probe]"
+        k = line.find(tag)
+        if k < 0:
+            continue
+        rest = line[k + len(tag):].strip()
+        idx = None
+        mode = None
+        slot_blob = None
+        for f in rest.split(" "):
+            if f.startswith("i="):
+                try:
                     idx = int(f[2:])
-                elif f.startswith("mode="):
-                    mode = f[5:]
-                elif f.startswith("slots="):
-                    slot_blob = f[6:].strip().lstrip("(").rstrip(")")
-            if idx is None or not mode or slot_blob is None:
-                continue
-            slots = _parse_slots(slot_blob)
-            if slots:
-                samples.append(dict(i=idx, mode=mode, slots=slots))
+                except ValueError:
+                    idx = None
+            elif f.startswith("mode="):
+                mode = f[5:]
+            elif f.startswith("slots="):
+                slot_blob = f[6:].strip().lstrip("(").rstrip(")")
+        if idx is None or not mode or slot_blob is None:
+            continue
+        slots = _parse_slots(slot_blob)
+        if slots:
+            samples.append(dict(i=idx, mode=mode, slots=slots))
     return samples
 
+
+def _hash(sample):
+    return hashlib.sha256(repr(sorted(sample["slots"].items())).encode()).hexdigest()
+
+
+def check(samples):
+    """Predicate: returns list of human-readable violations ([] == clean)."""
+    v = []
+    if len(samples) < 4:
+        v.append(f"expected >=4 toggle-probe samples, got {len(samples)}")
+        return v
+    by_mode = {}
+    for smp in samples:
+        by_mode.setdefault(smp["mode"], set()).add(_hash(smp))
+    modes = set(by_mode)
+    if modes != {"AuthoredTrack", "FixedLane"}:
+        v.append(f"N12 two-mode semantics violated: probe logged modes {sorted(modes)}")
+    for mode, hashes in sorted(by_mode.items()):
+        if len(hashes) != 1:
+            v.append(f"{mode}: toggling accumulated drift - {len(hashes)} distinct settled states")
+    counts = {frozenset(s["slots"]) for s in samples}
+    if len(counts) != 1:
+        v.append(f"slot population changed between flips: {[sorted(c) for c in counts]}")
+    return v
+
+
+def _synth_line(i, mode, dz=0.0):
+    slots = ";".join(
+        f"{g}=({x:.4f},{y:.4f},{z + dz:.4f})"
+        for g, x, y, z in [("center", 0.0, 0.6, 0.0), ("left1", -2.2, 0.6, 0.0),
+                           ("right1", 2.2, 0.6, 0.0), ("left2", -4.4, 0.6, 0.0),
+                           ("right2", 4.4, 0.6, 0.0)]
+    )
+    return f"[toggle-probe] i={i} mode={mode} slots=({slots})"
+
+
+# ---- synthetic discriminators (always run, no env needed) -------------------
+
+def test_synthetic_clean_mash_passes():
+    text = "\n".join(_synth_line(i, "AuthoredTrack" if i % 2 else "FixedLane") for i in range(1, 7))
+    assert check(_load_text(text)) == []
+
+
+def test_synthetic_drift_between_presses_fires():
+    # press #4 lands left2 one centimetre off: silent outward drift, sub-pixel,
+    # below any visual threshold -- only byte-identity catches it
+    lines = [_synth_line(1, "AuthoredTrack"), _synth_line(2, "FixedLane")]
+    drifted = _synth_line(3, "AuthoredTrack", dz=0.01)
+    lines += [drifted, _synth_line(4, "FixedLane")]
+    v = check(_load_text("\n".join(lines)))
+    assert any("accumulated drift" in x for x in v), v
+
+
+def test_synthetic_wrong_mode_vocabulary_fires():
+    text = "\n".join(_synth_line(i, m) for i, m in enumerate(["AuthoredTrack", "Lanes", "AuthoredTrack", "Lanes", "AuthoredTrack", "FixedLane"], 1))
+    v = check(_load_text(text))
+    assert any("two-mode semantics" in x for x in v), v
+
+
+def test_synthetic_missing_samples_fires():
+    v = check(_load_text(_synth_line(1, "AuthoredTrack")))
+    assert any(">=4" in x for x in v), v
+
+
+# ---- real artifact (env-gated; loud skip, never vacuous) --------------------
 
 def _require_log():
     if not LOG:
@@ -68,23 +150,16 @@ def _require_log():
 
 def test_same_mode_settles_byte_identical_regardless_of_press_history():
     _require_log()
-    s = _load(LOG)
-    assert len(s) >= 4, f"expected >=4 toggle-probe samples, got {len(s)}"
-    by_mode = {}
-    for smp in s:
-        h = hashlib.sha256(repr(sorted(smp["slots"].items())).encode()).hexdigest()
-        by_mode.setdefault(smp["mode"], set()).add(h)
-    modes = set(by_mode)
-    assert modes == {"AuthoredTrack", "FixedLane"}, (
-        f"N12 two-mode semantics violated: probe logged modes {sorted(modes)}")
-    for mode, hashes in sorted(by_mode.items()):
-        assert len(hashes) == 1, (
-            f"{mode}: toggling accumulated drift - {len(hashes)} distinct settled states")
+    with open(LOG, errors="replace") as fh:
+        v = check(_load_text(fh.read()))
+    if v:
+        raise AssertionError("; ".join(v))
 
 
 def test_slot_group_population_stable_across_toggles():
     _require_log()
-    s = _load(LOG)
-    counts = {frozenset(smp["slots"]) for smp in s}
+    with open(LOG, errors="replace") as fh:
+        samples = _load_text(fh.read())
+    counts = {frozenset(s["slots"]) for s in samples}
     assert len(counts) == 1, (
         f"slot population changed between flips: {[sorted(c) for c in counts]}")

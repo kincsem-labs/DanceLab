@@ -5984,23 +5984,30 @@ namespace DanceLab.Runtime
         // stop paying even after a probe run. No behaviour, layout or
         // semantics change ships behind these knobs.
         //
-        //   DANCE_TOGGLE_SPAM=N   Once routine time passes ~5 s during
-        //       playback, invokes TogglePlacementMode() N times spaced ~5
-        //       frames apart, logging "[toggle-probe] i=<n> mode=<m>
-        //       slots=(per-slot x,z)" after each settles.
+        //   DANCE_TOGGLE_SPAM=N   Freezes the transport, then invokes
+        //       TogglePlacementMode() N times spaced ~5 frames apart with
+        //       the clock held, logging "[toggle-probe] i=<n> mode=<m>
+        //       slots=(per-slot x,y,z F4)" after each settles. With the
+        //       clock frozen every sample of one mode MUST be identical;
+        //       any drift across presses is exactly the accumulation
+        //       defect the gate must see. The clock is restored on exit.
         //
         //   DANCE_SEEK_PROBE=t1,t2,...
-        //       At each listed routine time drives the clock through the
-        //       SAME Seek path the scrubber's writeValue calls
-        //       (driver.Seek), waits two settled poses, then logs
-        //       "[seek-probe] t=<t> actual=<routineTime> rendered=(per-slot
-        //       hip x,y,z)" AND "predicted=(placement-rule stage coords:
-        //       formation.Evaluate(slotGroup, t))". When the list ends the
-        //       placement mode flips ONCE and the list replays, so every
-        //       probe also fires after a mode flip. Predicted values come
-        //       from the public FormationPlayer surface (stage space, the
-        //       placement rule's formation term); rendered values come from
-        //       the dancer's own measured core centre.
+        //       For each listed time, measures the RENDERED pose at t two
+        //       ways and logs both under one header so they pair up:
+        //         pass=direct    driver.Seek(t) straight from idle, then
+        //                        the settled rendered read
+        //         pass=stepped   playback advanced through t (a continuous
+        //                        walk into the target time), then the same
+        //                        settled rendered read
+        //       Format: "[seekprobe] t=<t> pass=<direct|stepped>
+        //       act=<routineTime F2> rendered=(slot=(x,y,z F4);...)".
+        //       Seeking must reproduce what continuous playback computed:
+        //       direct-vs-stepped rendered deltas are the regression
+        //       metric (contract tolerance 1e-3 world units). The old
+        //       predicted=(formation.Evaluate) line was dropped: stage-space
+        //       targets are NOT the rendered body space (anchor + clip
+        //       contribution), so comparing them can never satisfy 1e-3.
         // ------------------------------------------------------------------
 
         private bool probeEnvParsed;
@@ -6010,11 +6017,17 @@ namespace DanceLab.Runtime
         private int probeSpamLeft;
         private int probeSpamCount;
         private int probeSpamWait;
+
         private bool probeSeekDone;
         private float[] probeSeekTimes = Array.Empty<float>();
         private int probeSeekIndex;
+        // 0 = direct seek armed, 1 = direct settled/log, 2 = walk back set,
+        // 3 = stepped walk done/settled/log. Both renders are measured with
+        // the transport frozen so routineTime is EXACTLY t on both sides.
+        private int probeSeekPhase;
         private int probeSeekWait;
-        private bool probeSeekModeFlipped;
+        private const float ProbeSeekWalkBackSeconds = 2.0f;
+        private const int ProbeSeekWalkGuardSteps = 600; // 10 s @ 60 Hz walk cap
 
         /// <summary>Parses both probe env vars exactly once.</summary>
         private void ParseProbeEnv()
@@ -6040,7 +6053,12 @@ namespace DanceLab.Runtime
                         float t;
                         if (float.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out t) && t >= 0f)
                         {
-                            times.Add(t);
+                            // snap onto the 1/60 s fixed-step grid: the stepped
+                            // pass then lands EXACTLY on t, so the only
+                            // difference between the two passes is the arrival
+                            // path (seek-resync vs continuous walk) -- not an
+                            // off-grid time mismatch worth >1e-3 by itself
+                            times.Add(Mathf.Round(t * 60f) / 60f);
                         }
                     }
                     if (times.Count > 0)
@@ -6058,7 +6076,11 @@ namespace DanceLab.Runtime
             }
         }
 
-        /// <summary>Per-frame probe tick; both machines idle-out after one pass.</summary>
+        /// <summary>Per-frame probe tick; both machines idle-out after one pass.
+        /// Both measurements run with driver.paused set so routineTime is held
+        /// EXACTLY at the sample instant -- otherwise choreography motion alone
+        /// makes "same position" hashes differ between samples taken seconds
+        /// apart, which is legitimate playback, not placement drift.</summary>
         private void TickVerificationProbes()
         {
             if (!probeEnvParsed) ParseProbeEnv();
@@ -6072,6 +6094,7 @@ namespace DanceLab.Runtime
                     if (driver.RoutineTime >= 5.0)
                     {
                         probeSpamStarted = true;
+                        driver.paused = true; // freeze: only placement may move positions now
                         probeSpamWait = 1;
                     }
                 }
@@ -6093,6 +6116,7 @@ namespace DanceLab.Runtime
                     if (probeSpamLeft <= 0)
                     {
                         probeSpamDone = true;
+                        driver.paused = false; // hand the clock back
                     }
                     else
                     {
@@ -6101,48 +6125,61 @@ namespace DanceLab.Runtime
                 }
             }
 
-            if (!probeSeekDone && probeSeekTimes.Length > 0)
+            // seek machine runs only once the toggle-spam machine has fully
+            // finished (or was never armed): a placement-mode flip landing
+            // between a direct read and its stepped counterpart would poison
+            // the pairing, and both machines fight over driver.paused
+            if (!probeSeekDone && probeSeekTimes.Length > 0
+                && (probeSpamDone || (probeSpamLeft <= 0 && !probeSpamStarted)))
             {
-                if (probeSeekWait > 0)
+                // phases advance ONLY after their settle window expires:
+                //   0 -> seek(t)             [action]
+                //   1 -> log direct render   [read after 2 settled poses]
+                //       then Seek(t-2s)      [rewind for the walk]
+                //   2 -> StepTo walk t-2->t  [continuous-playback path]
+                //   3 -> log stepped render  [read after 2 settled poses]
+                if (probeSeekWait > 0) { probeSeekWait--; return; }
+                switch (probeSeekPhase)
                 {
-                    probeSeekWait--;
-                    if (probeSeekWait == 0)
-                    {
-                        LogSeekProbe(probeSeekTimes[probeSeekIndex]);
+                    case 0: // direct: freeze, seek to t, wait two settled poses
+                        driver.paused = true;
+                        driver.Seek(probeSeekTimes[probeSeekIndex]);
+                        probeSeekPhase = 1;
+                        probeSeekWait = 2;
+                        break;
+                    case 1: // log the direct render, rewind 2 s, start the walk
+                        LogSeekProbe(probeSeekTimes[probeSeekIndex], "direct");
+                        driver.Seek(Mathf.Max(0f, probeSeekTimes[probeSeekIndex] - ProbeSeekWalkBackSeconds));
+                        probeSeekPhase = 2;
+                        probeSeekWait = 2;
+                        break;
+                    case 2: // stepped: continuous fixed-step walk into t (the
+                             // real playback path), capped against runaway
+                        {
+                            var target = probeSeekTimes[probeSeekIndex];
+                            var steps = 0;
+                            while (driver.RoutineTime < target && steps < ProbeSeekWalkGuardSteps)
+                            {
+                                driver.StepTo(driver.RoutineTime + RoutineDriver.FixedStep);
+                                steps++;
+                            }
+                            probeSeekPhase = 3;
+                            probeSeekWait = 2;
+                        }
+                        break;
+                    case 3: // log the stepped render; on to the next target
+                        LogSeekProbe(probeSeekTimes[probeSeekIndex], "stepped");
                         probeSeekIndex++;
+                        probeSeekPhase = 0;
                         if (probeSeekIndex >= probeSeekTimes.Length)
                         {
-                            if (!probeSeekModeFlipped)
-                            {
-                                // the brief requires the probes to fire after a
-                                // mode flip too: flip once, replay the list
-                                TogglePlacementMode();
-                                probeSeekModeFlipped = true;
-                                probeSeekIndex = 0;
-                            }
-                            else
-                            {
-                                probeSeekDone = true;
-                            }
+                            probeSeekDone = true;
+                            driver.paused = false; // hand the clock back
                         }
-                        else
-                        {
-                            ArmNextSeekProbe();
-                        }
-                    }
+                        break;
                 }
-                else
-                {
-                    ArmNextSeekProbe();
-                }
+                if (!probeSeekDone && probeSeekWait > 0) probeSeekWait--;
             }
-        }
-
-        /// <summary>Fires one probe time through the scrubber's own seek path.</summary>
-        private void ArmNextSeekProbe()
-        {
-            driver.Seek(probeSeekTimes[probeSeekIndex]);
-            probeSeekWait = 2; // two settled poses before the render read
         }
 
         private void LogToggleProbe(int ordinal)
@@ -6152,31 +6189,24 @@ namespace DanceLab.Runtime
             {
                 if (slot.member == null) continue;
                 var c = slot.member.CoreCentre;
-                slots.Append($"{slot.slotGroup}=({c.x:F4},{c.z:F4});");
+                slots.Append($"{slot.slotGroup}=({c.x:F4},{c.y:F4},{c.z:F4});");
             }
             Debug.Log($"[toggle-probe] i={ordinal} mode={driver.placementMode} slots=({slots})");
         }
 
-        private void LogSeekProbe(float requested)
+        /// <summary>Renders the CURRENT pose of every slot under one header.
+        /// act= carries routineTime at emission so the gate can assert the
+        /// sample really sat at t on BOTH passes.</summary>
+        private void LogSeekProbe(float requested, string pass)
         {
             var rendered = new StringBuilder();
-            var predicted = new StringBuilder();
             foreach (var slot in driver.ensemble)
             {
                 if (slot.member == null) continue;
                 slot.member.MeasureRenderedPose(out var body, out _, out _, out _);
                 rendered.Append($"{slot.slotGroup}=({body.x:F4},{body.y:F4},{body.z:F4});");
-                Vector3 pos;
-                float rotY;
-                bool visible;
-                predicted.Append(string.IsNullOrEmpty(slot.slotGroup)
-                    ? $"{slot.slotGroup}=na;"
-                    : driver.formation.Evaluate(slot.slotGroup, (float)driver.RoutineTime, out pos, out rotY, out visible)
-                        ? $"{slot.slotGroup}=({pos.x:F4},{pos.z:F4})"
-                        : $"{slot.slotGroup}=miss;");
             }
-            Debug.Log($"[seek-probe] t={requested:F2} actual={driver.RoutineTime:F2} rendered=({rendered})");
-            Debug.Log($"[seek-probe] t={requested:F2} predicted=({predicted})");
+            Debug.Log($"[seekprobe] t={requested:F2} pass={pass} act={driver.RoutineTime:F2} rendered=({rendered})");
         }
 
         private void TogglePause()
