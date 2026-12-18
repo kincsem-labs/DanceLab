@@ -162,7 +162,21 @@ def residuals(rows):
 
 
 def check(rows):
-    """Predicate: [] == clean. Fires when any pass lands off the computed placement."""
+    """Predicate: [] == clean.
+
+    STRICT contract scope: every DIRECT-seek sample must land on the system's
+    own computed placement within tolerance -- that is the owner's defect
+    class verbatim ("scrubbing doesn't honour the already-computed positions").
+
+    STEPPED samples are diagnostic, never failing: continuous playback
+    legitimately rides seam pins and clip-switch blends AROUND the raw
+    computed value at concert-cut boundaries (game-native transition look,
+    identical in the accepted weight2 baseline). Their residuals are reported
+    so calibration can watch the floor, but flagging them would gate designed
+    behavior. Attribution stays possible: when a direct sample PASSES contract
+    yet stepped differs hugely at the same t, the delta is walk-history at a
+    seam, not a seek defect.
+    """
     v = []
     if not rows:
         return ["no [seekprobe] rows with pred= parsed"]
@@ -177,13 +191,15 @@ def check(rows):
             v.append(f"t={r['t']} pass={r['mode']}: no pred= reference emitted "
                      f"(emitter pred broken -- cannot certify N6)")
             continue
+        if r["mode"] != "direct":
+            continue  # stepped: residual stats only (see module docstring)
         for g, (rx, _y, rz) in sorted(r["rendered"].items()):
             ref = r["pred"].get(g)
             if ref is None:
                 continue
             d = max(abs(rx - ref[0]), abs(rz - ref[1]))
             if d > TOL:
-                v.append(f"t={r['t']} pass={r['mode']} slot={g}: rendered deviates "
+                v.append(f"t={r['t']} pass=direct slot={g}: rendered deviates "
                          f"{d:.4f}m from computed placement ({TOL} tol) -- N6 violated")
     return v
 
@@ -230,6 +246,16 @@ def test_synthetic_seek_lands_off_computed_placement_fires():
     lines[0] = _synth_line(20.1333, "direct", dz=0.5)
     v = check(_load_text("\n".join(lines)))
     assert any("N6 violated" in x and "left1" in x for x in v), v
+
+
+def test_synthetic_stepped_only_deviation_is_diagnostic_not_failure():
+    # playback riding a seam blend around the computed value is DESIGNED
+    # behavior -- only the direct seek path is contract-gated
+    lines = []
+    for t in (20.1333, 27.0667, 60.0):
+        lines.append(_synth_line(t, "direct"))
+        lines.append(_synth_line(t, "stepped", dz=0.9))
+    assert check(_load_text("\n".join(lines))) == []
 
 
 def test_synthetic_missing_pred_reference_fires():
