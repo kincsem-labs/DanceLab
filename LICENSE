@@ -1,4 +1,6 @@
-Copyright (C) 2026 Brent Ebarle
+MIT License
+
+Copyright (c) 2026 Brent Ebarle
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -18,6 +20,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-This license applies to the original project source. Third-party components keep
-the terms supplied with their own source files, including the HCA decoder under
-Assets/DanceLab/Plugins/ClHcaSharp/COPYING.
+---
+
+This license applies to the original project source. Third-party components
+keep the terms supplied with their own source files, including the HCA decoder
+under Assets/DanceLab/Plugins/ClHcaSharp/COPYING.
