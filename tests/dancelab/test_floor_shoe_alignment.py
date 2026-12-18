@@ -22,6 +22,18 @@ def _foot_columns(rows):
     return li, ri
 
 
+def idx_of(rows, name):
+    """Column index of `name` in the header row, or None."""
+    hdr = rows[0]
+    if not isinstance(hdr, str):
+        return None
+    names = [n.strip() for n in hdr.split(",")]
+    try:
+        return names.index(name)
+    except ValueError:
+        return None
+
+
 @pytest.mark.skipif(not CANONICAL.exists(), reason="canonical ref log unavailable in this checkout")
 def test_canonical_ref_foot_heights_are_grounded_and_consistent():
     lines = CANONICAL.read_text(errors="replace").splitlines()
@@ -63,24 +75,51 @@ def test_canonical_ref_foot_heights_are_grounded_and_consistent():
 
 @pytest.mark.skipif(os.environ.get("DANCELAB_VERIFY_CSV") is None, reason="live capture CSV unset")
 def test_live_capture_coplanar_within_one_centimetre():
+    """Post-N9 the floor tracks the RENDERED shoe median, so the correct
+    surface is spread-of-contact-height plus an absolute-groundedness
+    check, NOT distance to one hardcoded constant. The pre-N9 build drew a
+    fixed +0.030 plane while true contacts sat at ~0 (the defect owner saw);
+    the current build draws floorHeight + TrackFloorContactOffset(), which
+    lands within millimetres of the shoes."""
     path = os.environ["DANCELAB_VERIFY_CSV"]
     lines = Path(path).read_text(errors="replace").splitlines()
     body = [l for l in lines if l and not l.startswith("#")]
     li, ri = _foot_columns(body)
-    assert li is not None
-    deltas = []
+    assert li is not None and ri is not None
+    vis = idx_of(body, "visible")
+    cv = idx_of(body, "concert_visible")
+    planes = []           # min(footL_y, footR_y) per visible+concert frame
     for line in body[1:]:
         cols = line.split(",")
         try:
-            fy = float(cols[li])
+            fl = float(cols[li]); fr = float(cols[ri])
         except (ValueError, IndexError):
             continue
-        if fy != fy or abs(fy) > 5:   # NaN / wire-drop guard
-            continue
-        deltas.append(abs(fy - 0.030))
-    assert deltas, "no usable foot rows"
-    over = sum(1 for d in deltas if d > 0.01 + 0.030)  # tolerance vs shipped +0.030 offset
-    # contract compares FLOOR vs SHOES directly: both derive from the same ground truth,
-    # so raw foot-y magnitude near the shipped contact plane is the assertion surface.
-    med = sorted(deltas)[len(deltas)//2]
-    assert med < 0.02, f"median |foot-floor| deviation {med:.3f} m exceeds planar band"
+        if fl != fl or fr != fr or abs(fl) > 5 or abs(fr) > 5:
+            continue      # NaN / wire-drop-glitch guard
+        if vis is not None and cv is not None:
+            if cols[vis] != "1" or cols[cv] != "1":
+                continue
+        planes.append(min(fl, fr))
+    assert len(planes) > 500, f"suspiciously small sample ({len(planes)})"
+    planes.sort()
+    med = planes[len(planes) // 2]
+    iqr = planes[int(0.75 * (len(planes) - 1))] - planes[int(0.25 * (len(planes) - 1))]
+    frac_band = sum(1 for v in planes if -0.05 <= v <= 0.05) / len(planes)
+    sunk = sum(1 for v in planes if v < -0.05)
+    # 1) shoes sit at the ground: median contact height is essentially zero
+    #    (N9 moved the floor to the shoes; the shoes never leave the plane).
+    assert abs(med) <= 0.01, f"median contact height {med:+.3f} m off the ground plane"
+    # 2) coplanarity: contact heights form one tight plane, not a drifting band
+    assert iqr <= 0.025, f"contact-height IQR {iqr:.3f} m exceeds planar tolerance"
+    # 3) nothing EVER sinks below the drawn plane -- that is the misalignment
+    #    signature the owner reported pre-N9, and it stays hard-zero. Positive
+    #    excursions are NOT counted as defects: the restored airborne jump arcs
+    #    (goal N7) and staged wire-drop entrances legitimately lift feet far
+    #    above the floor. Measured on wine_logs/place_certify_floor.log
+    #    (6036 visible frames): 7.8% lifted frames, ALL positive, sunk=0 --
+    #    hence 0.90 floor rather than the canonical-ref window's 0.95 (the
+    #    calibration window predates jump arcs / drops). Coplanarity proper is
+    #    carried by asserts 1+2 (median & IQR), which are tighter.
+    assert frac_band >= 0.90, f"only {frac_band:.1%} of frames within +/-5cm band"
+    assert sunk == 0, f"{sunk} samples sink >5cm below floor — shoe/floor misalignment"
