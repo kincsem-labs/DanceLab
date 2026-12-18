@@ -658,6 +658,9 @@ namespace DanceLab.Runtime
             /// <summary>The clip this member is currently dancing, for change logging.</summary>
             public string activeClip;
 
+            /// <summary>The fallback clip this member is currently dancing, if any.</summary>
+            public AnimationClip activeFallbackClip;
+
             /// <summary>The scheduled segment this member is currently dancing.</summary>
             public int activeSegmentHead = int.MinValue;
             public int activeSegmentStart = int.MinValue;
@@ -808,6 +811,7 @@ namespace DanceLab.Runtime
                 // a new routine starts a new walk, so the first scheduled
                 // segment re-anchors it instead of carrying the previous one
                 slot.activeClip = null;
+                slot.activeFallbackClip = null;
                 slot.activeSegmentHead = int.MinValue;
                 slot.activeSegmentStart = int.MinValue;
                 // a fresh routine has no clip-switch carry across its start
@@ -2624,9 +2628,15 @@ namespace DanceLab.Runtime
                             slot.hasSeamAnchor = true;
                         }
                         slot.activeClip = activeSeg.clip;
+                        slot.activeFallbackClip = null;
                         // a new clip starts a new root track, so the previous clip's
                         // snap repair must not ride onto it
                         slot.member.ResetRootTracking();
+                        // find the planted foot height across the whole new clip
+                        // before playback, so a clip that opens in midair keeps
+                        // its jump instead of learning the raised pose as the floor
+                        // (jump-arc subsystem; no-op unless DANCE_JUMP_ARC=0)
+                        slot.member.PrepareStance(clipTable[sci]);
                         // the new clip's root track starts the performer at her
                         // own place in it, so she changes place in one frame.
                         // that is the concert switching her motion, so the
@@ -2695,7 +2705,21 @@ namespace DanceLab.Runtime
 
             // the unscheduled fallback holds one clip for the whole routine, which
             // is the loop the worksheet would have asked for itself
-            PoseOnMember(slot.member, clipTable[fallbackIndex], (float)routineTime, slot, true);
+            var fallbackClip = clipTable[fallbackIndex];
+            if (slot.activeFallbackClip != fallbackClip)
+            {
+                slot.activeFallbackClip = fallbackClip;
+                // learn the planted foot height before playback so a fallback
+                // clip that opens in midair keeps its jump (jump-arc subsystem;
+                // no-op unless DANCE_JUMP_ARC=0). Deliberately NOT touching
+                // the root tracker here: the scheduled path already owns the
+                // snap-tracker reset at its own clip change, and the frozen
+                // ground path must stay byte-identical wherever the subsystem
+                // is off or idle.
+                slot.member.PrepareStance(fallbackClip);
+            }
+
+            PoseOnMember(slot.member, fallbackClip, (float)routineTime, slot, true);
         }
 
         /// <summary>

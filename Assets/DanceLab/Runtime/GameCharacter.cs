@@ -114,6 +114,9 @@ namespace DanceLab.Runtime
             OverThresholdFrames = 0;
             RootCorrection = Vector3.zero;
             seamHoldFrames = 0;
+            // the jump arc learns its planted stance per clip, so a fresh root
+            // tracker also starts a fresh stance and latch
+            ClearStance();
         }
 
         /// <summary>
@@ -146,6 +149,835 @@ namespace DanceLab.Runtime
                 return false;
             }
         }
+
+        #region Airborne jump arc
+
+        /// <summary>
+        /// The airborne jump-arc subsystem. Concert clips bake real jumps as
+        /// vertical root motion; the grounded plant flattens every frame, which
+        /// is why clips render flat today. This region reinstates the arcs: it
+        /// learns each clip's planted foot height BEFORE playback, latches an
+        /// authored two-foot jump while both feet are above that baseline, and
+        /// lets the clip's own vertical arc play untouched until the feet come
+        /// back down to the stance.
+        ///
+        /// Anti-hover guards (the 1081 incident: the latch misread a 20-53 s
+        /// entrance hold as a jump, producing a 21 s hover plus a snap-down):
+        /// 1. AIRTIME CAP - a latched jump whose CHANGED-POSE airtime exceeds
+        ///    DANCE_MAX_AIRTIME_SECONDS (default 1.2 s; real jumps air well
+        ///    under that) is force-released, and the feet then glide down at
+        ///    DANCE_GROUND_DESCENT_STEP per step instead of snapping. The
+        ///    clock advances one fixed step per changed pose, never per call,
+        ///    because the pose pump also runs on dirty re-renders.
+        /// 2. STALL GUARD - a latched pose that stops changing for more than
+        ///    DANCE_JUMP_STALL_SECONDS of wall time (default 0.5 s) is
+        ///    force-released the same way. An entrance hold moves at 0.000
+        ///    m/s; a real jump's clearance changes every sub-step.
+        /// 3. ARMED-BY-FLOOR-CONTACT - the latch may only arm while the floor
+        ///    contact is FRESH: within DANCE_JUMP_ARM_WINDOW changed poses of
+        ///    both feet last reading planted. A takeoff crosses the planted
+        ///    band within one or two poses; a sustained slow wire-drop spends
+        ///    tens of seconds in between and never arms. A single-frame
+        ///    "planted the previous frame" flag cannot work: takeoff crosses
+        ///    the dead band between exit and arm clearance, clearing the flag
+        ///    before the latch may fire, so a real jump could never arm.
+        /// 4. RISE GATE - a clearance rise above DANCE_JUMP_ARM_RISE_MAX
+        ///    (0.3 m) between changed poses is a snap or a wire event, not a
+        ///    takeoff, and refuses the latch however fresh the contact.
+        ///
+        /// Arc fidelity: the grounded pin presses the body DOWN through the
+        /// dead-band crossing before the latch arms, so freezing there would
+        /// truncate the arc (measured offline: ~0.12 m on a 0.45 m jump, feet
+        /// sinking below the floor near landing). The arming frame therefore
+        /// lifts the wrapper by the clearance already reached (DANCE_JUMP_ARM_
+        /// LIFT, default on; 0 restores the pure historical freeze), and the
+        /// subsystem owns the arming frame's height so no correction fights
+        /// the lift.
+        ///
+        /// Frozen behaviour: when no jump is latched and no capped descent is
+        /// running, StepJumpArc performs a pure state evaluation and returns
+        /// false, and SnapToFloor's grounded path runs byte-identically to how
+        /// it ran before this region existed. The subsystem never writes X or
+        /// Z: horizontal placement (lane lock, formation track, teleport
+        /// clamp) is untouched, and the vertical arc composes on top of
+        /// whatever X/Z lock the placement mode owns.
+        ///
+        /// Kill switch: DANCE_JUMP_ARC=0 disables the whole subsystem
+        /// (default ON).
+        /// </summary>
+        private static class JumpArcConfig
+        {
+            public static readonly bool Enabled = ReadFlag("DANCE_JUMP_ARC", true);
+            public static readonly float Clearance =
+                ReadNumber("DANCE_JUMP_CLEARANCE", 0.10f, 0.001f, float.MaxValue);
+            public static readonly float ExitClearance =
+                ReadNumber("DANCE_JUMP_EXIT_CLEARANCE", 0.03f, 0f, float.MaxValue);
+            public static readonly int LandingFrames =
+                ReadCount("DANCE_JUMP_LANDING_FRAMES", 2);
+            public static readonly float MaxAirtime =
+                ReadNumber("DANCE_MAX_AIRTIME_SECONDS", 1.2f, 0.05f, float.MaxValue);
+            public static readonly float DescentStep =
+                ReadNumber("DANCE_GROUND_DESCENT_STEP", 0.05f, 0.001f, float.MaxValue);
+            public static readonly float StancePercentile =
+                ReadUnit("DANCE_STANCE_PERCENTILE", 0.05f);
+            public static readonly float StanceCluster =
+                ReadNumber("DANCE_STANCE_CLUSTER", 0.015f, 0.0001f, float.MaxValue);
+            /// <summary>
+            /// How many changed poses after floor contact the latch is allowed
+            /// to arm (armed-by-floor-contact guard). A real jump crosses the
+            /// planted-to-high band within one or two sub-steps; a sustained
+            /// wire-drop spends tens of seconds in between and never arms.
+            /// </summary>
+            public static readonly int ArmWindowSteps =
+                ReadCount("DANCE_JUMP_ARM_WINDOW", 8);
+            /// <summary>
+            /// Wall seconds a latched jump may hold its pose without the
+            /// clearance changing before the stall guard force-releases it.
+            /// The 1081 entrance holds moved at 0.000 m/s; a real jump's
+            /// clearance changes every sub-step except a brief apex dwell far
+            /// inside this window.
+            /// </summary>
+            public static readonly float StallSeconds =
+                ReadNumber("DANCE_JUMP_STALL_SECONDS", 0.5f, 0.05f, float.MaxValue);
+            /// <summary>
+            /// Whether the arming frame lifts the body by the clearance
+            /// already reached, so the arc plays at full authored amplitude.
+            /// Without it the grounded pin presses the body down through the
+            /// dead-band crossing and the frozen arc starts a threshold's
+            /// depth lower, which truncates the peak and sinks the feet below
+            /// the floor near landing (measured offline: ~0.12 m on a 0.45 m
+            /// jump). Set 0 for the pure historical freeze behaviour.
+            /// </summary>
+            public static readonly bool ArmLift = ReadFlag("DANCE_JUMP_ARM_LIFT", true);
+            /// <summary>
+            /// Largest single-sub-step clearance rise the latch will arm on.
+            /// A jump's feet rise at most a few centimetres per sub-step; a
+            /// rise above this is an engine snap or a wire event, not a jump,
+            /// so the latch refuses it no matter how fresh the contact is.
+            /// </summary>
+            public static readonly float ArmRiseMax =
+                ReadNumber("DANCE_JUMP_ARM_RISE_MAX", 0.3f, 0.01f, float.MaxValue);
+
+            private static bool ReadFlag(string name, bool fallback)
+            {
+                var raw = Environment.GetEnvironmentVariable(name);
+                if (string.IsNullOrEmpty(raw))
+                {
+                    return fallback;
+                }
+
+                return raw.Trim() != "0";
+            }
+
+            private static float ReadNumber(string name, float fallback, float min, float max)
+            {
+                var raw = Environment.GetEnvironmentVariable(name);
+                float value;
+                if (string.IsNullOrEmpty(raw) || !float.TryParse(raw, out value))
+                {
+                    return fallback;
+                }
+
+                if (value < min || value > max)
+                {
+                    return fallback;
+                }
+
+                return value;
+            }
+
+            private static float ReadUnit(string name, float fallback)
+            {
+                var raw = Environment.GetEnvironmentVariable(name);
+                float value;
+                if (string.IsNullOrEmpty(raw) || !float.TryParse(raw, out value))
+                {
+                    return fallback;
+                }
+
+                if (value <= 0f || value >= 1f)
+                {
+                    return fallback;
+                }
+
+                return value;
+            }
+
+            private static int ReadCount(string name, int fallback)
+            {
+                var raw = Environment.GetEnvironmentVariable(name);
+                int value;
+                if (string.IsNullOrEmpty(raw) || !int.TryParse(raw, out value) || value < 1)
+                {
+                    return fallback;
+                }
+
+                return value;
+            }
+        }
+
+        /// <summary>Planted foot heights for each side, learned from the current clip.</summary>
+        private float stanceLeftFootY = float.NaN;
+        private float stanceRightFootY = float.NaN;
+
+        /// <summary>
+        /// One pose sub-step in seconds. The airtime cap counts in these
+        /// units, one per CHANGED pose, never per call: RoutineDriver pumps
+        /// ApplyPose once per 60 Hz sub-step AND once per dirty re-render,
+        /// and a catch-up frame runs several sub-steps in a row, so a
+        /// per-call clock inflates by the render/sub-step ratio of the
+        /// capture rig and mis-fires the cap on real jumps.
+        /// </summary>
+        private const float FixedStepSeconds = 1f / 60f;
+
+        /// <summary>Airtime-latch bookkeeping.</summary>
+        private bool airtimeLatched;
+        private int landingSteps;
+        /// <summary>Sim seconds of the CURRENT latch: one fixed step per
+        /// changed pose, immune to re-render inflation.</summary>
+        private float jumpAirClock;
+        /// <summary>Wall seconds the latched pose has stood STILL. Reset by
+        /// any changed pose; advanced by min(Time.deltaTime, one fixed step)
+        /// on repeated evaluations, so it reads in near-real seconds at any
+        /// pump ratio yet cannot be inflated by catch-up frames. Guards the
+        /// 1081 misfire class from the other side: a hold that moves nothing
+        /// force-releases itself even though the sim clock alone would say
+        /// the latch is young.</summary>
+        private float jumpStallClock;
+        /// <summary>Changed poses since the feet were last planted. The
+        /// latch may only arm while this is inside the arm window, which
+        /// rejects sustained slow rises (wire drops) but accepts takeoffs
+        /// that cross the planted-to-high band within one or two steps.
+        /// </summary>
+        private int jumpGroundContactAge = int.MaxValue;
+        /// <summary>Minimum foot clearance of the PREVIOUS changed pose, so
+        /// the latch can measure the rise of this one. A rise above
+        /// ArmRiseMax is a snap or a wire event, not a takeoff, and refuses
+        /// the latch no matter how fresh the floor contact is.</summary>
+        private float jumpPrevMinClearance = float.NaN;
+        /// <summary>Fingerprint of the last evaluated pose. Identical
+        /// consecutive evaluations are either redundant re-renders of the
+        /// same sim step or a genuinely held pose; neither may advance the
+        /// sim clock. Heights are read relative to the rig root, so
+        /// grounding corrections and the arming lift cannot fake a change.
+        /// </summary>
+        private float jumpPrevLeft = float.NaN;
+        private float jumpPrevRight = float.NaN;
+        private bool jumpDescentActive;
+
+        /// <summary>Frames a jump was latched airborne, over the whole session.</summary>
+        public int JumpArcActiveFrames { get; private set; }
+        /// <summary>Jumps armed since load, natural or forced.</summary>
+        public int JumpArcEvents { get; private set; }
+        /// <summary>Jumps cut short by the airtime cap.</summary>
+        public int JumpArcForcedReleases { get; private set; }
+        /// <summary>Highest two-foot clearance above the planted stance, metres.</summary>
+        public float PeakAirHeightM { get; private set; }
+        /// <summary>
+        /// Largest distance the feet stood from the floor when grounding
+        /// resumed after a landing. Small values mean landings are not clipped
+        /// by the entry threshold and never snap.
+        /// </summary>
+        public float LargestLandingSnapM { get; private set; }
+        /// <summary>Total sim seconds spent latched airborne, over the whole
+        /// session (one fixed step per changed pose). Lifetime stat: survives
+        /// clip-change stance resets.</summary>
+        public float TotalAirtimeS { get; private set; }
+
+        /// <summary>False only when DANCE_JUMP_ARC=0 switched the subsystem off.</summary>
+        public static bool JumpArcEnabled
+        {
+            get { return JumpArcConfig.Enabled; }
+        }
+
+        /// <summary>
+        /// Forgets the learned stance and any latch, so a new clip starts its
+        /// own. Lifetime statistics survive the reset.
+        /// </summary>
+        public void ClearStance()
+        {
+            stanceLeftFootY = float.NaN;
+            stanceRightFootY = float.NaN;
+            airtimeLatched = false;
+            landingSteps = 0;
+            jumpAirClock = 0f;
+            jumpStallClock = 0f;
+            jumpGroundContactAge = int.MaxValue;
+            jumpPrevMinClearance = float.NaN;
+            jumpPrevLeft = float.NaN;
+            jumpPrevRight = float.NaN;
+            jumpDescentActive = false;
+        }
+
+        /// <summary>
+        /// Finds each side's planted foot height by sampling the whole clip
+        /// before it plays. Learning from live frames would mistake a clip
+        /// that opens in midair for a new floor level. The pose is captured
+        /// and restored around the sampling so the on-screen pose does not
+        /// flicker through the clip's frames.
+        /// </summary>
+        public void PrepareStance(AnimationClip clip)
+        {
+            if (!JumpArcConfig.Enabled || clip == null || Instance == null || clip.length <= 0f)
+            {
+                return;
+            }
+
+            // the new clip starts its own stance: drop the old baseline, latch
+            // and guards BEFORE learning, so a half-played jump from the
+            // outgoing clip cannot leak across the seam
+            ClearStance();
+
+            var pose = CaptureLocalPose(Instance.transform);
+            var sampleCount = Mathf.Max(2, Mathf.CeilToInt(clip.length * clip.frameRate) + 1);
+            var leftSamples = new List<float>(sampleCount);
+            var rightSamples = new List<float>(sampleCount);
+            try
+            {
+                // resolve the foot bones once: the sampling loop must not walk
+                // the hierarchy per sample (this runs once per clip change)
+                var leftAnkle = FindBone(Instance.transform, "Ankle_offset_L");
+                var leftToe = FindBone(Instance.transform, "Toe_offset_L");
+                var rightAnkle = FindBone(Instance.transform, "Ankle_offset_R");
+                var rightToe = FindBone(Instance.transform, "Toe_offset_R");
+                for (var i = 0; i < sampleCount; i++)
+                {
+                    var time = clip.length * i / (sampleCount - 1);
+                    clip.SampleAnimation(Instance, time);
+                    // read the root live per sample: foot heights are
+                    // RELATIVE to the rig root, so a wrapper that shifts
+                    // between samples must not skew the contact distribution
+                    var rootY = Instance.transform.position.y;
+                    var left = SideFootY(leftAnkle, leftToe, rootY);
+                    var right = SideFootY(rightAnkle, rightToe, rootY);
+                    if (!float.IsNaN(left))
+                    {
+                        leftSamples.Add(left);
+                    }
+
+                    if (!float.IsNaN(right))
+                    {
+                        rightSamples.Add(right);
+                    }
+                }
+            }
+            finally
+            {
+                RestoreLocalPose(pose);
+            }
+
+            // the latch and guards were cleared before learning; the new clip
+            // keeps its freshly measured baselines below
+            stanceLeftFootY = PlantedBaseline(leftSamples);
+            stanceRightFootY = PlantedBaseline(rightSamples);
+        }
+
+        /// <summary>The lower of one side's ankle and toe bone heights, relative to the rig root.</summary>
+        private static float SideFootY(Transform ankle, Transform toe, float rootY)
+        {
+            var lowest = float.NaN;
+            if (ankle != null)
+            {
+                lowest = ankle.position.y - rootY;
+            }
+
+            if (toe != null)
+            {
+                var ty = toe.position.y - rootY;
+                if (float.IsNaN(lowest) || ty < lowest)
+                {
+                    lowest = ty;
+                }
+            }
+
+            return lowest;
+        }
+
+        /// <summary>
+        /// Finds the planted foot height from the low end of the clip's contact
+        /// distribution. The lowest sustained contact is the floor reference,
+        /// while a foot that spends most of the clip raised is not mistaken
+        /// for the stance. Short crouches and transient samples do not
+        /// dominate the selected percentile.
+        /// </summary>
+        private static float PlantedBaseline(List<float> samples)
+        {
+            if (samples == null || samples.Count == 0)
+            {
+                return float.NaN;
+            }
+
+            var sorted = new List<float>(samples);
+            sorted.Sort();
+            var percentileIndex = Mathf.Clamp(
+                Mathf.FloorToInt(JumpArcConfig.StancePercentile * (sorted.Count - 1)),
+                0,
+                sorted.Count - 1);
+            var candidate = sorted[percentileIndex];
+            var total = 0f;
+            var sampleCount = 0;
+            foreach (var sample in samples)
+            {
+                if (Mathf.Abs(sample - candidate) <= JumpArcConfig.StanceCluster)
+                {
+                    total += sample;
+                    sampleCount++;
+                }
+            }
+
+            return sampleCount > 0 ? total / sampleCount : candidate;
+        }
+
+        /// <summary>
+        /// Cached foot bones (ankle L, toe L, ankle R, toe R), resolved once
+        /// against the instance's root transform. The per-frame latch reads
+        /// these, so the guard branch stays O(1) instead of walking the
+        /// hierarchy on every grounding call. A rebuilt instance (different
+        /// root transform) invalidates the cache automatically.
+        /// </summary>
+        private Transform[] jumpFootBones;
+        private Transform jumpFootBonesRoot;
+
+        private Transform[] ResolveJumpFootBones()
+        {
+            if (Instance == null)
+            {
+                return null;
+            }
+
+            var root = Instance.transform;
+            // Unity transform equality compares the native object, so a
+            // rebuilt instance invalidates the cache even when the managed
+            // wrapper address happens to repeat.
+            if (jumpFootBones == null || jumpFootBonesRoot != root)
+            {
+                jumpFootBones = new[]
+                {
+                    FindBone(root, "Ankle_offset_L"),
+                    FindBone(root, "Toe_offset_L"),
+                    FindBone(root, "Ankle_offset_R"),
+                    FindBone(root, "Toe_offset_R"),
+                };
+                jumpFootBonesRoot = root;
+            }
+
+            return jumpFootBones;
+        }
+
+        /// <summary>
+        /// Lowest foot height on one side relative to the rig root, so the
+        /// value does not change when the body is moved by a grounding
+        /// correction. Reads the cached bone transforms: O(1) per side.
+        /// </summary>
+        public float LocalFootY(bool left)
+        {
+            var bones = ResolveJumpFootBones();
+            if (bones == null)
+            {
+                return float.NaN;
+            }
+
+            var rootY = jumpFootBonesRoot.position.y;
+            var lowest = float.NaN;
+            for (var i = 0; i < 2; i++)
+            {
+                var node = bones[left ? i : i + 2];
+                if (node == null)
+                {
+                    continue;
+                }
+
+                var y = node.position.y - rootY;
+                if (float.IsNaN(lowest) || y < lowest)
+                {
+                    lowest = y;
+                }
+            }
+
+            return lowest;
+        }
+
+        /// <summary>
+        /// Advances the jump-latch state machine for one grounding call and
+        /// reports whether the airborne subsystem owns this frame's height.
+        /// True means the caller must skip its grounded correction: the clip's
+        /// own vertical arc (latched jump) or the capped descent (post
+        /// force-release) is playing. False means the caller's original
+        /// grounded path runs unchanged.
+        ///
+        /// CLOCK DISCIPLINE. RoutineDriver pumps ApplyPose once per 60 Hz pose
+        /// sub-step AND again on every dirty re-render, and a catch-up frame
+        /// runs several sub-steps in a row, so ONE CALL IS NOT ONE SIM STEP.
+        /// Two clocks keep the guards honest at any pump ratio:
+        /// - the AIRTIME clock advances one fixed step per CHANGED pose.
+        ///   Redundant re-renders of the same pose do not advance it, so the
+        ///   cap cannot be inflated by the render/sub-step ratio.
+        /// - the STALL clock (wall time, clamped to one fixed step per
+        ///   repeated evaluation) tracks a latched pose that stops changing.
+        ///   It catches the 1081 misfire class from the other side: a held
+        ///   entrance freezes the airtime clock, so without this guard the
+        ///   cap would never fire and the dancer would hover forever.
+        /// Every transition is otherwise a pure function of the current pose
+        /// plus latch state.
+        /// </summary>
+        private bool StepJumpArc(float floorY)
+        {
+            if (jumpDescentActive && TryJumpArcDescentStep(floorY))
+            {
+                return true;
+            }
+
+            var left = LocalFootY(true);
+            var right = LocalFootY(false);
+            var haveLeft = !float.IsNaN(left) && !float.IsNaN(stanceLeftFootY);
+            var haveRight = !float.IsNaN(right) && !float.IsNaN(stanceRightFootY);
+            var leftClearance = haveLeft ? left - stanceLeftFootY : 0f;
+            var rightClearance = haveRight ? right - stanceRightFootY : 0f;
+
+            // POSE CHANGE DETECTION. Foot heights read relative to the rig
+            // root, so grounding corrections and the arming lift cannot fake
+            // a change. Identical consecutive readings are either redundant
+            // re-renders of the same sub-step or a genuinely held pose; they
+            // must not advance the sim clock or the contact window.
+            if (!float.IsNaN(jumpPrevLeft) && !float.IsNaN(jumpPrevRight)
+                && left == jumpPrevLeft && right == jumpPrevRight)
+            {
+                if (airtimeLatched)
+                {
+                    var repeatClearance = haveLeft && haveRight
+                        ? Mathf.Min(leftClearance, rightClearance)
+                        : float.MaxValue;
+                    if (repeatClearance <= JumpArcConfig.ExitClearance)
+                    {
+                        // The pose stands still AT THE STANCE: the clip held a
+                        // landed frame. Progress the landing countdown on
+                        // repeated poses too, or a held planted rest leaves
+                        // the latch stuck until the airtime cap force-
+                        // releases it -- a forced release on a REAL jump,
+                        // seen in the offline simulation.
+                        if (CountLandingStep(floorY))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        // Hovering on a still pose: accrue wall seconds
+                        // against the stall guard. Clamping deltaTime to one
+                        // step keeps a capture-rig hitch from fast-forwarding
+                        // the stall clock.
+                        jumpStallClock += Mathf.Min(Time.deltaTime, FixedStepSeconds);
+                        if (jumpStallClock > JumpArcConfig.StallSeconds)
+                        {
+                            ForceReleaseJump("stall");
+                        }
+                    }
+                }
+
+                return airtimeLatched || jumpDescentActive;
+            }
+
+            jumpPrevLeft = left;
+            jumpPrevRight = right;
+            var minClearance = Mathf.Min(leftClearance, rightClearance);
+
+            if (!airtimeLatched)
+            {
+                // armed-by-floor-contact guard. The latch may only arm while
+                // the floor contact is FRESH: within ArmWindowSteps changed
+                // poses of both feet last reading planted. An offline
+                // simulation of the naive "planted the previous frame" form
+                // showed why the window beats a single-frame flag: takeoff
+                // always crosses the dead zone between exit clearance (0.03)
+                // and arm clearance (0.10), and a literal previous-frame flag
+                // clears inside that band, so a real jump could NEVER arm.
+                // The window survives the crossing yet still rejects the 1081
+                // misfire class: a sustained wire-drop or an entrance hold
+                // passes through the band over tens of seconds, its contact
+                // age far past the window, and never latches. Saturating at
+                // int.MaxValue: unchecked C# integer overflow would wrap the
+                // counter negative, and the freshness test would then pass
+                // spuriously on rigs whose bones never read planted.
+                if (jumpGroundContactAge < int.MaxValue)
+                {
+                    jumpGroundContactAge++;
+                }
+                var planted = haveLeft && haveRight
+                    && leftClearance <= JumpArcConfig.ExitClearance
+                    && rightClearance <= JumpArcConfig.ExitClearance;
+                if (planted)
+                {
+                    jumpGroundContactAge = 0;
+                }
+
+                var bothHigh = haveLeft && haveRight
+                    && leftClearance >= JumpArcConfig.Clearance
+                    && rightClearance >= JumpArcConfig.Clearance;
+                var freshContact = jumpGroundContactAge <= JumpArcConfig.ArmWindowSteps;
+
+                // rise gate: a snap-class jump from planted to high in one
+                // changed pose is an engine correction or a wire event, not a
+                // takeoff. A real jump rises centimetres per step.
+                var saneRise = float.IsNaN(jumpPrevMinClearance)
+                    || minClearance - jumpPrevMinClearance <= JumpArcConfig.ArmRiseMax;
+                jumpPrevMinClearance = minClearance;
+
+                if (bothHigh && freshContact && saneRise)
+                {
+                    ArmJump(floorY, minClearance);
+                    // the arming frame is owned here: the subsystem lifts the
+                    // body by the clearance already reached so the frozen arc
+                    // starts at the amplitude the clip authored (see region
+                    // header), and the grounded pin must not fight the lift.
+                    return true;
+                }
+
+                return false;
+            }
+
+            // latched on a CHANGED pose: the clip's own vertical arc plays
+            // untouched; the pose moved, so the stall clock is refilled.
+            JumpArcActiveFrames++;
+            jumpStallClock = 0f;
+            if (minClearance > PeakAirHeightM)
+            {
+                PeakAirHeightM = minClearance;
+            }
+
+            jumpAirClock += FixedStepSeconds;
+            TotalAirtimeS += FixedStepSeconds;
+            if (jumpAirClock > JumpArcConfig.MaxAirtime)
+            {
+                // airtime cap: no real jump stays airborne this long. force
+                // release, then glide the feet down instead of snapping them.
+                ForceReleaseJump("airtime cap");
+                return jumpDescentActive;
+            }
+
+            if (haveLeft && haveRight && minClearance <= JumpArcConfig.ExitClearance
+                && CountLandingStep(floorY))
+            {
+                // the landing frame hands height back to the grounded path
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Progresses the landing countdown one step. Returns true once the
+        /// countdown completes: the latch is dropped, the landing snap is
+        /// recorded, and the caller hands height back to the grounded path.
+        /// Called from BOTH the changed-pose path and the repeated-pose path,
+        /// because a clip that holds its landed frame still has to complete
+        /// the landing; without the repeated path a held planted rest would
+        /// leave the latch stuck until the airtime cap force-released it.
+        /// </summary>
+        private bool CountLandingStep(float floorY)
+        {
+            landingSteps++;
+            if (landingSteps < JumpArcConfig.LandingFrames)
+            {
+                return false;
+            }
+
+            airtimeLatched = false;
+            landingSteps = 0;
+            jumpAirClock = 0f;
+            var landingFootY = LowestFootY();
+            if (!float.IsNaN(landingFootY))
+            {
+                var landingSnap = Mathf.Abs(floorY - landingFootY);
+                if (landingSnap > LargestLandingSnapM)
+                {
+                    LargestLandingSnapM = landingSnap;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Arms a freshly detected jump. With DANCE_JUMP_ARM_LIFT on (default)
+        /// the wrapper is lifted so the lowest foot sits exactly where the
+        /// clip intends it: floor + the clearance just reached. Without the
+        /// lift the grounded pin's dead-band drag stays baked into the wrapper
+        /// and the arc that plays from here starts up to a threshold's depth
+        /// lower than authored, which truncates the peak and puts the feet
+        /// below the floor near landing (measured offline at ~0.12 m on a
+        /// 0.45 m jump). The lift is calibrated from the bones' measured
+        /// height, never guessed, and is at most the dead-band drag the pin
+        /// accumulated since the last frame the grounded path ran.
+        /// </summary>
+        private void ArmJump(float floorY, float minClearance)
+        {
+            airtimeLatched = true;
+            landingSteps = 0;
+            jumpAirClock = 0f;
+            jumpStallClock = 0f;
+            JumpArcEvents++;
+            if (!JumpArcConfig.ArmLift || Instance == null || minClearance <= 0f)
+            {
+                return;
+            }
+
+            var footWorld = float.NaN;
+            var bones = ResolveJumpFootBones();
+            if (bones != null)
+            {
+                for (var i = 0; i < 4; i++)
+                {
+                    if (bones[i] == null)
+                    {
+                        continue;
+                    }
+
+                    var y = bones[i].position.y;
+                    if (float.IsNaN(footWorld) || y < footWorld)
+                    {
+                        footWorld = y;
+                    }
+                }
+            }
+
+            if (float.IsNaN(footWorld))
+            {
+                footWorld = LowestFootY();
+            }
+
+            if (float.IsNaN(footWorld))
+            {
+                return;
+            }
+
+            var lift = Mathf.Max(0f, floorY + minClearance - footWorld);
+            if (lift > 0f)
+            {
+                var pos = Instance.transform.position;
+                Instance.transform.position =
+                    new Vector3(pos.x, pos.y + lift, pos.z);
+            }
+        }
+
+        /// <summary>
+        /// Force-releases a latched jump whose guard tripped (airtime cap or
+        /// stalled pose): drop the latch, start the capped glide so the feet
+        /// come down smoothly, and count the event. Pure bookkeeping plus the
+        /// glide hand-off; never snaps.
+        /// </summary>
+        private void ForceReleaseJump(string reason)
+        {
+            airtimeLatched = false;
+            landingSteps = 0;
+            jumpAirClock = 0f;
+            jumpStallClock = 0f;
+            jumpDescentActive = true;
+            // Poison contact freshness until the clip itself plants the feet
+            // again: without this, a sustained-high waveform (the misfire
+            // class the guards exist for) would satisfy "fresh contact"
+            // straight out of the glide and re-latch in an endless
+            // cap -> glide -> re-latch loop instead of settling.
+            jumpGroundContactAge = int.MaxValue;
+            JumpArcForcedReleases++;
+            Debug.Log($"[jump-arc] member={bodyBundleName} force-release ({reason}) " +
+                      $"totalAirtime={TotalAirtimeS:F2}s jumps={JumpArcEvents}");
+        }
+
+        /// <summary>
+        /// One step of the capped descent that follows an airtime-cap force
+        /// release. Moves the wrapper toward the floor by at most
+        /// DANCE_GROUND_DESCENT_STEP per frame, so a mis-detected hold sinks
+        /// smoothly instead of snapping down. Returns false, and deactivates,
+        /// once the feet are home or the rig cannot be measured.
+        /// </summary>
+        private bool TryJumpArcDescentStep(float floorY)
+        {
+            var footY = LowestFootY();
+            if (float.IsNaN(footY))
+            {
+                jumpDescentActive = false;
+                return false;
+            }
+
+            var dy = floorY - footY;
+            if (Mathf.Abs(dy) <= 0.0005f)
+            {
+                jumpDescentActive = false;
+                return false;
+            }
+
+            var step = Mathf.Clamp(dy, -JumpArcConfig.DescentStep, JumpArcConfig.DescentStep);
+            var height = Instance.transform.position;
+            Instance.transform.position = new Vector3(height.x, height.y + step, height.z);
+            return true;
+        }
+
+        private struct LocalPose
+        {
+            public Transform transform;
+            public Vector3 localPosition;
+            public Quaternion localRotation;
+            public Vector3 localScale;
+        }
+
+        private static List<LocalPose> CaptureLocalPose(Transform root)
+        {
+            var pose = new List<LocalPose>();
+            CaptureLocalPose(root, pose);
+            return pose;
+        }
+
+        private static void CaptureLocalPose(Transform current, List<LocalPose> pose)
+        {
+            pose.Add(new LocalPose
+            {
+                transform = current,
+                localPosition = current.localPosition,
+                localRotation = current.localRotation,
+                localScale = current.localScale
+            });
+
+            for (var i = 0; i < current.childCount; i++)
+            {
+                CaptureLocalPose(current.GetChild(i), pose);
+            }
+        }
+
+        private static void RestoreLocalPose(List<LocalPose> pose)
+        {
+            if (pose == null)
+            {
+                return;
+            }
+
+            for (var i = pose.Count - 1; i >= 0; i--)
+            {
+                var item = pose[i];
+                if (item.transform == null)
+                {
+                    continue;
+                }
+
+                item.transform.localPosition = item.localPosition;
+                item.transform.localRotation = item.localRotation;
+                item.transform.localScale = item.localScale;
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (!JumpArcConfig.Enabled)
+            {
+                return;
+            }
+
+            Debug.Log($"[jump-arc] member={bodyBundleName} frames={JumpArcActiveFrames} " +
+                      $"peak={PeakAirHeightM:F3} maxLandSnap={LargestLandingSnapM:F3} " +
+                      $"airtime={TotalAirtimeS:F2}s " +
+                      $"jumps={JumpArcEvents} forced={JumpArcForcedReleases}");
+        }
+
+        #endregion
 
 
 
@@ -1374,6 +2206,16 @@ namespace DanceLab.Runtime
 
             var footY = LowestFootY();
             if (float.IsNaN(footY))
+            {
+                return true;
+            }
+
+            // AIRBORNE JUMP ARC - one guard branch, subsystem-internal. When no
+            // jump is latched and no capped descent is running, StepJumpArc
+            // returns false after a pure state evaluation and NOTHING below it
+            // changed: grounded frames execute the original correction block
+            // byte-identically. DANCE_JUMP_ARC=0 skips the branch entirely.
+            if (JumpArcConfig.Enabled && StepJumpArc(floorY))
             {
                 return true;
             }
