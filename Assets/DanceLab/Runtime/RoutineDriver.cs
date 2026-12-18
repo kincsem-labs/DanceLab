@@ -932,8 +932,265 @@ namespace DanceLab.Runtime
             {
                 routineTime = Math.Max(0.0, seconds);
             }
+
+            // a seek is a discontinuity even when the time step is small: the
+            // walk is re-derived instead of carried, the stale pins and snap
+            // trackers are cleared, and the held anchors re-seed from the
+            // formation track at the landing time. Without this the scrub
+            // honours none of the positions the system had already computed
+            // (owner subgoal N6).
+            seekResyncPending = true;
+            ResyncPlacementState("seek", reseedAnchors: true);
+
+            // the humanized filter's smoothing state also predates the seek:
+            // a stale joint-angle memory drags the limbs back into the old
+            // pose after a scrub, so the filter takes the sampled pose at once
+            // exactly as StepTo does for a gap larger than half a second
+            if (Math.Abs(routineTime - lastAppliedRoutineTime) > 0.5)
+            {
+                snapNext = true;
+            }
+
             dirty = true;
             ApplyPose();
+
+            // the effects ride the routine clock, so a scrub moves them with
+            // it exactly as a step does (StepTo publishes the same two)
+            var chroma = LabChromaFeature.instance;
+            if (chroma != null) chroma.songTime = (float)routineTime;
+            var postfx = LabPostfxFeature.instance;
+            if (postfx != null) postfx.songTime = (float)routineTime;
+        }
+
+        /// <summary>
+        /// Set by Seek() and consumed by the next pose: the walk is
+        /// discontinuous no matter how small the time step looks, so a slow
+        /// scrub cannot sneak through the half-second continuity window and
+        /// carry a stale walk across a gap that was never played.
+        /// </summary>
+        private bool seekResyncPending;
+
+        /// <summary>
+        /// Clears every residual state channel that a placement-mode flip or a
+        /// seek would otherwise carry across the discontinuity, so the NEXT
+        /// pose computes the cast's positions from the routine data at the
+        /// current time ALONE. Owner subgoals N2/N6/N12: pressing the lanes
+        /// toggle any number of times lands on exactly the same placement
+        /// state, and seeking reproduces the placement the system calculates
+        /// at that timestamp instead of honouring stale anchors, pins, streak
+        /// counters or corrections from before the discontinuity.
+        ///
+        /// What is deliberately NOT touched: the standing root correction. It
+        /// carries the even-row opening bake (one constant written once at
+        /// song start) and any genuine snap repair, and the accepted
+        /// reference ships it standing unchanged for the whole song. Wiping
+        /// it on a toggle would drop the cast off the row mid-song. Nor is
+        /// the walk origin: it is captured once per routine and the lane
+        /// stance is lane mark plus the clip's own walk since then, which is
+        /// a function of the clip track alone and therefore identical across
+        /// any number of presses within a session.
+        /// </summary>
+        /// <param name="reason">Logged verbatim in the [seek-resync] stat line.</param>
+        /// <param name="reseedAnchors">
+        /// True for a SEEK: the held anchors re-seed from the concert's
+        /// formation track AT THE LANDING TIME, which is the placement the
+        /// system computes there (N6). False for a MODE FLIP: re-seeding on a
+        /// flip would manufacture an unsanctioned relocation wherever the
+        /// formation moved more than the anchor drift budget, and the flip
+        /// itself is not a concert cut signal — the anchors survive the flip
+        /// untouched so toggling changes nothing but the tracking channels.
+        /// </param>
+        public void ResyncPlacementState(string reason, bool reseedAnchors = false)
+        {
+            // Nothing has been posed yet (boot, including a DANCE_START seek
+            // before the first frame): every channel this method touches still
+            // holds its startup default, and clearing the held anchors or
+            // consuming the even-row bake here would only PREEMPT the first
+            // pose's own seeding — the settled even-row opening rides exactly
+            // that first pose. Log-and-return keeps the stat line honest
+            // without altering startup behaviour by a single frame.
+            if (lastAppliedRoutineTime < 0.0)
+            {
+                Debug.Log($"[seek-resync] reason={reason} t={routineTime:F3} " +
+                          $"mode={placementMode} members=0 unposed");
+                return;
+            }
+
+            var members = 0;
+            foreach (var slot in ensemble)
+            {
+                var member = slot?.member;
+                if (member == null)
+                {
+                    continue;
+                }
+
+                // keep the standing correction (the even-row bake constant and
+                // any genuine snap repair ride on it for the whole song), then
+                // clear the snap tracker: previous composed/raw roots, the
+                // sustained-demand streak, the root-tracking epoch AND the
+                // member's own clip-switch seam-blend counter, which
+                // ResetRootTracking zeroes. Without this the first pose in
+                // the new mode reads the mode change as an engine snap and
+                // ROOT_HOLD pins her at the pre-flip spot with a fresh
+                // correction — the shove the toggle spam accumulated.
+                var keptCorrection = member.RootCorrection;
+                member.ResetRootTracking();
+                member.SetRootCorrection(keptCorrection);
+
+                // the clip-switch pin: a seek or a flip re-derives the walk,
+                // so nothing may pin the body to a spot from before it
+                slot.hasSeamAnchor = false;
+                slot.seamAnchor = Vector3.zero;
+                slot.seamHoldFrames = 0;
+
+                // the rendered-frame continuity guard judges consecutive
+                // frames of ONE mode/timeline; a flip or a seek breaks that
+                // pair, so the base re-seeds instead of sticking her at the
+                // stale base for the release window
+                slot.hasRfBase = false;
+                slot.rfBase = Vector2.zero;
+                slot.rfStreak = 0;
+
+                // the stage-track cache belongs to the frame that measured it
+                slot.hasFormationOffset = false;
+                slot.formationOffset = Vector3.zero;
+
+                // A seek re-seeds the held anchor from the concert's OWN
+                // formation value at the landing time, so the next pose
+                // stands her on the position the placement rule computes
+                // THERE — a pure function of (timestamp, formation track),
+                // never of playback history. An anchor left from a stale era
+                // instead encodes WHEN she was last posed, which is exactly
+                // the history dependence a scrub exposes (N6).
+                //
+                // Conditional on purpose: when the formation track carries no
+                // usable key at this timestamp there is no computed position
+                // to honour, and clearing the anchor would drop her onto the
+                // spawn mark or the even-row seed — a second, uncomputed
+                // relocation. The existing anchor is the only non-destructive
+                // value left, so that slot keeps its history (documented
+                // exception; the placement rule's own fallback philosophy).
+                //
+                // A MODE FLIP passes reseeding=false: a flip is not a concert
+                // cut signal, and re-seeding there would teleport her to
+                // wherever the formation sits now instead of holding her
+                // place — an unsanctioned relocation the flip did not earn.
+                // Idempotency across presses needs no anchor churn: the
+                // standing correction is a written-once constant and the
+                // anchor evolves only by bounded frame-local drift in
+                // AuthoredTrack, identically for any press count.
+                if (reseedAnchors
+                    && !string.IsNullOrEmpty(slot.slotGroup)
+                    && formation != null
+                    && formation.Evaluate(slot.slotGroup, (float)routineTime,
+                        out var seedPos, out _, out var seedVisible)
+                    && seedVisible)
+                {
+                    slot.lastShown = new Vector3(seedPos.x, 0f, seedPos.z);
+                    slot.hasLastShown = true;
+                }
+
+                // The even-row bake is deliberately NOT touched: its
+                // correction is a constant written once at bake time and
+                // never re-measured (see EvenOpeningRebase), so it is
+                // already idempotent across any number of flips or seeks,
+                // and consuming or re-arming it here would change the
+                // settled opening behaviour instead of repairing the
+                // discontinuity channels above.
+
+                members++;
+            }
+
+            Debug.Log($"[seek-resync] reason={reason} t={routineTime:F3} " +
+                      $"mode={placementMode} members={members}");
+        }
+
+        /// <summary>
+        /// Per-slot PREDICTED world positions straight from the CURRENT
+        /// placement mode's own rule outputs, so the verification hook
+        /// compares like with like in either mode:
+        /// - AuthoredTrack: scheduled clip root at the given time plus the
+        ///   concert's formation track, clamped to the room (the measured
+        ///   composition rule).
+        /// - FixedLane: the lane mark plus the member's own walk since the
+        ///   start (TravelFromStart), which is exactly the spot the lane
+        ///   plant targets.
+        /// Verification-hook support for the seek probe: the manager diffs
+        /// these against the rendered coords logged after the seek settles to
+        /// prove the seek honours the positions the system calculates at that
+        /// timestamp. Not called on any default execution path.
+        /// </summary>
+        public List<string> PredictedSlotPositions(float time)
+        {
+            var rows = new List<string>();
+            if (routine == null || ensemble.Count == 0)
+            {
+                return rows;
+            }
+
+            foreach (var slot in ensemble)
+            {
+                if (slot?.member == null)
+                {
+                    continue;
+                }
+
+                // Every component the rendered spot composes from, so the
+                // manager can diff rendered-vs-ANCHORED-vs-predicted any way
+                // it wants:
+                // - anchored: the held anchor right after the resync re-seeded
+                //   it from the formation track at this timestamp (the ANCHORED
+                //   part of the brief); it is a pure function of (t, formation)
+                //   here, never of playback history.
+                // - predicted: the placement rule's own composition output.
+                // - corr: the standing root correction riding on top in both
+                //   modes (the even-row opening bake constant, or a genuine
+                //   snap repair). predicted + corr is what the body reproduces;
+                //   without it the manager's diff would flag the ship-shape
+                //   constant as an error.
+                var corr = slot.member.RootCorrection;
+                string text;
+                var anchored = slot.hasLastShown
+                    ? $"{slot.lastShown.x:F3},{slot.lastShown.z:F3}"
+                    : "none";
+                var headTag = $"[anchored={anchored}][corr={corr.x:F3},{corr.z:F3}]";
+                if (placementMode == PlacementMode.FixedLane && slot.hasLaneMark)
+                {
+                    // the lane rule's own output: mark plus the walk the clip
+                    // carries from the start, on the room's floor line
+                    var mark = slot.laneMark + slot.member.TravelFromStart;
+                    var laneClamped = ClampToDanceRoom(new Vector3(mark.x, 0f, mark.z));
+                    text = $"{slot.slotGroup ?? "?"}=({laneClamped.x:F3},{laneClamped.z:F3}){headTag}";
+                }
+                else
+                {
+                    var segment = slot.SegmentAt(time, routine.timelineHz, out var clipTime);
+                    var clipIndex = IndexOfClip(segment.clip);
+                    if (clipIndex < 0 || clips == null || clipIndex >= clips.Length || clips[clipIndex] == null)
+                    {
+                        continue;
+                    }
+
+                    var clipRoot = SampleRootPositionCached(
+                        clips[clipIndex], (float)clipTime, segment.loop);
+                    var world = new Vector3(clipRoot.x, 0f, clipRoot.z);
+
+                    if (!string.IsNullOrEmpty(slot.slotGroup)
+                        && formation.Evaluate(slot.slotGroup, time, out var formPos, out _, out var visible)
+                        && visible)
+                    {
+                        world = new Vector3(clipRoot.x + formPos.x, 0f, clipRoot.z + formPos.z);
+                    }
+
+                    var clamped = ClampToDanceRoom(world);
+                    text = $"{slot.slotGroup ?? "?"}=({clamped.x:F3},{clamped.z:F3}){headTag}";
+                }
+
+                rows.Add(text);
+            }
+
+            return rows;
         }
 
         /// <summary>Resolves which scheduled segment covers the current routine time.</summary>
@@ -1421,6 +1678,10 @@ namespace DanceLab.Runtime
                 lastAppliedRoutineTime = routineTime;
                 PoseCount++;
                 dirty = false;
+                // the resync marked ONE pose: every slot above read the same
+                // discontinuity verdict, and the NEXT pose is ordinary
+                // playback continuing from the landing time
+                seekResyncPending = false;
                 return;
             }
 
@@ -1439,6 +1700,8 @@ namespace DanceLab.Runtime
             if (character != null && character.Animator != null)
             {
                 ApplyPoseOnCharacter(clip, seg, (float)clipTime);
+                // same one-pose consumption as the ensemble path below
+                seekResyncPending = false;
                 return;
             }
 
@@ -1480,6 +1743,8 @@ namespace DanceLab.Runtime
             CopyToCharacter();
 
             dirty = false;
+            // same one-pose consumption as the ensemble path above
+            seekResyncPending = false;
         }
 
         /// <summary>
@@ -1879,6 +2144,18 @@ namespace DanceLab.Runtime
             // the lane mark is where she began. Her own walk since then rides on
             // the skeleton's root node, which the clip rewrites every frame, so
             // the mark itself never changes and the travel cannot accumulate.
+            //
+            // N12 Y-channel contract (documented, not changed): the lanes lock
+            // is an X/Z lock. This call positions the member on the lane line;
+            // the GROUNDED height afterwards belongs to the existing foot plant
+            // (PlantFeetAndFacing -> SnapToFloor), whose airtime gating is owned
+            // end-to-end by GameCharacter. Nothing in the toggle/seek resync
+            // path (ResyncPlacementState) writes ANY position channel, let alone
+            // a vertical one, so a vertical air offset added in GameCharacter's
+            // jump subsystem passes through lanes mode un-fought. Deliberately
+            // left byte-identical for ordinary playback: rewriting the pre-plant
+            // height here would change the plant's bounds measurement by less
+            // than a centimetre but break the exact-reproduction invariant.
             slot.member.SetWorldPose(slot.laneMark, slot.laneYaw);
             slot.visible = true;
             slot.member.SetVisible(slot.visible);
@@ -2307,9 +2584,15 @@ namespace DanceLab.Runtime
                     // schedule, so the walk must be re-derived from where it
                     // starts instead of carried across a gap that was never
                     // played. only a small forward step is continuous playback.
+                    // a Seek() marks itself explicitly: a SLOW scrub whose steps
+                    // are each under the half-second window would otherwise slip
+                    // through as "continuous" and carry a walk across gaps that
+                    // were never played, which is exactly the glitchy-scrub
+                    // residual state owner subgoal N6 names.
                     var discontinuous = lastAppliedRoutineTime < 0.0
                         || routineTime < lastAppliedRoutineTime
-                        || routineTime - lastAppliedRoutineTime > 0.5;
+                        || routineTime - lastAppliedRoutineTime > 0.5
+                        || seekResyncPending;
                     if (isNewClip)
                     {
                         // across a CONTINUOUS clip switch the body must carry on
