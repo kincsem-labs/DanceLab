@@ -6154,14 +6154,22 @@ namespace DanceLab.Runtime
                         probeSeekWait = 2;
                         break;
                     case 2: // stepped: continuous fixed-step walk into t (the
-                             // real playback path), capped against runaway
+                             // real playback path), capped against runaway.
+                             // Repeated += 1/60 accumulates float error and can
+                             // overshoot by one frame -- at a cut boundary one
+                             // frame of clip motion dwarfs the 1e-3 contract,
+                             // so the FINAL step lands exactly on t instead.
                         {
                             var target = probeSeekTimes[probeSeekIndex];
                             var steps = 0;
-                            while (driver.RoutineTime < target && steps < ProbeSeekWalkGuardSteps)
+                            while (driver.RoutineTime + RoutineDriver.FixedStep < target && steps < ProbeSeekWalkGuardSteps)
                             {
                                 driver.StepTo(driver.RoutineTime + RoutineDriver.FixedStep);
                                 steps++;
+                            }
+                            if (driver.RoutineTime != target && steps < ProbeSeekWalkGuardSteps)
+                            {
+                                driver.StepTo(target); // exact landing, no frame over
                             }
                             probeSeekPhase = 3;
                             probeSeekWait = 2;
