@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using UnityEngine;
 
 namespace DanceLab.Runtime
@@ -11,8 +12,68 @@ namespace DanceLab.Runtime
         public RoutineDriver driver;
         public Camera labCamera;
 
-        /// <summary>Scroll-wheel zoom factor; 1 is the auto-framed view.</summary>
+        /// <summary>
+        /// Scroll-wheel zoom factor; 1 is the auto-framed view. Reached with
+        /// SHIFT+wheel: the plain wheel now tilts the screen instead (see
+        /// screenTiltPitchDeg), and this keeps the historic pull-in/pull-out
+        /// for captures and for learners who want it.
+        /// </summary>
         public float zoomFactor = 1f;
+
+        /// <summary>
+        /// Persistent screen tilt: a pitch elevation in degrees applied ON TOP
+        /// of whichever framing mode is active, so the dance can be viewed from
+        /// above, level, or slightly under. Bound to the plain mouse wheel and
+        /// clamped to the band below; it survives camera mode switches and
+        /// DANCE_TILT seeds it at startup.
+        /// </summary>
+        private float screenTiltPitchDeg;
+
+        /// <summary>The tilt band the wheel may dial in, in degrees.</summary>
+        private const float kMinScreenTiltDeg = -5f;
+        private const float kMaxScreenTiltDeg = 80f;
+
+        /// <summary>
+        /// Geometry guards on the tilted POSE, wider than the wheel band so a
+        /// mode's own native elevation plus tilt can sit anywhere sensible:
+        /// never past the zenith (where LookAt degenerates), never far under.
+        /// </summary>
+        private const float kScreenTiltFloorDeg = -20f;
+        private const float kScreenTiltCeilDeg = 88f;
+
+        /// <summary>Degrees of tilt per scroll-wheel unit (one notch is about
+        /// 0.1 of an axis unit, so the default lands near 3 degrees per notch
+        /// and the whole band takes roughly 28 notches).</summary>
+        private static readonly float tiltWheelDegrees = EnvFloat("DANCE_TILT_WHEEL_DEG", 30f);
+
+        // --- free camera ---------------------------------------------------
+        // the user's own viewpoint: spherical coordinates around the cast's
+        // centre, seeded from the live camera pose on entry so the hand-off
+        // never snaps, and never fought by an auto-fit.
+        private float freeYawDeg;
+        private float freePitchDeg;
+        private float freeDistance;
+        private bool freeSeeded;
+        private bool freeDragging;
+        private Vector2 freeLastMouse;
+        private const float kFreeDragDegreesPerPixel = 0.15f;
+        private const float kFreeMinDistance = 2f;
+        private const float kFreeMaxDistance = 60f;
+
+        /// <summary>Metres the free orbit dollies per scroll-wheel unit with
+        /// Shift held: one notch (about 0.1 of an axis unit) moves the lens
+        /// roughly 0.4 m, which spans the practice room in a few dozen
+        /// notches.</summary>
+        private const float kFreeDollyMetresPerWheelUnit = 4f;
+
+        /// <summary>The shallowest the free orbit may dip below the cast's own
+        /// level: enough for the owner's "under-ish" view, short of flipping
+        /// under the floor.</summary>
+        private const float kFreeMinPitchDeg = -10f;
+
+        /// <summary>The steepest the free orbit may climb: short of the zenith,
+        /// where the orbit's up vector degenerates.</summary>
+        private const float kFreeMaxPitchDeg = 85f;
 
         /// <summary>
         /// How far above the floor the fixed practice camera sits. The raised
@@ -63,6 +124,14 @@ namespace DanceLab.Runtime
             /// formation movement is visible and the camera follows the group.
             /// </summary>
             Dynamic,
+
+            /// <summary>
+            /// The user's own viewpoint. Mouse-drag orbits around the cast's
+            /// centre; nothing auto-fits while this mode runs. Entering from
+            /// any other mode seeds the orbit from the current camera pose, so
+            /// the hand-off does not snap.
+            /// </summary>
+            Free,
         }
 
         // the settled product default is the dynamic cast-following framing;
@@ -71,6 +140,14 @@ namespace DanceLab.Runtime
 
         /// <summary>The point the camera frames, which is the dance room's centre.</summary>
         private Vector3 cameraFocus = Vector3.zero;
+
+        /// <summary>
+        /// The point the active framing actually aims the lens at, written by
+        /// every framing path. The screen tilt orbits the camera around it, so
+        /// the pivot has to be the real aim point and not the room-centre proxy
+        /// (the dynamic camera's aim follows the cast while cameraFocus lags).
+        /// </summary>
+        private Vector3 cameraAimPoint = new Vector3(0f, 0.9f, 0f);
 
         /// <summary>True while a deterministic capture owns the camera framing.</summary>
         public bool cameraOwnedByCapture;
@@ -96,7 +173,21 @@ namespace DanceLab.Runtime
             QualitySettings.anisotropicFiltering = AnisotropicFiltering.Disable;
             QualitySettings.realtimeReflectionProbes = false;
             Application.targetFrameRate = 60;
-            Screen.fullScreenMode = FullScreenMode.Windowed;
+
+            // Open the window at the primary display's native resolution,
+            // maximised-windowed, so the practice view is big and sharp
+            // instead of a small default box. An external harness that pins
+            // the size (the headless capture rig passes -screen-width /
+            // -screen-height, or sets the capture env) keeps its own size and
+            // stays ordinary windowed, so capture frames never change.
+            if (!CommandLineSpecifiesResolution() && !CaptureHarnessActive())
+            {
+                ApplyNativeResolution();
+            }
+            else
+            {
+                Screen.fullScreenMode = FullScreenMode.Windowed;
+            }
 
             // audio listener required for any AudioSource to produce sound
             if (FindObjectOfType<AudioListener>() == null)
@@ -878,7 +969,9 @@ namespace DanceLab.Runtime
                 // height fixed, so the horizon never tilts under the dancer
                 labCamera.transform.position =
                     new Vector3(focusX, 1.6f, focusZ + distance);
-                labCamera.transform.LookAt(new Vector3(focusX, 1.0f, focusZ));
+                cameraAimPoint = new Vector3(focusX, 1.0f, focusZ);
+                labCamera.transform.LookAt(cameraAimPoint);
+                ApplyScreenTilt();
                 RefreshRoomBounds();
                 return;
             }
@@ -902,14 +995,192 @@ namespace DanceLab.Runtime
                 fit /= Mathf.Max(0.35f, zoomFactor);
                 labCamera.transform.position =
                     new Vector3(focusX, cameraHeight, focusZ + fit);
-                labCamera.transform.LookAt(new Vector3(focusX, 0.9f, focusZ));
+                cameraAimPoint = new Vector3(focusX, 0.9f, focusZ);
+                labCamera.transform.LookAt(cameraAimPoint);
+                ApplyScreenTilt();
                 RefreshRoomBounds();
                 return;
             }
 
 
             labCamera.transform.position = focus - heading * distance + new Vector3(0f, 0.45f, 0f);
-            labCamera.transform.LookAt(focus);
+            cameraAimPoint = focus;
+            labCamera.transform.LookAt(cameraAimPoint);
+            ApplyScreenTilt();
+            RefreshRoomBounds();
+        }
+
+        /// <summary>
+        /// Applies the persistent screen tilt: orbits the camera around the aim
+        /// point it was just framed on, raising (positive tilt) or lowering
+        /// (negative) the view elevation by the dialled-in offset while the
+        /// azimuth and the distance to the pivot stay put. Every framing writer
+        /// calls this after placing its native pose, so the tilt stacks ON TOP
+        /// of whichever mode is active and survives mode switches: the offset
+        /// itself is mode-independent state. A zero tilt is a no-op, so builds
+        /// and captures that never dial one render exactly as before.
+        /// </summary>
+        private void ApplyScreenTilt()
+        {
+            if (labCamera == null || Mathf.Abs(screenTiltPitchDeg) < 0.001f)
+            {
+                return;
+            }
+
+            var pivot = cameraAimPoint;
+            var offset = labCamera.transform.position - pivot;
+            var radius = offset.magnitude;
+            if (radius < 0.05f)
+            {
+                // the camera sits on its own pivot: there is nothing to orbit
+                return;
+            }
+
+            var flat = new Vector3(offset.x, 0f, offset.z);
+            var flatLength = flat.magnitude;
+            var elevation = flatLength > 0.0001f
+                ? Mathf.Atan2(offset.y, flatLength) * Mathf.Rad2Deg
+                : 90f;
+            var azimuth = flatLength > 0.0001f ? Mathf.Atan2(flat.x, flat.z) : 0f;
+
+            // the wheel band caps the offset itself, but the composed elevation
+            // can still run past the poles once a mode's native angle is added,
+            // so the POSE is guarded here: never at or past the zenith, where
+            // LookAt degenerates against the world up, and never far below it.
+            var tilted = Mathf.Clamp(
+                elevation + screenTiltPitchDeg, kScreenTiltFloorDeg, kScreenTiltCeilDeg);
+
+            var tiltRad = tilted * Mathf.Deg2Rad;
+            var horizontal = radius * Mathf.Cos(tiltRad);
+            labCamera.transform.position = pivot + new Vector3(
+                Mathf.Sin(azimuth) * horizontal,
+                radius * Mathf.Sin(tiltRad),
+                Mathf.Cos(azimuth) * horizontal);
+            labCamera.transform.LookAt(pivot);
+        }
+
+        /// <summary>
+        /// The centre of the rendered cast: the mean of every visible
+        /// performer's own centre (her hip, which holds still through turns).
+        /// This is what the free orbit circles, so the view follows the group
+        /// without ever solving a framing of its own.
+        /// </summary>
+        private Vector3 CastCentroid()
+        {
+            var sum = Vector3.zero;
+            var count = 0;
+            if (driver != null)
+            {
+                foreach (var slot in driver.ensemble)
+                {
+                    if (slot.member?.Instance == null || !slot.visible)
+                    {
+                        continue;
+                    }
+
+                    sum += slot.member.CoreCentre;
+                    count++;
+                }
+            }
+
+            if (count == 0)
+            {
+                return cameraFocus + new Vector3(0f, 0.9f, 0f);
+            }
+
+            return sum / count;
+        }
+
+        /// <summary>
+        /// Derives the free orbit's spherical coordinates from the camera's
+        /// live pose around the given centre, so entering free mode places the
+        /// lens exactly where the outgoing framing left it. The persistent tilt
+        /// is subtracted from the seeded pitch, because the free view folds it
+        /// back in every frame: seeded pitch + tilt reproduces the hand-off
+        /// elevation exactly, which is what keeps the transition snap-free.
+        /// </summary>
+        private void SeedFreeOrbit(Vector3 centroid)
+        {
+            var offset = labCamera.transform.position - centroid;
+            var radius = offset.magnitude;
+            if (radius < 0.05f)
+            {
+                // degenerate pose (the lens sits on its own centre): fall back
+                // to the room's settled frontal view
+                freeDistance = 8f;
+                freeYawDeg = 0f;
+                freePitchDeg = Mathf.Clamp(20f - screenTiltPitchDeg, kFreeMinPitchDeg, kFreeMaxPitchDeg);
+                freeSeeded = true;
+                return;
+            }
+
+            freeDistance = Mathf.Clamp(radius, kFreeMinDistance, kFreeMaxDistance);
+            freeYawDeg = Mathf.Atan2(offset.x, offset.z) * Mathf.Rad2Deg;
+            freePitchDeg = Mathf.Asin(Mathf.Clamp(offset.y / radius, -1f, 1f)) * Mathf.Rad2Deg;
+            freePitchDeg = Mathf.Clamp(
+                freePitchDeg - screenTiltPitchDeg, kFreeMinPitchDeg, kFreeMaxPitchDeg);
+            freeSeeded = true;
+        }
+
+        /// <summary>
+        /// The free view: a spherical orbit the player steers herself. Left-drag
+        /// swings yaw and pitch around the cast's centre; the wheel keeps
+        /// tilting (folded into the orbit's elevation, so it never double-counts
+        /// with the seeded pitch); Shift+wheel dollies the orbit radius. Nothing
+        /// here auto-fits: the distance, angles and centre offsets belong to the
+        /// player for as long as the mode runs.
+        /// </summary>
+        private void UpdateFreeCamera()
+        {
+            if (labCamera == null)
+            {
+                return;
+            }
+
+            var centroid = CastCentroid();
+            if (!freeSeeded)
+            {
+                SeedFreeOrbit(centroid);
+            }
+
+            if (Input.GetMouseButtonDown(0))
+            {
+                freeDragging = true;
+                freeLastMouse = Input.mousePosition;
+            }
+
+            if (freeDragging)
+            {
+                if (Input.GetMouseButton(0))
+                {
+                    var now = Input.mousePosition;
+                    var delta = new Vector2(now.x - freeLastMouse.x, now.y - freeLastMouse.y);
+                    freeLastMouse = now;
+                    freeYawDeg += delta.x * kFreeDragDegreesPerPixel;
+                    freePitchDeg = Mathf.Clamp(
+                        freePitchDeg + delta.y * kFreeDragDegreesPerPixel,
+                        kFreeMinPitchDeg, kFreeMaxPitchDeg);
+                }
+                else
+                {
+                    freeDragging = false;
+                }
+            }
+
+            // the persistent tilt rides ON TOP of the orbit's own elevation, and
+            // the composed angle is guarded short of the poles where LookAt
+            // degenerates against the world up
+            var elevation = Mathf.Clamp(
+                freePitchDeg + screenTiltPitchDeg, kScreenTiltFloorDeg, kScreenTiltCeilDeg);
+            var elevationRad = elevation * Mathf.Deg2Rad;
+            var yawRad = freeYawDeg * Mathf.Deg2Rad;
+            var horizontal = Mathf.Cos(elevationRad) * freeDistance;
+            labCamera.transform.position = centroid + new Vector3(
+                Mathf.Sin(yawRad) * horizontal,
+                Mathf.Sin(elevationRad) * freeDistance,
+                Mathf.Cos(yawRad) * horizontal);
+            cameraAimPoint = centroid;
+            labCamera.transform.LookAt(cameraAimPoint);
             RefreshRoomBounds();
         }
 
@@ -920,6 +1191,13 @@ namespace DanceLab.Runtime
         /// </summary>
         public void RefreshCameraFraming()
         {
+            // the free view belongs to the player: a deterministic capture
+            // never re-frames it, it holds the orbit it was left in
+            if (cameraMode == CameraMode.Free)
+            {
+                return;
+            }
+
             if (cameraMode == CameraMode.Dynamic)
             {
                 AimCameraDynamically();
@@ -1646,6 +1924,8 @@ namespace DanceLab.Runtime
 
             labCamera.transform.position = position;
             labCamera.transform.rotation = Quaternion.LookRotation(-ray, Vector3.up);
+            cameraAimPoint = focus;
+            ApplyScreenTilt();
             cameraFocus = new Vector3(focusX, 0f, focusZ);
             RefreshRoomBounds();
 
@@ -2919,17 +3199,172 @@ namespace DanceLab.Runtime
         private static Texture2D checkerTexture;
 
         /// <summary>
-        /// Draws a simple wire room so the dance-room bounds are visible in 3D:
-        /// a floor quad plus four low walls, resized whenever the window or the
-        /// camera framing changes the room.
+        /// Draws the practice room's floor. The floor is the visual counterpart
+        /// of the foot-contact plane: it is drawn at exactly
+        /// <see cref="RoutineDriver.floorHeight"/>, the height
+        /// <c>SnapToFloor</c> pins the soles to, so the feet visibly meet the
+        /// floor instead of the floor crossing them (the old build drew the
+        /// plane 0.03 m higher, which read as "the floor sits above where they
+        /// are standing").
+        ///
+        /// Per the session-controls-v2 owner feedback the room is now large and
+        /// wall-less: one camera-following plane wearing the dancelab/lab_floor
+        /// world-space checker, whose pattern is computed from world XZ, so it
+        /// stays pinned to the floor while the quad follows the camera and the
+        /// floor never ends inside the far clip.
+        /// <c>DANCE_ROOM_INFINITE=0</c> is the kill switch that restores the
+        /// old bounded floor plus walls (also floor-aligned). This is VISUAL
+        /// ONLY: every placement boundary stays owned by RoutineDriver's room
+        /// clamp constants, which are untouched. See REPORT.md for the
+        /// walk-off-boundary follow-up the wider visual exposes.
         /// </summary>
         private readonly List<GameObject> roomOverlay = new List<GameObject>();
+
+        // infinite-floor state: one persistent plane, repositioned (never
+        // rebuilt) as the camera moves, plus its cached material
+        private GameObject infiniteFloorGo;
+        private bool infiniteFloorLogged;
+        private static Material infiniteFloorMaterial;
+        private static Shader infiniteFloorShader;
+
+        // the plane spans twice the camera's far clip (1000 m) around the
+        // camera, so its edges are never inside the frustum
+        private const float InfiniteFloorMetres = 2400f;
 
         private void UpdateRoomOverlay()
         {
             if (driver == null)
             {
                 return;
+            }
+
+            // the foot-contact plane is the single source of truth for the
+            // floor's height: SnapToFloor pins the soles to driver.floorHeight,
+            // so the rendered floor is drawn at exactly that height
+            var floorY = driver.floorHeight;
+
+            if (EnvInt("DANCE_ROOM_INFINITE", 1) == 1)
+            {
+                UpdateInfiniteFloor(floorY);
+                return;
+            }
+
+            UpdateBoundedRoom(floorY);
+        }
+
+        /// <summary>
+        /// The large wall-less floor: one plane that follows the camera. The
+        /// checker is procedural in world space (dancelab/lab_floor), so moving
+        /// the quad cannot slide the pattern; the floor reads as one continuous
+        /// surface to the horizon. Created once, then only repositioned - the
+        /// old code destroyed and rebuilt the room every frame the camera moved.
+        /// </summary>
+        private void UpdateInfiniteFloor(float floorY)
+        {
+            var anchor = labCamera != null ? labCamera.transform.position : roomCentre;
+
+            if (infiniteFloorGo == null)
+            {
+                // Resources.Load first: lab_floor lives under Resources/, which
+                // every build packages, and Shader.Find alone can miss a shader
+                // in a built player when nothing serialized references it
+                var shader = Resources.Load<Shader>("lab_floor")
+                             ?? Shader.Find("dancelab/lab_floor")
+                             ?? FindRoomShader();
+                if (shader == null)
+                {
+                    Debug.LogWarning("[dancelab] no room shader available, infinite floor skipped");
+                    return;
+                }
+
+                infiniteFloorGo = GameObject.CreatePrimitive(PrimitiveType.Plane);
+                infiniteFloorGo.name = "InfiniteFloor";
+                infiniteFloorGo.transform.SetParent(roomRoot, false);
+                infiniteFloorGo.transform.localScale =
+                    new Vector3(InfiniteFloorMetres / 10f, 1f, InfiniteFloorMetres / 10f);
+                var col = infiniteFloorGo.GetComponent<Collider>();
+                if (col != null)
+                {
+                    Destroy(col);
+                }
+
+                infiniteFloorMaterial = GetInfiniteFloorMaterial(shader);
+                var r = infiniteFloorGo.GetComponent<Renderer>();
+                if (r != null && infiniteFloorMaterial != null)
+                {
+                    r.sharedMaterial = infiniteFloorMaterial;
+                }
+            }
+
+            // follow the camera every frame: the shader's world-space pattern
+            // makes the move invisible, and a stale position would eventually
+            // put the plane's edge inside the frustum during long walk-offs
+            infiniteFloorGo.transform.position = new Vector3(anchor.x, floorY, anchor.z);
+            if (infiniteFloorMaterial != null && infiniteFloorMaterial.HasProperty("_CamPos"))
+            {
+                infiniteFloorMaterial.SetVector("_CamPos", anchor);
+            }
+
+            if (!infiniteFloorLogged)
+            {
+                infiniteFloorLogged = true;
+                Debug.Log($"[dancelab] ROOM_FLOOR style=infinite floorY={floorY:F3} " +
+                          $"size={InfiniteFloorMetres:F0} follows=camera walls=none " +
+                          $"shader={(infiniteFloorMaterial != null ? infiniteFloorMaterial.shader.name : "none")}");
+            }
+        }
+
+        /// <summary>
+        /// The floor material, cached per shader. dancelab/lab_floor carries the
+        /// settled checker shades, the dark horizon fade and the pixel-footprint
+        /// filter as material properties; a fallback shader that lacks them just
+        /// renders flat, which is why the colours are set defensively.
+        /// </summary>
+        private static Material GetInfiniteFloorMaterial(Shader shader)
+        {
+            if (infiniteFloorMaterial != null && infiniteFloorShader == shader)
+            {
+                return infiniteFloorMaterial;
+            }
+
+            var material = new Material(shader);
+            void SetColor(string property, Color color)
+            {
+                if (material.HasProperty(property))
+                {
+                    material.SetColor(property, color);
+                }
+            }
+
+            // the near-field shades are the old baked checker's own (235/214),
+            // and the far colour matches the old room floor's tint so the
+            // horizon recedes the same way the bounded room's did
+            SetColor("_NearLight", new Color(235f / 255f, 235f / 255f, 235f / 255f, 1f));
+            SetColor("_NearDark", new Color(214f / 255f, 214f / 255f, 214f / 255f, 1f));
+            SetColor("_FarColor", new Color(0.16f, 0.16f, 0.18f, 1f));
+            SetColor("_BaseColor", Color.white);
+            SetColor("_Color", Color.white);
+
+            infiniteFloorShader = shader;
+            infiniteFloorMaterial = material;
+            return material;
+        }
+
+        /// <summary>
+        /// The kill-switch room (<c>DANCE_ROOM_INFINITE=0</c>): the old bounded
+        /// floor plus far-side walls, now drawn at the same foot-contact height
+        /// as the infinite floor. Rebuilt per call, as before.
+        /// </summary>
+        private void UpdateBoundedRoom(float floorY)
+        {
+            // the two room styles never share the screen: drop the infinite
+            // plane before drawing the bounded room, so a mode flip cannot
+            // leave both floors stacked (z-fighting)
+            if (infiniteFloorGo != null)
+            {
+                Destroy(infiniteFloorGo);
+                infiniteFloorGo = null;
+                infiniteFloorLogged = false;
             }
 
             // the overlay draws the framed extents, not the placement clamp,
@@ -3022,7 +3457,10 @@ namespace DanceLab.Runtime
             // its own slice of the texture atlas, which stretches the checker
             // into one giant square. a plane maps the whole texture across its
             // face, so the baked pattern lands at one square per metre.
-            var floor = Part(PrimitiveType.Plane, new Vector3(cx, 0.03f, cz),
+            // it sits exactly on the foot-contact plane (driver.floorHeight),
+            // the height SnapToFloor pins the soles to; the old 0.03 m lift put
+            // the rendered floor above the dancers' feet.
+            var floor = Part(PrimitiveType.Plane, new Vector3(cx, floorY, cz),
                              new Vector3(w / 10f, 1f, d / 10f), floorMat);
             // a wall on the camera's side of the room sits between the camera and
             // the dancers and hides them, so only the far walls are drawn
@@ -3400,7 +3838,8 @@ namespace DanceLab.Runtime
             driver.ComputeRoomCentringOffset();
 
             // DANCE_CAM selects the framing: static holds a fixed frontal view,
-            // lockpan pans with the cast, concert films the stage as recorded
+            // dynamic follows the group, lockpan pans with the cast, concert
+            // films the stage as recorded, free hands the view to the player
             var camEnv = System.Environment.GetEnvironmentVariable("DANCE_CAM");
             if (!string.IsNullOrEmpty(camEnv))
             {
@@ -3413,6 +3852,10 @@ namespace DanceLab.Runtime
                 {
                     cameraMode = CameraMode.Concert;
                 }
+                else if (lowered == "free")
+                {
+                    cameraMode = CameraMode.Free;
+                }
                 else if (lowered == "dynamic")
                 {
                     cameraMode = CameraMode.Dynamic;
@@ -3423,9 +3866,20 @@ namespace DanceLab.Runtime
                 }
             }
 
+            // DANCE_TILT seeds the persistent screen tilt in degrees (same band
+            // the wheel works in), so captures can open tilted without input
+            var tiltEnv = System.Environment.GetEnvironmentVariable("DANCE_TILT");
+            if (!string.IsNullOrEmpty(tiltEnv) &&
+                float.TryParse(tiltEnv, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var tiltValue))
+            {
+                screenTiltPitchDeg = Mathf.Clamp(
+                    tiltValue, kMinScreenTiltDeg, kMaxScreenTiltDeg);
+            }
+
             Debug.Log($"[dancelab] startup style={driver.style} mirror={driver.mirror} " +
                       $"routine={driver.routine.id} start={start} " +
-                      $"placement={driver.placementMode} cam={cameraMode}");
+                      $"placement={driver.placementMode} cam={cameraMode} tiltDeg={screenTiltPitchDeg:F1}");
         }
 
         /// <summary>
@@ -3657,7 +4111,9 @@ namespace DanceLab.Runtime
             }
 
             labCamera.transform.position = focus + new Vector3(0f, 0.2f, -3.2f);
-            labCamera.transform.LookAt(focus);
+            cameraAimPoint = focus;
+            labCamera.transform.LookAt(cameraAimPoint);
+            ApplyScreenTilt();
             cameraFocus = new Vector3(focus.x, 0f, focus.z);
         }
 
@@ -3667,6 +4123,170 @@ namespace DanceLab.Runtime
         private void OnDestroy()
         {
             PositioningDebugLog.Close();
+        }
+
+        // ---- startup window sizing ------------------------------------
+        //
+        // The owner runs the released player by double-clicking it next to
+        // UmaLauncher.exe; nothing passes -screen-width/-screen-height then,
+        // so the player would open at whatever ProjectSettings carries (a
+        // small box) instead of the display it is actually on. These helpers
+        // bring the window up at the primary display's native resolution,
+        // maximised-windowed, while leaving every externally pinned size
+        // (the capture rig, an explicit launch argument) untouched.
+
+        /// <summary>True when the command line already pins the window size.</summary>
+        private static bool CommandLineSpecifiesResolution()
+        {
+            foreach (var arg in System.Environment.GetCommandLineArgs())
+            {
+                if (arg.StartsWith("-screen-width", StringComparison.OrdinalIgnoreCase) ||
+                    arg.StartsWith("-screen-height", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>True when a capture harness asked for a fixed-size run.</summary>
+        private static bool CaptureHarnessActive()
+        {
+            return !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("DANCE_SHOT_DIR")) ||
+                   !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("DANCE_CAP_LEN"));
+        }
+
+        /// <summary>
+        /// Opens the window at the primary display's native resolution,
+        /// maximised-windowed. On Windows "maximised-windowed" is not a Unity
+        /// FullScreenMode (MaximizedWindow is macOS-only), so the buffer is
+        /// set to native through Screen.SetResolution and the real maximise
+        /// comes from user32 ShowWindow on the player's own window. Falls
+        /// back to plain windowed when the display reports no usable size,
+        /// so a weird monitor config never leaves the player windowless.
+        /// DANCE_NATIVE_RES=0 disables the whole path (kill-switch per the
+        /// settled-behaviour rule: settled behaviour ships ON, env disables).
+        /// </summary>
+        private void ApplyNativeResolution()
+        {
+            Screen.fullScreenMode = FullScreenMode.Windowed;
+
+            if (System.Environment.GetEnvironmentVariable("DANCE_NATIVE_RES") == "0")
+            {
+                return;
+            }
+
+            try
+            {
+                var nativeW = Display.main.systemWidth;
+                var nativeH = Display.main.systemHeight;
+                if (nativeW <= 0 || nativeH <= 0)
+                {
+                    return;
+                }
+
+                if (Screen.width != nativeW || Screen.height != nativeH)
+                {
+                    Screen.SetResolution(nativeW, nativeH, FullScreenMode.Windowed);
+                }
+
+                var maximised = "n/a";
+                if (Application.platform == RuntimePlatform.WindowsPlayer ||
+                    Application.platform == RuntimePlatform.WindowsEditor)
+                {
+                    maximised = WindowsMaximizePlayerWindow() ? "yes" : "no";
+                }
+                Debug.Log($"[dancelab] window opened at native {nativeW}x{nativeH}, maximised={maximised}");
+            }
+            catch (Exception error)
+            {
+                Debug.LogWarning($"[dancelab] native resolution setup failed, staying windowed: {error.Message}");
+            }
+        }
+
+        // ---- win32 maximise (windows player/editor only) ----------------
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int commandShow);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentProcessId();
+
+        private const int SwMaximize = 3; // win32 SW_MAXIMIZE
+
+        private static IntPtr s_playerMainWindow;
+
+        /// <summary>
+        /// Finds the player's own top-level window (same process id, visible)
+        /// and asks the OS to maximise it. Returns whether the request was
+        /// delivered; a silent no-op off Windows or when no window matches.
+        /// The reported truth is ShowWindow's own return, not a style read-back:
+        /// the WS_MAXIMIZE bit can lag one message-loop tick behind the call.
+        /// </summary>
+        private static bool WindowsMaximizePlayerWindow()
+        {
+            try
+            {
+                var pid = GetCurrentProcessId();
+                var found = IntPtr.Zero;
+                EnumWindows((hWnd, _) =>
+                {
+                    GetWindowThreadProcessId(hWnd, out var ownerPid);
+                    if (ownerPid == pid && IsWindowVisible(hWnd))
+                    {
+                        found = hWnd;
+                        return false; // stop enumerating
+                    }
+                    return true;
+                }, IntPtr.Zero);
+
+                if (found == IntPtr.Zero)
+                {
+                    return false;
+                }
+                s_playerMainWindow = found;
+                return ShowWindow(found, SwMaximize);
+            }
+            catch (Exception)
+            {
+                // maximise is a convenience; a failure must never cost the window
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// F11 cycles the window state: ordinary windowed -> borderless
+        /// fullscreen window -> exclusive fullscreen -> ordinary windowed.
+        /// The startup path lands on maximised-windowed; this keeps both
+        /// fullscreen modes and the plain window reachable from the keyboard
+        /// exactly as before, with the borderless step added between them.
+        /// </summary>
+        private void ToggleWindowMode()
+        {
+            switch (Screen.fullScreenMode)
+            {
+                case FullScreenMode.Windowed:
+                    Screen.fullScreenMode = FullScreenMode.FullScreenWindow;
+                    break;
+                case FullScreenMode.FullScreenWindow:
+                    Screen.fullScreenMode = FullScreenMode.ExclusiveFullScreen;
+                    break;
+                default:
+                    Screen.fullScreenMode = FullScreenMode.Windowed;
+                    break;
+            }
+            Debug.Log($"[dancelab] window mode -> {Screen.fullScreenMode} ({Screen.width}x{Screen.height})");
         }
 
         private void Update()
@@ -3696,9 +4316,7 @@ namespace DanceLab.Runtime
             }
             if (Input.GetKeyDown(KeyCode.F11))
             {
-                Screen.fullScreenMode = Screen.fullScreenMode == FullScreenMode.Windowed
-                    ? FullScreenMode.ExclusiveFullScreen
-                    : FullScreenMode.Windowed;
+                ToggleWindowMode();
             }
             if (Input.GetKeyDown(KeyCode.H))
             {
@@ -3745,10 +4363,40 @@ namespace DanceLab.Runtime
                               $"aligned={musicPlayer.AlignedWith(driver.RoutineTime)}");
                 }
             }
+            // REBALANCED BINDING: the plain wheel now tilts the screen (a
+            // persistent pitch elevation on top of whichever framing mode is
+            // active, surviving mode switches), and SHIFT+wheel keeps the old
+            // zoom duty on zoomFactor. The wheel used to own zoom alone; the
+            // owner asked for the tilt on scroll, so tilt took the plain axis
+            // and zoom moved under the modifier. DANCE_ZOOM still seeds
+            // zoomFactor at startup for headless captures.
             var wheel = Input.GetAxis("Mouse ScrollWheel");
             if (Mathf.Abs(wheel) > 0.0001f)
             {
-                zoomFactor = Mathf.Clamp(zoomFactor - wheel * 0.35f, 0.35f, 3f);
+                if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))
+                {
+                    if (cameraMode == CameraMode.Free && freeSeeded)
+                    {
+                        // in the free view the modifier dolly belongs to the
+                        // orbit itself: zoomFactor drives no framing here, so
+                        // folding it instead would lose the gesture entirely.
+                        // the sign follows the historic binding (wheel up pulls
+                        // back) so muscle memory survives the move
+                        freeDistance = Mathf.Clamp(
+                            freeDistance + wheel * kFreeDollyMetresPerWheelUnit,
+                            kFreeMinDistance, kFreeMaxDistance);
+                    }
+                    else
+                    {
+                        zoomFactor = Mathf.Clamp(zoomFactor - wheel * 0.35f, 0.35f, 3f);
+                    }
+                }
+                else
+                {
+                    screenTiltPitchDeg = Mathf.Clamp(
+                        screenTiltPitchDeg + wheel * tiltWheelDegrees,
+                        kMinScreenTiltDeg, kMaxScreenTiltDeg);
+                }
             }
             if (Input.GetKeyDown(KeyCode.R))
             {
@@ -3857,7 +4505,12 @@ namespace DanceLab.Runtime
                 var floorPos = new Vector3(position.x, camY, position.z);
                 var floorTarget = new Vector3(target.x, tgtY, target.z);
                 labCamera.transform.position = floorPos;
-                labCamera.transform.LookAt(floorTarget);
+                cameraAimPoint = floorTarget;
+                labCamera.transform.LookAt(cameraAimPoint);
+                // the persistent tilt stacks on the authored shot too; it is
+                // armed everywhere, it simply needs a pivot to orbit, and a
+                // look-at key supplies one
+                ApplyScreenTilt();
             }
             else
             {
@@ -3915,17 +4568,25 @@ namespace DanceLab.Runtime
                 return;
             }
 
+            // ONE dispatch chain: exactly one writer owns the camera per frame.
+            //
+            // the free view belongs to the player: neither the concert's own
+            // track nor any auto-fit may write the camera while it runs, which
+            // is what keeps nothing fighting the user's viewpoint
+            if (cameraMode == CameraMode.Free)
+            {
+                UpdateFreeCamera();
+            }
             // the concert's own camera track drives the view, so the camera's
             // travel stays camera travel instead of showing up as the dancers
             // sliding across the room
-            if (cameraMode == CameraMode.Concert && ApplyAuthoredCamera())
+            else if (cameraMode == CameraMode.Concert && ApplyAuthoredCamera())
             {
                 return;
             }
-
             // the dynamic view follows the group, so a formation change reads
             // as the camera pulling back rather than a jump cut
-            if (cameraMode == CameraMode.Dynamic)
+            else if (cameraMode == CameraMode.Dynamic)
             {
                 AimCameraDynamically();
             }
@@ -4028,10 +4689,17 @@ namespace DanceLab.Runtime
         private bool hudPinned;
         private bool hudPinChecked;
         private float hudAlpha = 0f;
-        private GUIStyle hudTextStyle, hudButtonStyle, hudChipOnStyle, hudChipOffStyle, hudBarStyle;
-        private Texture2D hudBarTex, hudBtnTex, hudBtnDownTex, hudChipOnTex, hudChipOffTex;
+        private bool hudIntroStarted;
+        private float hudIntroUntil;
+        private bool hudDebugLogged;
+        private GUIStyle hudTextStyle, hudButtonStyle, hudChipOnStyle, hudChipOffStyle, hudBarStyle, hudHandleStyle, hudHandlePinnedStyle;
+        private Texture2D hudBarTex, hudBtnTex, hudBtnDownTex, hudChipOnTex, hudChipOffTex, hudHandleTex;
         private Font hudFont;
         private int hudStylesWidth = -1, hudStylesHeight = -1;
+        private int hudFontSize = 13;
+
+        /// <summary>How long the transport bar stays pinned-open once playback starts.</summary>
+        private const float HudIntroSeconds = 6f;
 
         private enum HudKind { Text, Button, Chip, Slider }
 
@@ -4048,8 +4716,25 @@ namespace DanceLab.Runtime
             public Func<string> textFn;          // live text source (readouts)
         }
 
-        /// <summary>One UI unit: 1.0 at 720p, scaling with the window.</summary>
-        private float UiUnit => Mathf.Clamp(Screen.height / 720f, 0.8f, 2.0f);
+        /// <summary>
+        /// One UI unit: 1.0 at 720p, scaling with the window. Derived from BOTH
+        /// dimensions — the geometric mean of width/1280 and height/720 — so an
+        /// ultrawide or unusually narrow window scales the bar with its own size
+        /// instead of pinning the unit to height alone (a 3440x1440 ultrawide is
+        /// only 2.0x the height unit but ~2.7x wider; height-only left the bar
+        /// looking cramped and the handle undersized on such displays). Clamped
+        /// to keep text legible at tiny windows and not cartoonishly large on
+        /// giant ones.
+        /// </summary>
+        private float UiUnit
+        {
+            get
+            {
+                var byWidth = Screen.width / 1280f;
+                var byHeight = Screen.height / 720f;
+                return Mathf.Clamp(Mathf.Sqrt(byWidth * byHeight), 0.75f, 2.25f);
+            }
+        }
 
         private static Texture2D SolidTex(Color c)
         {
@@ -4057,6 +4742,64 @@ namespace DanceLab.Runtime
             t.SetPixel(0, 0, c);
             t.Apply();
             return t;
+        }
+
+        /// <summary>
+        /// Fallback chain for the HUD font: the imgui skin, then unity's own
+        /// builtins. Returns the first candidate that measures non-empty text;
+        /// a null-returning or zero-measuring font fails the chain instead of
+        /// silently painting every label invisible.
+        /// </summary>
+        private Font ResolveHudFont()
+        {
+            var candidates = new List<Font>();
+            try
+            {
+                if (GUI.skin != null && GUI.skin.font != null) candidates.Add(GUI.skin.font);
+            }
+            catch (Exception) { /* platform skin unavailable */ }
+            try
+            {
+                var legacy = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+                if (legacy != null) candidates.Add(legacy);
+            }
+            catch (Exception) { /* builtin absent on this player */ }
+            try
+            {
+                var arial = Resources.GetBuiltinResource<Font>("Arial.ttf");
+                if (arial != null) candidates.Add(arial);
+            }
+            catch (Exception) { /* builtin absent on this player */ }
+
+            foreach (var f in candidates)
+            {
+                if (HudFontMeasures(f)) return f;
+            }
+            return candidates.Count > 0 ? candidates[0] : null;
+        }
+
+        /// <summary>True when the font rasterises a probe string to real pixels.</summary>
+        private bool HudFontMeasures(Font f)
+        {
+            if (f == null) return false;
+            try
+            {
+                var probe = new GUIStyle { font = f, fontSize = 16 };
+                var size = probe.CalcSize(new GUIContent("Hj"));
+                return size.x >= 1f && size.y >= 1f;
+            }
+            catch (Exception) { return false; }
+        }
+
+        private string HudFontProbe(Font f)
+        {
+            try
+            {
+                var probe = new GUIStyle { font = f, fontSize = 16 };
+                var size = probe.CalcSize(new GUIContent("Hj"));
+                return $"{size.x:F1}x{size.y:F1}px";
+            }
+            catch (Exception e) { return $"error:{e.Message}"; }
         }
 
         private void EnsureHudStyles()
@@ -4069,25 +4812,35 @@ namespace DanceLab.Runtime
             hudStylesWidth = Screen.width;
             hudStylesHeight = Screen.height;
 
-            // a platform whose imgui skin carries no font (wine heads do)
-            // would leave every label invisible, so fall back to unity's
-            // builtin before giving up on text entirely
-            if (hudFont == null)
+            // A platform whose imgui skin carries no USABLE font (windows GL
+            // hands back a skin font that measures zero-sized) would leave
+            // every label painted invisible while the rects still look like a
+            // working UI. Resolve through the fallback chain and keep the
+            // FIRST candidate that actually measures text, not the first
+            // non-null one.
+            if (hudFont == null || !HudFontMeasures(hudFont))
             {
-                hudFont = GUI.skin != null ? GUI.skin.font : null;
-                if (hudFont == null) hudFont = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-                if (hudFont == null) hudFont = Resources.GetBuiltinResource<Font>("Arial.ttf");
+                var previous = hudFont;
+                hudFont = ResolveHudFont();
+                if (previous != null && hudFont != null && hudFont != previous)
+                {
+                    Debug.Log($"[hud] skin font unusable (measured {(previous != null ? HudFontProbe(previous) : "null")}), fell back to '{hudFont.name}'");
+                }
             }
             if (hudBarTex == null)
             {
-                hudBarTex = SolidTex(new Color(0.063f, 0.067f, 0.078f, 0.92f));
+                hudBarTex = SolidTex(new Color(0.063f, 0.067f, 0.078f, 0.94f));
                 hudBtnTex = SolidTex(new Color(0.157f, 0.165f, 0.196f, 1f));
                 hudBtnDownTex = SolidTex(new Color(0.235f, 0.247f, 0.29f, 1f));
                 hudChipOnTex = SolidTex(new Color(0.204f, 0.216f, 0.259f, 1f));
                 hudChipOffTex = SolidTex(new Color(0.133f, 0.137f, 0.161f, 1f));
+                hudHandleTex = SolidTex(new Color(0.09f, 0.094f, 0.11f, 0.9f));
             }
 
-            var fs = Mathf.RoundToInt(12.5f * UiUnit);
+            // floor the glyph size so labels stay legible even on tiny windows;
+            // every rect below is derived from THIS number, never from raw units
+            hudFontSize = Mathf.Max(13, Mathf.RoundToInt(12.5f * UiUnit));
+            var fs = hudFontSize;
             var ink = new Color(0.91f, 0.914f, 0.925f, 1f);
             var dim = new Color(0.59f, 0.596f, 0.627f, 1f);
 
@@ -4117,6 +4870,28 @@ namespace DanceLab.Runtime
             hudBarStyle = new GUIStyle { font = hudFont, fontSize = fs };
             hudBarStyle.normal.background = hudBarTex;
             hudBarStyle.normal.textColor = ink;
+
+            // the idle handle chip. The solid background is deliberate: on a
+            // platform whose skin font resolves to nothing usable, the glyph
+            // itself can fail to paint, and a background-only chip still shows
+            // the owner WHERE the transport lives. Ink is full-strength white
+            // so the glyph reads clearly against the dark chip.
+            hudHandleStyle = new GUIStyle(hudButtonStyle);
+            hudHandleStyle.alignment = TextAnchor.MiddleCenter;
+            hudHandleStyle.padding = new RectOffset(0, 0, 0, 0);
+            hudHandleStyle.margin = new RectOffset(0, 0, 0, 0);
+            hudHandleStyle.stretchHeight = true;
+            hudHandleStyle.stretchWidth = true;
+            hudHandleStyle.normal.background = hudHandleTex;
+            hudHandleStyle.hover.background = hudBtnDownTex;
+            hudHandleStyle.active.background = hudBtnDownTex;
+            hudHandleStyle.normal.textColor = new Color(0.96f, 0.965f, 0.975f, 1f);
+            hudHandleStyle.hover.textColor = new Color(1f, 1f, 1f, 1f);
+            hudHandleStyle.active.textColor = new Color(1f, 1f, 1f, 1f);
+
+            hudHandlePinnedStyle = new GUIStyle(hudHandleStyle);
+            hudHandlePinnedStyle.normal.background = hudChipOnTex;
+            hudHandlePinnedStyle.normal.textColor = new Color(0.82f, 0.86f, 0.95f, 1f);
         }
 
         private void OnGUI()
@@ -4187,12 +4962,21 @@ namespace DanceLab.Runtime
                 label = "x",
                 valueSample = "1.00x",
             });
-            var camStatic = cameraMode == CameraMode.Static;
+            // the camera chip names the ACTIVE framing - static, dynamic or
+            // free - and each click cycles to the next; key C runs the same
+            // cycle. The highlight keeps its settled meaning: lit while the
+            // cast-following or player-driven view is engaged, dim on the fixed
+            // frontal default.
+            var camLabel = cameraMode == CameraMode.Static
+                ? "static"
+                : cameraMode == CameraMode.Free
+                    ? "free"
+                    : "dynamic";
             items.Add(new HudItem
             {
                 kind = HudKind.Chip,
-                label = camStatic ? "static" : "dynamic",
-                on = !camStatic,
+                label = camLabel,
+                on = cameraMode != CameraMode.Static,
                 onClick = ToggleCameraMode,
             });
             items.Add(new HudItem
@@ -4221,16 +5005,38 @@ namespace DanceLab.Runtime
                 }
             }
 
-            var u = UiUnit;
-            var margin = 1.2f * u;
-            var barH = 3.4f * u;
-            var gap = 0.7f * u;
-            var padX = 1.1f * u;
-            var fontH = 1.6f * u;
+            // first-run default: playback starting pins the bar open for a few
+            // seconds so the transport is discovered without anyone knowing to
+            // hover the corner; afterwards the usual hover/pin rules take over
+            // and the bar folds back to its handle
+            if (!hudIntroStarted && driver != null && !driver.holdForMusic &&
+                driver.RoutineTime > 0.01)
+            {
+                hudIntroStarted = true;
+                hudIntroUntil = Time.unscaledTime + HudIntroSeconds;
+                Debug.Log($"[hud] first-run intro: transport bar pinned open for {HudIntroSeconds:0}s");
+            }
+            var introActive = hudIntroStarted && Time.unscaledTime < hudIntroUntil;
 
+            // every rect derives from the SAME glyph height the labels use,
+            // so no element can ever be smaller than the text inside it
+            var fs = hudFontSize;
+            var fontH = fs;
+            var margin = 0.9f * fs;
+            var barH = 2.6f * fs;
+            var gap = 0.5f * fs;
+            var padX = 0.7f * fs;
+
+            if (!hudDebugLogged)
+            {
+                hudDebugLogged = true;
+                Debug.Log($"[hud] ready {Screen.width}x{Screen.height} unit={UiUnit:F2} fs={fs} " +
+                          $"font={(hudFont != null ? hudFont.name : "NONE")} probe={HudFontProbe(hudFont)} " +
+                          $"barH={barH:F1} margin={margin:F1}");
+            }
             if (System.Environment.GetEnvironmentVariable("DANCE_HUD_DEBUG") == "1" && Time.frameCount % 300 == 0)
             {
-                Debug.Log($"[hud] Screen={Screen.width}x{Screen.height} u={u:F2} margin={margin:F1} barH={barH:F1} alpha={hudAlpha:F2} pinned={hudPinned} hidden={guiHidden}");
+                Debug.Log($"[hud] Screen={Screen.width}x{Screen.height} u={UiUnit:F2} fs={fs} margin={margin:F1} barH={barH:F1} alpha={hudAlpha:F2} pinned={hudPinned} intro={introActive} hidden={guiHidden}");
             }
 
             var items = BuildHudItems();
@@ -4252,15 +5058,37 @@ namespace DanceLab.Runtime
                     case HudKind.Slider:
                         float valW = string.IsNullOrEmpty(it.valueSample)
                             ? 0f
-                            : hudTextStyle.CalcSize(new GUIContent(it.valueSample)).x + 0.6f * u;
-                        flexMin.Add(Mathf.Max(7f * u, 10f * u * it.weight) + valW);
+                            : hudTextStyle.CalcSize(new GUIContent(it.valueSample)).x + 0.5f * fs;
+                        // the slider floor scales with the glyph size and the
+                        // item's weight, never with raw units, so a narrow
+                        // window degrades gracefully instead of clipping
+                        flexMin.Add(Mathf.Max(5f * fs, 2.8f * fs * it.weight) + valW);
                         fixedW += 0f; // floors accounted below
                         break;
                 }
             }
 
+            // ---- handle: a legible, always-visible chip with a real glyph ----
+            //
+            // The old idle state was a 3.6u x 2.4u rect of 28%-alpha dots -
+            // about 13x10 pixels at 1080p, invisible against stage footage
+            // and impossible to hit. The handle is now a solid dark chip with
+            // its own background texture, so it stays visible even on a
+            // platform whose font resolves to nothing, and its hit rect is
+            // padded so hover and click always land. The glyph is plain
+            // ASCII so every font in the fallback chain can paint it.
+            const string handleGlyph = ">>";
+            var handleTextSize = hudButtonStyle.CalcSize(new GUIContent(handleGlyph));
+            var handleW = handleTextSize.x + 1.6f * padX;
+            var handleH = 1.8f * fs;
+            var handle = new Rect(margin, Screen.height - margin - handleH, handleW, handleH);
+            var hitSlop = 0.4f * fs;
+            var handleHit = new Rect(handle.x - hitSlop, handle.y - hitSlop,
+                                     handle.width + 2f * hitSlop, handle.height + 2f * hitSlop);
+
             var availW = Screen.width - 2f * margin;
-            float flexPool = availW - fixedW - gap * Mathf.Max(0, items.Count - 1);
+            float gapsW = gap * Mathf.Max(1, items.Count);
+            float flexPool = availW - handleW - gapsW - fixedW;
             float totalFlexMin = 0f;
             foreach (var fm in flexMin) totalFlexMin += fm;
             if (flexPool < totalFlexMin) flexPool = totalFlexMin;
@@ -4281,34 +5109,41 @@ namespace DanceLab.Runtime
             }
 
             // ---- bar rect: bottom-left, hugging content up to the margin ----
-            float contentW = fixedW + gap * Mathf.Max(0, items.Count - 1);
+            // The bar reserves the handle's strip as its leading segment, so
+            // the chip never sits on top of a control and the collapse click
+            // target is always the thing that looks like a button.
+            float contentW = handleW + gapsW + fixedW;
             foreach (var fw in flexW) contentW += fw;
             contentW = Mathf.Min(contentW, availW);
             var bar = new Rect(margin, Screen.height - margin - barH, contentW, barH);
 
-            // ---- reveal: near-invisible handle when idle, bar on hover/pin ----
-            var handle = new Rect(margin, Screen.height - margin - 2.4f * u, 3.6f * u, 2.4f * u);
+            // ---- reveal: handle always painted; bar on hover, pin or intro ----
             var mouse = Event.current.mousePosition;
             bool expanded = hudAlpha > 0.55f;
-            var zone = expanded ? bar : handle;
-            bool hover = zone.Contains(mouse);
-            float target = (hudPinned || hover) ? 1f : 0f;
+            var zone = expanded ? bar : handleHit;
+            bool hover = zone.Contains(mouse) || (expanded && handleHit.Contains(mouse));
+            // the first-run intro holds the bar open on its own, so playback
+            // discovery never depends on anyone knowing to hover the corner
+            float target = (hudPinned || hover || introActive) ? 1f : 0f;
             hudAlpha = Mathf.MoveTowards(hudAlpha, target, Time.unscaledDeltaTime * 6f);
 
-            if (Event.current.type == EventType.MouseDown && handle.Contains(mouse))
+            if (Event.current.type == EventType.MouseDown && Event.current.button == 0 && handleHit.Contains(mouse))
             {
+                // click guarantees the toggle in both directions: collapsed ->
+                // pinned open (and straight past the expansion threshold),
+                // open -> folded back to the handle
                 hudPinned = !hudPinned;
+                if (hudPinned)
+                {
+                    hudAlpha = Mathf.Max(hudAlpha, 0.6f);
+                }
                 Event.current.Use();
             }
 
-            // idle handle
-            var handleCol = new Color(1f, 1f, 1f, 0.28f + 0.2f * hudAlpha);
-            var hs = new GUIStyle(hudTextStyle);
-            hs.normal.textColor = handleCol;
-            hs.alignment = TextAnchor.MiddleCenter;
-            GUI.Label(handle, "···", hs);
+            // ---- collapsed: the handle chip IS the visible transport ----
             if (hudAlpha <= 0.02f)
             {
+                GUI.Label(handle, handleGlyph, hudHandleStyle);
                 return;
             }
 
@@ -4319,11 +5154,12 @@ namespace DanceLab.Runtime
             GUI.Box(bar, GUIContent.none, hudBarStyle);
             GUI.color = prevBg;
 
-            // ---- flow items left-to-right inside the bar ----
-            var inner = new Rect(bar.x + padX, bar.y, bar.width - 2f * padX, barH);
+            // ---- flow items left-to-right inside the bar, past the handle ----
+            var inner = new Rect(bar.x + handleW + gap, bar.y,
+                                 bar.width - handleW - gap - padX, barH);
             float x = inner.x;
-            var rowH = barH - 1.2f * u;
-            var ry = bar.y + 0.6f * u;
+            var rowH = barH - 1.0f * fs;
+            var ry = bar.y + 0.5f * fs;
             int fi = 0;
             foreach (var it in items)
             {
@@ -4358,20 +5194,24 @@ namespace DanceLab.Runtime
                     case HudKind.Slider:
                         float valW = string.IsNullOrEmpty(it.valueSample)
                             ? 0f
-                            : hudTextStyle.CalcSize(new GUIContent(it.valueSample)).x + 0.6f * u;
-                        var track = new Rect(r.x, r.y + (rowH - fontH) * 0.5f, Mathf.Max(2f * u, r.width - valW), fontH);
+                            : hudTextStyle.CalcSize(new GUIContent(it.valueSample)).x + 0.5f * fs;
+                        var track = new Rect(r.x, r.y + (rowH - fontH) * 0.5f, Mathf.Max(2f * fs, r.width - valW), fontH);
                         float cur = it.readValue != null ? it.readValue() : it.minValue;
                         float nv = GUI.HorizontalSlider(track, cur, it.minValue, it.maxValue);
                         if (it.writeValue != null && Mathf.Abs(nv - cur) > 1e-4f) it.writeValue(nv);
                         if (!string.IsNullOrEmpty(it.valueSample))
                         {
                             var lbl = $"{cur:0.00}{it.label}";
-                            GUI.Label(new Rect(track.xMax + 0.2f * u, r.y, valW, rowH), lbl, hudTextStyle);
+                            GUI.Label(new Rect(track.xMax + 0.2f * fs, r.y, valW, rowH), lbl, hudTextStyle);
                         }
                         break;
                 }
                 x += w + gap;
             }
+
+            // handle last, painted on top of the bar: same chip look in every
+            // state, and clicking it folds the bar back down
+            GUI.Label(handle, handleGlyph, hudHandlePinnedStyle);
         }
 
         private void TogglePause()
@@ -4381,16 +5221,32 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// Flips between the fixed frontal framing and the cast-following
-        /// dynamic framing. The env var picks the startup mode; this is the
-        /// in-session switch (key C, panel button).
+        /// Cycles through the three player-facing framings - static, dynamic,
+        /// free - in that order. The env var picks the startup mode; this is
+        /// the in-session switch (key C, panel chip). Entering Free seeds the
+        /// orbit from the live camera pose so the hand-off never snaps, and the
+        /// persistent screen tilt is untouched by the cycle: it rides on top of
+        /// whichever mode comes next. Startup-only modes (lockpan, concert) are
+        /// not part of the cycle; stepping off one lands on Static.
         /// </summary>
         private void ToggleCameraMode()
         {
-            cameraMode = cameraMode == CameraMode.Static
-                ? CameraMode.Dynamic
-                : CameraMode.Static;
-            Debug.Log($"[dancelab] cam={cameraMode}");
+            switch (cameraMode)
+            {
+                case CameraMode.Static:
+                    cameraMode = CameraMode.Dynamic;
+                    break;
+                case CameraMode.Dynamic:
+                    cameraMode = CameraMode.Free;
+                    // re-derive the orbit from whatever framing the dynamic
+                    // view was holding, so the first free frame matches it
+                    freeSeeded = false;
+                    break;
+                default:
+                    cameraMode = CameraMode.Static;
+                    break;
+            }
+            Debug.Log($"[dancelab] cam={cameraMode} tiltDeg={screenTiltPitchDeg:F1}");
         }
 
         /// <summary>
