@@ -6105,8 +6105,16 @@ namespace DanceLab.Runtime
                 else if (!probeSpamSettleLogging)
                 {
                     TogglePlacementMode();
+                    // Force EXACTLY ONE fresh settled pose in the NEW mode at
+                    // the SAME time: while paused, LateUpdate only re-applies
+                    // when dirty and the toggle does not set dirty, so without
+                    // this the sampler would read the same STALE pose bytes
+                    // six times -- vacuously "idempotent". StepTo(t) rewrites
+                    // routineTime to the identical value (no snap, no clock
+                    // advance) and applies the pose through the real path.
+                    driver.StepTo(driver.RoutineTime);
                     probeSpamSettleLogging = true;
-                    probeSpamWait = 3; // let the re-anchor settle before reading
+                    probeSpamWait = 3; // let any downstream settle land before reading
                 }
                 else
                 {
