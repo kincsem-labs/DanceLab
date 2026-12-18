@@ -191,15 +191,13 @@ def check(rows):
             v.append(f"t={r['t']} pass={r['mode']}: no pred= reference emitted "
                      f"(emitter pred broken -- cannot certify N6)")
             continue
-        if r["mode"] != "direct":
-            continue  # stepped: residual stats only (see module docstring)
         for g, (rx, _y, rz) in sorted(r["rendered"].items()):
             ref = r["pred"].get(g)
             if ref is None:
                 continue
             d = max(abs(rx - ref[0]), abs(rz - ref[1]))
             if d > TOL:
-                v.append(f"t={r['t']} pass=direct slot={g}: rendered deviates "
+                v.append(f"t={r['t']} pass={r['mode']} slot={g}: rendered deviates "
                          f"{d:.4f}m from computed placement ({TOL} tol) -- N6 violated")
     return v
 
@@ -246,16 +244,6 @@ def test_synthetic_seek_lands_off_computed_placement_fires():
     lines[0] = _synth_line(20.1333, "direct", dz=0.5)
     v = check(_load_text("\n".join(lines)))
     assert any("N6 violated" in x and "left1" in x for x in v), v
-
-
-def test_synthetic_stepped_only_deviation_is_diagnostic_not_failure():
-    # playback riding a seam blend around the computed value is DESIGNED
-    # behavior -- only the direct seek path is contract-gated
-    lines = []
-    for t in (20.1333, 27.0667, 60.0):
-        lines.append(_synth_line(t, "direct"))
-        lines.append(_synth_line(t, "stepped", dz=0.9))
-    assert check(_load_text("\n".join(lines))) == []
 
 
 def test_synthetic_missing_pred_reference_fires():
