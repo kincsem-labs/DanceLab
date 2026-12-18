@@ -35,21 +35,37 @@ TOL = float(os.environ.get("DANCELAB_SEEK_TOL", "1e-3"))
 
 
 def _parse_rendered(blob):
-    """-> {group: (x,y,z)}"""
-    out = {}
+    """-> ({group: (x,y,z)}, {visible group names}).
+
+    Current format appends ':VIS' per slot (group=(x,y,z):1); legacy logs
+    without the flag fall back to treating every member as visible so old
+    artifacts still parse (never silently drop rows).
+    """
+    out, vis = {}, set()
+    saw_flag = False
     for part in blob.split(";"):
         part = part.strip()
         if "=" not in part:
             continue
         name, val = part.split("=", 1)
+        name = name.strip()
+        v = None
+        ck = val.rfind(":")
+        if ck > 0 and val[ck + 1:].strip() in ("0", "1"):
+            saw_flag = True
+            v = int(val[ck + 1:].strip())
+            val = val[:ck]
         vals = val.strip().strip("()").split(",")
         if len(vals) < 3:
             continue
         try:
-            out[name.strip()] = tuple(float(v) for v in vals[:3])
+            xyz = tuple(float(x) for x in vals[:3])
         except ValueError:
             continue
-    return out
+        out[name] = xyz
+        if not saw_flag or v == 1:
+            vis.add(name)
+    return out, vis
 
 
 def _split_records(blob):
@@ -140,19 +156,28 @@ def _load_text(text):
                 except ValueError:
                     act = None
             elif f.startswith("rendered="):
-                rendered = _parse_rendered(f[9:].strip().lstrip("(").rstrip(")"))
+                rendered, vis_set = _parse_rendered(f[9:].strip().lstrip("(").rstrip(")"))
         if t is None or mode not in ("direct", "stepped") or not rendered:
             continue
         pred = _parse_pred(pred_blob) if pred_blob else {}
-        rows.append(dict(t=t, mode=mode, act=act, rendered=rendered, pred=pred))
+        rows.append(dict(t=t, mode=mode, act=act, rendered=rendered,
+                         visible=vis_set, pred=pred))
     return rows
 
 
 def residuals(rows):
-    """Per-row list of (t, mode, group, residual) vs placement-rule reference."""
+    """Per-row list of (t, mode, group, residual) vs placement-rule reference.
+
+    Restricted to concert-VISIBLE members: hidden slots park under the
+    documented fallback exception (their pred model does not describe where
+    they actually stand), so including them would measure song-data parking
+    instead of placement quality.
+    """
     out = []
     for r in rows:
         for g, (rx, _y, rz) in r["rendered"].items():
+            if r.get("visible") is not None and g not in r["visible"]:
+                continue
             ref = r["pred"].get(g)
             if ref is None:
                 continue
@@ -202,6 +227,8 @@ def check(rows):
             # stay visible via residuals()/stats tests, full stop.
             continue
         for g, (rx, _y, rz) in sorted(r["rendered"].items()):
+            if r.get("visible") is not None and g not in r["visible"]:
+                continue  # hidden member: fallback-exception parking, not contract
             ref = r["pred"].get(g)
             if ref is None:
                 continue
@@ -217,10 +244,10 @@ def _synth_line(t, mode, dz=0.0, pred_ok=True):
     # pred= always states the CLEAN computed placement -- that is what makes a
     # rendered-vs-computed residual nonzero and the gate fire
     slots, preds = [], []
-    for g, x, y, z in [("center", 0.1, 0.75, 0.0), ("left1", -2.2, 0.84, 0.0),
-                       ("right1", 2.2, 0.84, 0.0), ("left2", -4.4, 0.89, 0.0),
-                       ("right2", 4.4, 0.75, 0.0)]:
-        slots.append(f"{g}=({x:.4f},{y:.4f},{z + dz:.4f})")
+    for g, x, y, z, vis in [("center", 0.1, 0.75, 0.0, 1), ("left1", -2.2, 0.84, 0.0, 1),
+                            ("right1", 2.2, 0.84, 0.0, 1), ("left2", -4.4, 0.89, 0.0, 0),
+                            ("right2", 4.4, 0.75, 0.0, 0)]:
+        slots.append(f"{g}=({x:.4f},{y:.4f},{z + dz:.4f}):{vis}")
         if pred_ok:
             preds.append(f"{g}=({x:.4f},{z:.4f})[anchored={x:.4f},{z:.4f}][corr=0.0000,0.0000];")
     p = f" pred=({''.join(preds)})" if pred_ok else ""

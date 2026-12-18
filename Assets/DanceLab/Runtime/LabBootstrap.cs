@@ -6242,7 +6242,10 @@ namespace DanceLab.Runtime
             {
                 if (slot.member == null) continue;
                 slot.member.MeasureRenderedPose(out var body, out _, out _, out _);
-                rendered.Append($"{slot.slotGroup}=({body.x:F4},{body.y:F4},{body.z:F4});");
+                // vis= flags let the gate certify ONLY concert-visible members:
+                // hidden slots park under the documented fallback exception and
+                // their coordinates are not the N6 contract population
+                rendered.Append($"{slot.slotGroup}=({body.x:F4},{body.y:F4},{body.z:F4}):{(slot.concertVisible ? 1 : 0)};");
             }
             var pred = new StringBuilder();
             try
