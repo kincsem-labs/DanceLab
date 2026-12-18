@@ -17,36 +17,89 @@ namespace DanceLab.Runtime
 
         /// <summary>
         /// Scroll-wheel zoom factor; 1 is the auto-framed view. Reached with
-        /// SHIFT+wheel: the plain wheel now tilts the screen instead (see
-        /// screenTiltPitchDeg), and this keeps the historic pull-in/pull-out
-        /// for captures and for learners who want it.
+        /// SHIFT+wheel: the plain wheel dials the absolute composed elevation
+        /// instead (see screenTiltTargetDeg), and this keeps the historic
+        /// pull-in/pull-out for captures and for learners who want it.
         /// </summary>
         public float zoomFactor = 1f;
 
         /// <summary>
-        /// Persistent screen tilt: a pitch elevation in degrees applied ON TOP
-        /// of whichever framing mode is active, so the dance can be viewed from
-        /// above, level, or slightly under. Bound to the plain mouse wheel and
-        /// clamped to the band below; it survives camera mode switches and
-        /// DANCE_TILT seeds it at startup.
+        /// The dialled ABSOLUTE composed-elevation target, in degrees above
+        /// the horizon (owner goals N3/N4). NULL means OFF - the framing mode's
+        /// own native angle frames the shot and every capture and build that
+        /// never dials a tilt renders byte-identically to before. Once dialled
+        /// (plain mouse wheel, or DANCE_TILT at startup) the target REPLACES
+        /// the mode's native elevation instead of stacking an offset on it,
+        /// survives camera mode switches, and the wheel band itself names the
+        /// view the learner gets.
         /// </summary>
-        private float screenTiltPitchDeg;
+        private float? screenTiltTargetDeg;
 
-        /// <summary>The tilt band the wheel may dial in, in degrees.</summary>
-        private const float kMinScreenTiltDeg = -5f;
-        private const float kMaxScreenTiltDeg = 80f;
+        /// <summary>True once a tilt has been dialled in or seeded.</summary>
+        private bool ScreenTiltArmed => screenTiltTargetDeg.HasValue;
 
         /// <summary>
-        /// Geometry guards on the tilted POSE, wider than the wheel band so a
-        /// mode's own native elevation plus tilt can sit anywhere sensible:
-        /// never past the zenith (where LookAt degenerates), never far under.
+        /// The tilt band the wheel may dial into, in degrees, as ABSOLUTE
+        /// composed elevations (owner goal N4): the floor sits one degree
+        /// above level - low enough for the flat front-on, eye-height read of
+        /// the formation, high enough that LookAt never meets the world up
+        /// head-on - and the ceiling sits one degree below the zenith, where
+        /// the top-down read of the formation lives. The band spans the whole
+        /// safe range, so both flat extremes are wheel-reachable from every
+        /// mode; the old offset-over-native scheme could not promise either.
         /// </summary>
-        private const float kScreenTiltFloorDeg = -20f;
-        private const float kScreenTiltCeilDeg = 88f;
+        private const float kMinScreenTiltDeg = 1f;
+        private const float kMaxScreenTiltDeg = 89f;
+
+        /// <summary>The tilt currently composed: the dialled target clamped
+        /// into the band, or zero when no tilt is dialled.</summary>
+        private float EffectiveScreenTiltDeg()
+        {
+            if (!screenTiltTargetDeg.HasValue)
+            {
+                return 0f;
+            }
+
+            return Mathf.Clamp(
+                screenTiltTargetDeg.Value, kMinScreenTiltDeg, kMaxScreenTiltDeg);
+        }
+
+        /// <summary>
+        /// Moves the dialled elevation target by one wheel step. The first
+        /// step of a session baselines from the elevation the lens already
+        /// composes to, so engaging the tilt never snaps the picture; after
+        /// that each notch steps the FINAL composed elevation, in whole degrees
+        /// per notch, and the band clamps it. Scrolling past a band edge while
+        /// already there changes nothing, so the tilt stays disarmed at rest.
+        /// </summary>
+        private void StepScreenTiltTarget(float wheel)
+        {
+            var delta = wheel * tiltWheelDegrees;
+            if (!screenTiltTargetDeg.HasValue)
+            {
+                var baseline = Mathf.Clamp(
+                    CurrentComposedElevationDeg(), kMinScreenTiltDeg, kMaxScreenTiltDeg);
+                var stepped = Mathf.Clamp(baseline + delta, kMinScreenTiltDeg, kMaxScreenTiltDeg);
+                if (Mathf.Approximately(stepped, baseline))
+                {
+                    // the gesture pushed against the band edge the lens is
+                    // already at: nothing moved, so nothing is dialled
+                    return;
+                }
+
+                screenTiltTargetDeg = stepped;
+                return;
+            }
+
+            screenTiltTargetDeg = Mathf.Clamp(
+                screenTiltTargetDeg.Value + delta, kMinScreenTiltDeg, kMaxScreenTiltDeg);
+        }
 
         /// <summary>Degrees of tilt per scroll-wheel unit (one notch is about
         /// 0.1 of an axis unit, so the default lands near 3 degrees per notch
-        /// and the whole band takes roughly 28 notches).</summary>
+        /// and the whole 88-degree band takes roughly 29 notches). The step is
+        /// applied to the ABSOLUTE composed-elevation target, so each notch
+        /// moves the FINAL picture by exactly this much.</summary>
         private static readonly float tiltWheelDegrees = EnvFloat("DANCE_TILT_WHEEL_DEG", 30f);
 
         // --- free camera ---------------------------------------------------
@@ -1014,23 +1067,36 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// Applies the persistent screen tilt: orbits the camera around the aim
-        /// point it was just framed on, raising (positive tilt) or lowering
-        /// (negative) the view elevation by the dialled-in offset while the
-        /// azimuth and the distance to the pivot stay put. Every framing writer
-        /// calls this after placing its native pose, so the tilt stacks ON TOP
-        /// of whichever mode is active and survives mode switches: the offset
-        /// itself is mode-independent state. A zero tilt is a no-op, so builds
-        /// and captures that never dial one render exactly as before.
+        /// Applies the persistent screen tilt: orbits the camera around the
+        /// COMBINED MIDPOINT OF THE DANCERS' OWN CENTRES (owner goal N3 -
+        /// <see cref="CastCentroid"/>, the mean of every visible performer's
+        /// hip, with the room-centre fallback kept inside it), so the pivot
+        /// keeps tracking the cast as they move instead of staying on the
+        /// field/stage midpoint. The dialled value is the ABSOLUTE composed
+        /// elevation (owner goal N4): it replaces the framing mode's native
+        /// angle rather than stacking an offset on it, and the wheel band
+        /// [kMinScreenTiltDeg, kMaxScreenTiltDeg] spans level-front-on to
+        /// near-top-down, so both flat extremes are reachable from every mode.
+        /// Azimuth and distance to the pivot stay put. Every framing writer
+        /// calls this immediately after its native pose lands, so the tilt
+        /// composes ON TOP of whichever mode is active and survives mode
+        /// switches. A zero tilt is a no-op, so builds and captures that never
+        /// dial one render exactly as before.
         /// </summary>
         private void ApplyScreenTilt()
         {
-            if (labCamera == null || Mathf.Abs(screenTiltPitchDeg) < 0.001f)
+            if (labCamera == null || !ScreenTiltArmed)
             {
                 return;
             }
 
-            var pivot = cameraAimPoint;
+            var tiltDeg = EffectiveScreenTiltDeg();
+            if (tiltDeg <= 0f)
+            {
+                return;
+            }
+
+            var pivot = CastCentroid();
             var offset = labCamera.transform.position - pivot;
             var radius = offset.magnitude;
             if (radius < 0.05f)
@@ -1041,25 +1107,43 @@ namespace DanceLab.Runtime
 
             var flat = new Vector3(offset.x, 0f, offset.z);
             var flatLength = flat.magnitude;
-            var elevation = flatLength > 0.0001f
-                ? Mathf.Atan2(offset.y, flatLength) * Mathf.Rad2Deg
-                : 90f;
             var azimuth = flatLength > 0.0001f ? Mathf.Atan2(flat.x, flat.z) : 0f;
 
-            // the wheel band caps the offset itself, but the composed elevation
-            // can still run past the poles once a mode's native angle is added,
-            // so the POSE is guarded here: never at or past the zenith, where
-            // LookAt degenerates against the world up, and never far below it.
-            var tilted = Mathf.Clamp(
-                elevation + screenTiltPitchDeg, kScreenTiltFloorDeg, kScreenTiltCeilDeg);
-
-            var tiltRad = tilted * Mathf.Deg2Rad;
+            // the dial IS the composed elevation now, and the band itself sits
+            // short of both poles: one degree above the horizon, where a front
+            //-on view is level with the cast without LookAt meeting the world
+            // up head-on, and one degree below the zenith, where the top-down
+            // read lives. Clamping the FINAL elevation (not an offset delta)
+            // is what makes the band a promise about the picture.
+            var tiltRad = tiltDeg * Mathf.Deg2Rad;
             var horizontal = radius * Mathf.Cos(tiltRad);
             labCamera.transform.position = pivot + new Vector3(
                 Mathf.Sin(azimuth) * horizontal,
                 radius * Mathf.Sin(tiltRad),
                 Mathf.Cos(azimuth) * horizontal);
             labCamera.transform.LookAt(pivot);
+        }
+
+        /// <summary>
+        /// The elevation the lens sits at right now, measured around the same
+        /// pivot the tilt orbits (the cast centroid). The wheel baselines the
+        /// absolute target from this on the FIRST dialled notch, so the gesture
+        /// starts exactly where the learner already is instead of snapping to
+        /// the middle of the band.
+        /// </summary>
+        private float CurrentComposedElevationDeg()
+        {
+            if (labCamera == null)
+            {
+                return 0f;
+            }
+
+            var offset = labCamera.transform.position - CastCentroid();
+            var flat = new Vector3(offset.x, 0f, offset.z);
+            var flatLength = flat.magnitude;
+            return flatLength > 0.0001f
+                ? Mathf.Atan2(offset.y, flatLength) * Mathf.Rad2Deg
+                : 90f;
         }
 
         /// <summary>
@@ -1097,10 +1181,12 @@ namespace DanceLab.Runtime
         /// <summary>
         /// Derives the free orbit's spherical coordinates from the camera's
         /// live pose around the given centre, so entering free mode places the
-        /// lens exactly where the outgoing framing left it. The persistent tilt
-        /// is subtracted from the seeded pitch, because the free view folds it
-        /// back in every frame: seeded pitch + tilt reproduces the hand-off
-        /// elevation exactly, which is what keeps the transition snap-free.
+        /// lens exactly where the outgoing framing left it. No tilt fold: with
+        /// the dialled tilt the composed elevation IS the target in every mode
+        /// (including this one), so there is no offset to subtract and nothing
+        /// to double-count — the seed reads the hand-off angle directly and the
+        /// transition stays snap-free. Undialled, the free view composes the
+        /// seeded pitch alone, exactly as before.
         /// </summary>
         private void SeedFreeOrbit(Vector3 centroid)
         {
@@ -1112,7 +1198,7 @@ namespace DanceLab.Runtime
                 // to the room's settled frontal view
                 freeDistance = 8f;
                 freeYawDeg = 0f;
-                freePitchDeg = Mathf.Clamp(20f - screenTiltPitchDeg, kFreeMinPitchDeg, kFreeMaxPitchDeg);
+                freePitchDeg = Mathf.Clamp(20f, kFreeMinPitchDeg, kFreeMaxPitchDeg);
                 freeSeeded = true;
                 return;
             }
@@ -1120,18 +1206,18 @@ namespace DanceLab.Runtime
             freeDistance = Mathf.Clamp(radius, kFreeMinDistance, kFreeMaxDistance);
             freeYawDeg = Mathf.Atan2(offset.x, offset.z) * Mathf.Rad2Deg;
             freePitchDeg = Mathf.Asin(Mathf.Clamp(offset.y / radius, -1f, 1f)) * Mathf.Rad2Deg;
-            freePitchDeg = Mathf.Clamp(
-                freePitchDeg - screenTiltPitchDeg, kFreeMinPitchDeg, kFreeMaxPitchDeg);
+            freePitchDeg = Mathf.Clamp(freePitchDeg, kFreeMinPitchDeg, kFreeMaxPitchDeg);
             freeSeeded = true;
         }
 
         /// <summary>
         /// The free view: a spherical orbit the player steers herself. Left-drag
-        /// swings yaw and pitch around the cast's centre; the wheel keeps
-        /// tilting (folded into the orbit's elevation, so it never double-counts
-        /// with the seeded pitch); Shift+wheel dollies the orbit radius. Nothing
-        /// here auto-fits: the distance, angles and centre offsets belong to the
-        /// player for as long as the mode runs.
+        /// swings yaw and pitch around the cast's centre; the plain wheel dials
+        /// the SAME absolute composed-elevation target every other mode uses
+        /// (so the gesture never fights the mode), and with a tilt dialled the
+        /// vertical drag steers that target directly; Shift+wheel dollies the
+        /// orbit radius. Nothing here auto-fits: the distance, angles and
+        /// centre offsets belong to the player for as long as the mode runs.
         /// </summary>
         private void UpdateFreeCamera()
         {
@@ -1160,9 +1246,22 @@ namespace DanceLab.Runtime
                     var delta = new Vector2(now.x - freeLastMouse.x, now.y - freeLastMouse.y);
                     freeLastMouse = now;
                     freeYawDeg += delta.x * kFreeDragDegreesPerPixel;
-                    freePitchDeg = Mathf.Clamp(
-                        freePitchDeg + delta.y * kFreeDragDegreesPerPixel,
-                        kFreeMinPitchDeg, kFreeMaxPitchDeg);
+                    if (ScreenTiltArmed)
+                    {
+                        // with the tilt dialled, the composed elevation IS the
+                        // dial (owner goal N4), so the vertical drag steers that
+                        // same absolute target instead of fighting a value the
+                        // next frame would overwrite
+                        screenTiltTargetDeg = Mathf.Clamp(
+                            EffectiveScreenTiltDeg() + delta.y * kFreeDragDegreesPerPixel,
+                            kMinScreenTiltDeg, kMaxScreenTiltDeg);
+                    }
+                    else
+                    {
+                        freePitchDeg = Mathf.Clamp(
+                            freePitchDeg + delta.y * kFreeDragDegreesPerPixel,
+                            kFreeMinPitchDeg, kFreeMaxPitchDeg);
+                    }
                 }
                 else
                 {
@@ -1170,11 +1269,16 @@ namespace DanceLab.Runtime
                 }
             }
 
-            // the persistent tilt rides ON TOP of the orbit's own elevation, and
-            // the composed angle is guarded short of the poles where LookAt
-            // degenerates against the world up
-            var elevation = Mathf.Clamp(
-                freePitchDeg + screenTiltPitchDeg, kScreenTiltFloorDeg, kScreenTiltCeilDeg);
+            // the dialled tilt IS the composed elevation: the wheel band names
+            // the picture directly (level-front-on to near-top-down) in every
+            // mode. Undialled, the orbit's own seeded pitch frames the view
+            // exactly as before, so the zero-tilt no-op invariant holds. Both
+            // branches sit short of the poles where LookAt degenerates against
+            // the world up: the band caps at 89 degrees, the free drag caps at
+            // its own settled bounds
+            var elevation = ScreenTiltArmed
+                ? EffectiveScreenTiltDeg()
+                : freePitchDeg;
             var elevationRad = elevation * Mathf.Deg2Rad;
             var yawRad = freeYawDeg * Mathf.Deg2Rad;
             var horizontal = Mathf.Cos(elevationRad) * freeDistance;
@@ -1793,6 +1897,26 @@ namespace DanceLab.Runtime
             distance = Mathf.Max(distance, dynamicClearanceFloor);
             var solvedDistance = distance;
 
+            // THE BORDER ZOOM (owner goal N10) is measured HERE but applied
+            // AFTER the deadband shaping below: effective zoom = base +
+            // k * pow(maxEdgeProximity, p), p >= 2. The span rule was
+            // tightened (the blanket padding pushed the dancers too far
+            // away), so the safety it carried moves here, shaped by where
+            // the dancers actually ARE on screen. It must ride on top of the
+            // settled demand unattenuated: the deadband (1.5 m settled) would
+            // swallow a borderline-width widening whole, and the owner asked
+            // for the response to pick up DECISIVELY near the edge. Measured
+            // against the LIVE viewport rather than the solved spread, because
+            // a formation resting on the width rule sits at a nearly constant
+            // edge share by construction — the moments a dancer really crowds
+            // the border are the transients (cast changes, wide staging,
+            // follower lag), and those are exactly what this term must catch.
+            // The term only ever ADDS distance, so it can never crop anyone;
+            // the hard containment floor below carries the guarantee
+            // independently, and the second-order follower downstream keeps
+            // the response smooth instead of snappy.
+            var borderWidening = SolveBorderZoomWidening();
+
             // THE SOFT TARGET GOES THROUGH THE EXPONENTIAL DEADBAND.
             //
             // every hard guarantee is already carried by the containment
@@ -1827,6 +1951,14 @@ namespace DanceLab.Runtime
             {
                 distance = dynamicZoomAnchor;
             }
+
+            // the border widening rides on top of the settled demand UNATTENUATED
+            // (owner goal N10): k * pow(maxEdgeProximity, p), measured above
+            // this frame's live viewport. It only ever adds metres, so the
+            // picture never crops; when it is zero the framing is exactly the
+            // tighter span-rule base, which is what makes the dancers read
+            // bigger through the mid range while the edge still gets caught.
+            distance += borderWidening;
 
             // the distance is followed by a second-order follower with
             // symmetric speed and acceleration caps. the old damping moved
@@ -2654,6 +2786,74 @@ namespace DanceLab.Runtime
             return required;
         }
 
+        /// <summary>
+        /// Extra pull-back, in metres, from the border zoom (owner goal N10):
+        /// <c>k * pow(maxEdgeProximity, p)</c> with p &gt;= 2, measured against
+        /// the LIVE viewport of the visible cast's centres. The curve shape is
+        /// the owner's own: slow growth while a dancer is off centre but
+        /// nowhere near the border, sharply accelerating in the last stretch
+        /// before the edge so nobody exits the shot.
+        /// <para>
+        /// Horizontal edge proximity ONLY. The vertical framing deliberately
+        /// lets bodies reach <see cref="dynamicCastHeightFraction"/> of the
+        /// half height, so a vertical term would fight the settled framing on
+        /// every frame instead of guarding the border. The trigger share sits
+        /// at the tightened span fill, so a formation resting exactly on the
+        /// width rule contributes nothing and the tighter framing survives;
+        /// the term lives for the transients — cast changes, wide staging and
+        /// follower lag — where a dancer really crowds the edge.
+        /// </para>
+        /// <para>
+        /// Allocation-free: one pass over the ensemble, struct math only. The
+        /// term only ever ADDS distance, so it can never crop anyone; the hard
+        /// containment floor (rawFit + readable + clearance, ascending
+        /// unimpeded) carries the guarantee independently of this shaping.
+        /// </para>
+        /// </summary>
+        private float SolveBorderZoomWidening()
+        {
+            if (labCamera == null || driver == null)
+            {
+                return 0f;
+            }
+
+            var trigger = Mathf.Clamp(dynamicBorderZoomTrigger, 0.05f, 0.95f);
+            var span = 1f - trigger;
+            if (span <= 0.001f)
+            {
+                return 0f;
+            }
+
+            var maxProximity = 0f;
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member?.Instance == null || !slot.visible)
+                {
+                    continue;
+                }
+
+                var vp = labCamera.WorldToViewportPoint(slot.member.CoreCentre);
+                if (vp.z <= 0.05f)
+                {
+                    // behind the lens: not a border case this term can serve
+                    continue;
+                }
+
+                // |ndc| in half-width units: 0 at the frame centre, 1 at the edge
+                var edgeShare = Mathf.Abs(vp.x - 0.5f) * 2f;
+                var proximity = (edgeShare - trigger) / span;
+                maxProximity = Mathf.Max(maxProximity, Mathf.Clamp01(proximity));
+            }
+
+            if (maxProximity <= 0f)
+            {
+                return 0f;
+            }
+
+            return dynamicBorderZoomGain *
+                   Mathf.Pow(maxProximity, dynamicBorderZoomExponent);
+        }
+
         private static string FormatBounds(List<Vector3> bounds)
         {
             if (bounds == null || bounds.Count == 0)
@@ -2886,9 +3086,44 @@ namespace DanceLab.Runtime
         /// half-span past the corner dancer, which is the same constraint
         /// as centres reaching 1 / (1 + 0.8) = 0.556 of the half width.
         /// the 0.9 default that replaced it left only ten percent of margin
-        /// and read as too close; 0.556 restores the wide framing.
+        /// and read as too close; 0.556 restored the wide framing.
+        ///
+        /// session-controls-v2 (owner goal N10) tightened this to 0.62: the
+        /// blanket 0.556 padding pushed the dancers too far from the screen,
+        /// and the safety the padding used to carry is now carried by the
+        /// EXPONENTIAL border-zoom term below, which stays flat through the
+        /// mid range and climbs decisively as a dancer approaches the edge.
+        /// 0.62 is a modest zoom-in (about eleven percent larger dancers than
+        /// 0.556); DANCE_CAM_SPAN_FILL still overrides it for A/B.
         /// </summary>
-        private static float dynamicCastSpanFill = EnvFloat("DANCE_CAM_SPAN_FILL", 0.556f);
+        private static float dynamicCastSpanFill = EnvFloat("DANCE_CAM_SPAN_FILL", 0.62f);
+
+        /// <summary>
+        /// Metres of extra pull-back the border zoom adds at FULL edge
+        /// proximity (owner goal N10). The term is
+        /// <c>kGain * pow(proximity, pExponent)</c>, so this is the total
+        /// widening when a dancer's centre sits exactly on the frame edge;
+        /// mid-range proximity contributes a small fraction of it.
+        /// </summary>
+        private static float dynamicBorderZoomGain = EnvFloat("DANCE_CAM_BORDER_ZOOM_K_M", 1.0f);
+
+        /// <summary>
+        /// The exponent of the border-zoom curve. At 2.5 the response is slow
+        /// while a dancer is off centre but nowhere near the border and turns
+        /// sharply decisive in the last stretch before the edge, which is the
+        /// shape the owner asked for: "slower when the characters are off
+        /// center but not close to the border but it increases the closer a
+        /// character is to the border".
+        /// </summary>
+        private static float dynamicBorderZoomExponent = EnvFloat("DANCE_CAM_BORDER_ZOOM_EXP", 2.5f);
+
+        /// <summary>
+        /// The edge-share at which the border zoom starts counting. Below it
+        /// the term is exactly zero; above it the proximity ramps from 0 to 1
+        /// as the outermost centre travels from this share of the half width
+        /// to the edge itself.
+        /// </summary>
+        private static float dynamicBorderZoomTrigger = EnvFloat("DANCE_CAM_BORDER_ZOOM_TRIGGER", 0.62f);
 
         /// <summary>
         /// How wide a performer's body is, as a share of her standing height.
@@ -3203,12 +3438,14 @@ namespace DanceLab.Runtime
 
         /// <summary>
         /// Draws the practice room's floor. The floor is the visual counterpart
-        /// of the foot-contact plane: it is drawn at exactly
-        /// <see cref="RoutineDriver.floorHeight"/>, the height
-        /// <c>SnapToFloor</c> pins the soles to, so the feet visibly meet the
-        /// floor instead of the floor crossing them (the old build drew the
-        /// plane 0.03 m higher, which read as "the floor sits above where they
-        /// are standing").
+        /// of the foot-contact plane: it is drawn at <see cref="TrackFloorContactOffset"/>
+        /// below <see cref="RoutineDriver.floorHeight"/>, the height
+        /// <c>SnapToFloor</c> aims the soles at, so the rendered plane meets the
+        /// shoes that measurably stand under the nominal one instead of slicing
+        /// through them (PR #12 aligned the constant and removed the old 0.03 m
+        /// lift; canonical captures still showed 30% of foot rows up to 4 cm
+        /// BELOW the nominal plane — the residual "floor is not even with the
+        /// shoes" the tracker now closes).
         ///
         /// Per the session-controls-v2 owner feedback the room is now large and
         /// wall-less: one camera-following plane wearing the dancelab/lab_floor
@@ -3241,10 +3478,20 @@ namespace DanceLab.Runtime
                 return;
             }
 
-            // the foot-contact plane is the single source of truth for the
-            // floor's height: SnapToFloor pins the soles to driver.floorHeight,
-            // so the rendered floor is drawn at exactly that height
-            var floorY = driver.floorHeight;
+            // the rendered floor sits on the MEASURED shoe-contact plane, not on
+            // the static nominal constant alone (owner goal N9). The nominal
+            // plane (driver.floorHeight, what SnapToFloor aims at) stays the
+            // ceiling of the band; the tracker below may only pull the floor
+            // DOWN to meet shoes that measurably stand under it. Canonical
+            // capture evidence (place_w2restore_1081.log): 29.7% of grounded
+            // foot rows sit BELOW y=0 in sustained multi-second runs (mean of
+            // the negatives -0.0239 m, worst -0.0428 m, left1/left2/right1),
+            // and a floor drawn hard at the nominal plane slices through the
+            // toes for exactly those stretches — the residual "floor is not
+            // even with the shoes". Where grounding holds perfectly the
+            // measured plane equals the nominal one, the offset converges to
+            // zero, and the render is identical to the old constant.
+            var floorY = driver.floorHeight + TrackFloorContactOffset();
 
             if (EnvInt("DANCE_ROOM_INFINITE", 1) == 1)
             {
@@ -3253,6 +3500,153 @@ namespace DanceLab.Runtime
             }
 
             UpdateBoundedRoom(floorY);
+        }
+
+        // --- floor-to-shoes contact tracker (owner goal N9) ----------------
+        //
+        // Samples the visible cast's rendered foot bones (GameCharacter.
+        // LowestFootY, the same measurement the positioning log carries), takes
+        // the MEDIAN contact plane, and eases the rendered floor onto it —
+        // downward only, inside a bounded band, on the song clock so captures
+        // reproduce it identically. Read-only over Lane D code: nothing here
+        // writes a pose, a root or a placement channel.
+
+        /// <summary>The eased offset of the rendered floor below the nominal
+        /// plane, in metres; zero or negative.</summary>
+        private float floorContactOffset;
+
+        /// <summary>Song time of the last tracking sample, for the dt-based
+        /// easing; NaN until the first sample lands.</summary>
+        private double floorTrackSongTime = double.NaN;
+
+        /// <summary>One-shot flag for the first measured-plane log.</summary>
+        private bool floorTrackLogged;
+
+        /// <summary>Reused sample buffer (at most one entry per cast member,
+        /// capped at 8): the tracker allocates nothing per frame.</summary>
+        private readonly float[] floorTrackSamples = new float[8];
+
+        /// <summary>Seconds of song time over which the floor eases onto a new
+        /// measured plane. Long enough that jumps, foot lifts and pose churn
+        /// never drag it; short enough that a sustained stance correction the
+        /// floor must meet happens within about a second of song time.</summary>
+        private const float FloorTrackTauSeconds = 0.35f;
+
+        /// <summary>How far below the nominal plane the rendered floor may
+        /// follow the shoes, in metres. Covers the measured worst (-0.0428 m
+        /// on canonical 1081, -0.0615 m on 1004) with headroom, and stops well
+        /// short of any distance that would read as a sinking room.</summary>
+        private const float FloorTrackMaxDropMetres = 0.07f;
+
+        /// <summary>Samples farther than this below the nominal plane are
+        /// teleport/airborne-latch glitches, not stance, and are rejected
+        /// outright rather than chased.</summary>
+        private const float FloorTrackSampleRejectMetres = 0.12f;
+
+        /// <summary>Frames between samples. The floor is visual geometry; a
+        /// quarter-second-of-frames cadence is imperceptible and keeps the
+        /// hot path free of bone walks.</summary>
+        private const int FloorTrackFrameInterval = 15;
+
+        /// <summary>
+        /// Advances the contact tracker (throttled, allocation-free) and
+        /// returns the current eased floor offset relative to the nominal
+        /// plane. Kill switch: <c>DANCE_FLOOR_TRACK=0</c> restores the old
+        /// behaviour of drawing exactly at <c>driver.floorHeight</c>.
+        /// </summary>
+        private float TrackFloorContactOffset()
+        {
+            if (EnvInt("DANCE_FLOOR_TRACK", 1) == 0 || driver == null)
+            {
+                return 0f;
+            }
+
+            if (Time.frameCount % FloorTrackFrameInterval != 0)
+            {
+                return floorContactOffset;
+            }
+
+            var nominal = driver.floorHeight;
+            var count = 0;
+            foreach (var slot in driver.ensemble)
+            {
+                if (count >= floorTrackSamples.Length)
+                {
+                    break;
+                }
+
+                if (slot.member?.Instance == null || !slot.visible)
+                {
+                    continue;
+                }
+
+                var footY = slot.member.LowestFootY();
+                if (float.IsNaN(footY))
+                {
+                    continue;
+                }
+
+                // a sample far below the nominal plane is the teleport/
+                // airtime-glitch class, not a stance the floor should meet
+                if (nominal - footY > FloorTrackSampleRejectMetres)
+                {
+                    continue;
+                }
+
+                floorTrackSamples[count++] = footY;
+            }
+
+            if (count == 0)
+            {
+                floorTrackSongTime = double.NaN;
+                return floorContactOffset;
+            }
+
+            // the MEDIAN member plane: one dancer mid-jump or mid-correction
+            // cannot drag the whole floor with her
+            System.Array.Sort(floorTrackSamples, 0, count);
+            var median = floorTrackSamples[count / 2];
+
+            // downward only: the floor never rises above the nominal plane.
+            // Positive excursions are jumps and foot lifts, which belong to
+            // the dance, not to the contact plane.
+            var target = Mathf.Clamp(median - nominal, -FloorTrackMaxDropMetres, 0f);
+
+            // ease on the SONG clock, so a capture reproduces the same floor
+            // regardless of render speed; a seek or wrap re-seeds instead of
+            // gliding across the gap
+            var songTime = driver.RoutineTime;
+            if (double.IsNaN(floorTrackSongTime))
+            {
+                floorTrackSongTime = songTime;
+                floorContactOffset = target;
+            }
+            else
+            {
+                var dt = (float)(songTime - floorTrackSongTime);
+                floorTrackSongTime = songTime;
+                if (dt < 0f || dt > 1f)
+                {
+                    // seeked or wrapped: land on the new plane at once rather
+                    // than glide the floor across the whole gap
+                    floorContactOffset = target;
+                }
+                else
+                {
+                    var glide = 1f - Mathf.Exp(-dt / FloorTrackTauSeconds);
+                    floorContactOffset += (target - floorContactOffset) * glide;
+                }
+            }
+
+            if (!floorTrackLogged && Mathf.Abs(floorContactOffset) > 0.001f)
+            {
+                floorTrackLogged = true;
+                Debug.Log($"[dancelab] FLOOR_TRACK medianFootY={median:F4} " +
+                          $"nominal={nominal:F4} offset={floorContactOffset:F4} " +
+                          $"samples={count} band=[{-FloorTrackMaxDropMetres:F2},0]");
+            }
+
+            return floorContactOffset;
         }
 
         /// <summary>
@@ -3460,9 +3854,10 @@ namespace DanceLab.Runtime
             // its own slice of the texture atlas, which stretches the checker
             // into one giant square. a plane maps the whole texture across its
             // face, so the baked pattern lands at one square per metre.
-            // it sits exactly on the foot-contact plane (driver.floorHeight),
-            // the height SnapToFloor pins the soles to; the old 0.03 m lift put
-            // the rendered floor above the dancers' feet.
+            // it sits on the measured shoe-contact plane (driver.floorHeight +
+            // TrackFloorContactOffset); the old 0.03 m lift put the rendered
+            // floor above the dancers' feet, and the nominal constant alone
+            // still sliced through shoes standing up to ~4 cm under it.
             var floor = Part(PrimitiveType.Plane, new Vector3(cx, floorY, cz),
                              new Vector3(w / 10f, 1f, d / 10f), floorMat);
             // a wall on the camera's side of the room sits between the camera and
@@ -3869,14 +4264,18 @@ namespace DanceLab.Runtime
                 }
             }
 
-            // DANCE_TILT seeds the persistent screen tilt in degrees (same band
-            // the wheel works in), so captures can open tilted without input
+            // DANCE_TILT seeds the dialled ABSOLUTE composed elevation directly
+            // (owner goal N4): it IS the final angle every mode composes to, and
+            // the same band the wheel works in [1, 89] degrees. Captures open at
+            // a named elevation without input. Zero or absent leaves the tilt
+            // disarmed (byte-identical no-op).
             var tiltEnv = System.Environment.GetEnvironmentVariable("DANCE_TILT");
             if (!string.IsNullOrEmpty(tiltEnv) &&
                 float.TryParse(tiltEnv, System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out var tiltValue))
+                    System.Globalization.CultureInfo.InvariantCulture, out var tiltValue) &&
+                Mathf.Abs(tiltValue) >= 0.001f)
             {
-                screenTiltPitchDeg = Mathf.Clamp(
+                screenTiltTargetDeg = Mathf.Clamp(
                     tiltValue, kMinScreenTiltDeg, kMaxScreenTiltDeg);
             }
 
@@ -3886,7 +4285,8 @@ namespace DanceLab.Runtime
 
             Debug.Log($"[dancelab] startup style={driver.style} mirror={driver.mirror} " +
                       $"routine={driver.routine.id} start={start} " +
-                      $"placement={driver.placementMode} cam={cameraMode} tiltDeg={screenTiltPitchDeg:F1}");
+                      $"placement={driver.placementMode} cam={cameraMode} " +
+                      $"tiltDeg={(ScreenTiltArmed ? EffectiveScreenTiltDeg() : 0f):F1}");
         }
 
         /// <summary>
@@ -4420,13 +4820,14 @@ namespace DanceLab.Runtime
                               $"aligned={musicPlayer.AlignedWith(driver.RoutineTime)}");
                 }
             }
-            // REBALANCED BINDING: the plain wheel now tilts the screen (a
-            // persistent pitch elevation on top of whichever framing mode is
-            // active, surviving mode switches), and SHIFT+wheel keeps the old
-            // zoom duty on zoomFactor. The wheel used to own zoom alone; the
-            // owner asked for the tilt on scroll, so tilt took the plain axis
-            // and zoom moved under the modifier. DANCE_ZOOM still seeds
-            // zoomFactor at startup for headless captures.
+            // REBALANCED BINDING: the plain wheel dials the ABSOLUTE composed
+            // elevation (owner goal N4) - a persistent pitch that replaces the
+            // framing mode's native angle in every mode, surviving mode
+            // switches - and SHIFT+wheel keeps the old zoom duty on
+            // zoomFactor. The wheel used to own zoom alone; the owner asked for
+            // the tilt on scroll, so tilt took the plain axis and zoom moved
+            // under the modifier. DANCE_ZOOM still seeds zoomFactor at startup
+            // for headless captures.
             var wheel = Input.GetAxis("Mouse ScrollWheel");
             if (Mathf.Abs(wheel) > 0.0001f)
             {
@@ -4450,9 +4851,10 @@ namespace DanceLab.Runtime
                 }
                 else
                 {
-                    screenTiltPitchDeg = Mathf.Clamp(
-                        screenTiltPitchDeg + wheel * tiltWheelDegrees,
-                        kMinScreenTiltDeg, kMaxScreenTiltDeg);
+                    // the plain wheel steps the ABSOLUTE composed-elevation
+                    // target: the first notch baselines from where the lens
+                    // already is (no snap), later notches move the final angle
+                    StepScreenTiltTarget(wheel);
                 }
             }
             if (Input.GetKeyDown(KeyCode.R))
@@ -6110,7 +6512,7 @@ namespace DanceLab.Runtime
                     cameraMode = CameraMode.Static;
                     break;
             }
-            Debug.Log($"[dancelab] cam={cameraMode} tiltDeg={screenTiltPitchDeg:F1}");
+            Debug.Log($"[dancelab] cam={cameraMode} tiltDeg={(ScreenTiltArmed ? EffectiveScreenTiltDeg() : 0f):F1}");
         }
 
         /// <summary>
