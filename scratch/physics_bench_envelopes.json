@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "generated_by": "scratch/gate_dev/make_envelopes.py (reads derive_envelopes.py JSON)",
+  "gate_consumer": "scripts/verify_physics_gate.py --env mode",
+  "metric_definition": "Per part class: median over chains of the 3-D RMS temporal std-dev of the tip-bone local offset (tip world position minus nearest-in-time chain ROOT bone world position, +/-0.12 s pairing), computed over phase=solve held=0 samples at t >= first sample + 2.0 s settle. Bench-side analogue used for derivation: per-chain temporal std-dev of the 'spring step' log line tip_rel vector (same meters-of-offset quantity; bench tip_rel is local-to-anchor, DanceLab tip-minus-root includes root translation, so bands carry explicit headroom to absorb the unit-semantics delta rather than pretending exact equivalence).",
+  "derivation_basis": {
+    "bench_logs": "physics_bench_evidence_20261011.log, physics_bench_full_20261011.log, physics_bench_tail_20261011.log, physics_bench_hipmove_20261012.log, physics_bench_solver_rewrite_20261012.log, physics_bench_60hz_accumulator_20261012.log, physics_bench_cadence_probe_20261012.log",
+    "total_spring_step_rows_parsed": 36536,
+    "settle_exclusion_s": 3.0,
+    "parser_validation_anchors": {
+      "hair_tip_rel_y_median_expected_-0.080": -0.08,
+      "skirt_tip_rel_y_doc_-0.169": -0.177,
+      "doc_citation": "~/Bots/UmaViewer2/research/overnight_physics_20261012.md lines 10-12, 67-68 (ad-hoc verify 17/17)"
+    }
+  },
+  "classes": {
+    "hair": {
+      "lo_m": 0.0083,
+      "hi_m": 0.622,
+      "wide_default": false,
+      "evidence_quality": "strong",
+      "provenance": {
+        "sources": [
+          "physics_bench logs (physics_bench_evidence_20261011.log, physics_bench_full_20261011.log, physics_bench_tail_20261011.log, physics_bench_hipmove_20261012.log, physics_bench_solver_rewrite_20261012.log, physics_bench_60hz_accumulator_20261012.log, physics_bench_cadence_probe_20261012.log); parsed rows=36536",
+          "~/Bots/UmaViewer2/research/overnight_physics_20261012.md L10-11: 'hair tip_rel.y median -0.080 ... hair maxdelta live 8-17deg'",
+          "~/umadump/out/spring_physics_semantics_decoded.md L216: 'bench evidence (hair hangs -8cm, live 8-17 deg deltas, zero exceptions)'"
+        ],
+        "method": "band = [0.4 x min_observed_chain_amp (0.0207), 2.0 x max_observed (0.3111)] over n=21 chains across 7 bench logs; parse anchored on doc hair-hang -0.080 (derived median -0.080).",
+        "notes": "Wide-by-design: bench logs mix calm sections with head-whip fast sections (doc: >120deg deltas cluster ONLY in fast sections), so a tight band would be fabricated precision. lo>0 deliberately FAILs the historical dead-flat 0.00 bug (pre-rewrite solver, doc L11 'was dead-flat 0.00')."
+      }
+    },
+    "tail": {
+      "lo_m": 0.02,
+      "hi_m": 1.0,
+      "wide_default": false,
+      "evidence_quality": "medium-thin (n=3 chains; wide margins)",
+      "provenance": {
+        "sources": [
+          "physics_bench logs (physics_bench_evidence_20261011.log, physics_bench_full_20261011.log, physics_bench_tail_20261011.log, physics_bench_hipmove_20261012.log, physics_bench_solver_rewrite_20261012.log, physics_bench_60hz_accumulator_20261012.log, physics_bench_cadence_probe_20261012.log)",
+          "~/Bots/UmaViewer2/research/overnight_physics_20261012.md L12: 'tail sweeps +-0.4m with choreography'; L68 'tail sweep 0.61'",
+          "derived horizontal reach of Sp_Hi_Tail0_B_00: max radius 0.578 m (mean ~0.2214 m)"
+        ],
+        "method": "observed chain amps 0.3240-0.3436 (n=3); band set to [0.02, 1.0] covering the doc's +-0.4 m sweep class with ~2x headroom on a 3-chain sample.",
+        "notes": "Only 3 tail chains exist across all bench logs; a tighter band would be fabrication. lo=0.02 catches a dead tail (amp ~0); hi=1.0 sits above the largest observed horizontal reach (0.578 m radius). lo is a LIVENESS FLOOR (catches dead-flat), not a precision claim: calm sections of a candidate capture may sit far below the bench choreography's sweep."
+      }
+    },
+    "bust": {
+      "lo_m": 0.002,
+      "hi_m": 0.12,
+      "wide_default": false,
+      "evidence_quality": "medium",
+      "provenance": {
+        "sources": [
+          "physics_bench logs (physics_bench_evidence_20261011.log, physics_bench_full_20261011.log, physics_bench_tail_20261011.log, physics_bench_hipmove_20261012.log, physics_bench_solver_rewrite_20261012.log, physics_bench_60hz_accumulator_20261012.log, physics_bench_cadence_probe_20261012.log)",
+          "~/Bots/UmaViewer2/research/overnight_physics_20261012.md L12: 'bust 4-12deg active follow'",
+          "~/Bots/UmaViewer2/research/overnight_physics_20261012.md L67-68 ad-hoc verify: 'bust 4-12deg'"
+        ],
+        "method": "observed chain amps 0.0198-0.0360 (n=6); hi = >3x max observed. A 4-12 deg delta on a ~0.09 m chain (bench len 0.093) is 6-19 mm of tip travel; hi brackets that class with headroom. lo is a liveness floor only.",
+        "notes": "lo=0.002 m catches the dead-flat bust (historical damper bug pinned rotations ~52%/step toward identity, doc L28)."
+      }
+    },
+    "skirt": {
+      "lo_m": 0.05,
+      "hi_m": 0.55,
+      "wide_default": false,
+      "evidence_quality": "strong",
+      "provenance": {
+        "sources": [
+          "physics_bench logs (physics_bench_evidence_20261011.log, physics_bench_full_20261011.log, physics_bench_tail_20261011.log, physics_bench_hipmove_20261012.log, physics_bench_solver_rewrite_20261012.log, physics_bench_60hz_accumulator_20261012.log, physics_bench_cadence_probe_20261012.log)",
+          "~/Bots/UmaViewer2/research/overnight_physics_20261012.md L68: 'skirt -0.169' (tip_rel.y anchor)",
+          "derived skirt tip_rel.y median -0.177 (matches -0.169 anchor within rounding)"
+        ],
+        "method": "observed chain amps 0.1350-0.2415 (n=15); band = [~0.4x min, >2x max] bracketing the observed class.",
+        "notes": "Skirt columns legitimately swing hard during knee-correction phases (bench maxdelta spikes to 70+ deg in fast sections); upper bound keeps headroom rather than clipping choreography-driven motion."
+      }
+    }
+  },
+  "non_gated_classes_observed_in_bench": {
+    "acc": {
+      "chains": 3,
+      "chain_amp_median_m": 0.2328
+    },
+    "ear": {
+      "chains": 6,
+      "chain_amp_median_m": 0.0192
+    },
+    "jacket": {
+      "chains": 9,
+      "chain_amp_median_m": 0.0299
+    },
+    "mantle": {
+      "chains": 3,
+      "chain_amp_median_m": 0.1285
+    },
+    "ribbon": {
+      "chains": 12,
+      "chain_amp_median_m": 0.0421
+    }
+  }
+}

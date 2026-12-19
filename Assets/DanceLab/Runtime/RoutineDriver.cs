@@ -964,6 +964,10 @@ namespace DanceLab.Runtime
             if (chroma != null) chroma.songTime = (float)routineTime;
             var postfx = LabPostfxFeature.instance;
             if (postfx != null) postfx.songTime = (float)routineTime;
+
+            // additive publish only (Lane C P1): a seek re-derives every walk --
+            // a discontinuity for all slots at once; spring chains absorb it.
+            DanceLab.Runtime.Spring.SpringDirector.NotifySeekAll();
         }
 
         /// <summary>
@@ -1525,6 +1529,7 @@ namespace DanceLab.Runtime
                         // relocation, so the rendered-frame continuity guard
                         // lets this frame through instead of pinning her
                         slot.rfCutFrame = true;
+                        if (DanceLab.Runtime.Spring.SpringDirector.instance != null) DanceLab.Runtime.Spring.SpringDirector.NotifyCut(slot.slotGroup);
                     }
 
                     LogFormationCuts(slot);
@@ -2396,6 +2401,9 @@ namespace DanceLab.Runtime
                         "even-open-bake-done",
                         $"held=({slot.evenRowHeld.x:F2},{slot.evenRowHeld.z:F2}) " +
                         "standing correction carries her from the row onward");
+                    // additive publish only (Lane C P1): the opening bake lands --
+                    // spring chains absorb the landing.
+                    if (DanceLab.Runtime.Spring.SpringDirector.instance != null) DanceLab.Runtime.Spring.SpringDirector.NotifyServoSettle(slot.slotGroup);
                 }
                 return;
             }
@@ -3218,6 +3226,9 @@ namespace DanceLab.Runtime
                                 "clamp-release",
                                 $"rawStep={rawClipStep:F3} frames={member.OverThresholdFrames} " +
                                 $"held=({currPos.x:F2},{currPos.z:F2})");
+                            // additive publish only (Lane C P1): the sustained-demand
+                            // clamp release relocates the body -- spring chains absorb it.
+                            if (DanceLab.Runtime.Spring.SpringDirector.instance != null) DanceLab.Runtime.Spring.SpringDirector.NotifyClampRelease(slot != null ? slot.slotGroup : "");
                         }
                         member.PrevRootWorldPos = currPos;
                         member.HasPrevRootPos = true;
