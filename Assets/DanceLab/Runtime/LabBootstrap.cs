@@ -256,6 +256,13 @@ namespace DanceLab.Runtime
             // DANCE_POS_LOG names a file
             PositioningDebugLog.Configure();
 
+            // spring-physics director (P1 swarm lane C): instantiated ALONGSIDE
+            // the other directors. Its own Awake reads DANCE_PHYSICS -- any
+            // value other than "1" leaves the component disabled and doing
+            // zero work (contract-frozen kill switch), so this line is safe in
+            // every build; the HUD chip toggles director.enabled at runtime.
+            new GameObject("SpringDirector").AddComponent<DanceLab.Runtime.Spring.SpringDirector>();
+
             RigFactory.LoadRestPose(Resources.Load<TextAsset>("dance/rest_pose"));
 
             LoadLibrary();
@@ -5588,6 +5595,19 @@ namespace DanceLab.Runtime
                 on = true,
                 onClick = TogglePlacementMode,
             });
+            // the physics chip NAMES the spring-physics director's runtime
+            // state and one click flips director.enabled -- the same knob the
+            // DANCE_PHYSICS startup env drives (default OFF). Data-driven like
+            // every other chip: BuildHudItems runs per frame, so the highlight
+            // reads LIVE director state; no geometry math touches it.
+            var spring = DanceLab.Runtime.Spring.SpringDirector.instance;
+            items.Add(new HudItem
+            {
+                kind = HudKind.Chip,
+                label = "physics",
+                on = spring != null && spring.enabled,
+                onClick = ToggleSpringPhysics,
+            });
             return items;
         }
 
@@ -6295,6 +6315,23 @@ namespace DanceLab.Runtime
                     break;
             }
             Debug.Log($"[dancelab] cam={cameraMode} tiltDeg={(ScreenTiltArmed ? EffectiveScreenTiltDeg() : 0f):F1}");
+        }
+
+        /// <summary>
+        /// Flips the spring-physics director at runtime -- the same knob the
+        /// DANCE_PHYSICS startup env drives (default OFF). Turning physics ON
+        /// mid-session lets the director register the live cast on its next
+        /// frame (its discovery poll adopts members whenever they appear);
+        /// turning it OFF parks the component: no solves, no diag writes, and
+        /// the static notify sites pay one branch each. Additive only -- the
+        /// toggle touches nothing outside the director component.
+        /// </summary>
+        private void ToggleSpringPhysics()
+        {
+            var spring = DanceLab.Runtime.Spring.SpringDirector.instance;
+            if (spring == null) return;
+            spring.enabled = !spring.enabled;
+            Debug.Log($"[dancelab] physics={(spring.enabled ? 1 : 0)}");
         }
 
         /// <summary>
